@@ -139,7 +139,7 @@ static uint64_t ple_hist_bytes() {
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
-                       const SharedKvSessionConfig* shared_kv) {
+                       const SharedKvSessionConfig* shared_kv, bool rope_shared) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -155,7 +155,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
 #endif
     const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
-    const bool ext_rope = shared_kv != nullptr && shared_kv->share_rope_from != nullptr;
+    const bool ext_rope = (shared_kv != nullptr && shared_kv->share_rope_from != nullptr) || rope_shared;   // rope_shared: STRATA_SLOT_LAZY
     const bool omit_scr = shared_kv != nullptr && shared_kv->borrow_scratch;
     uint64_t n = 0;
     if (!omit_scr) n += gdn_buffers_bytes(g);
@@ -175,7 +175,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv, bool kv_host) {
+                      int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv, bool kv_host, const QsaState* rope_from) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -210,7 +210,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 #endif
 
     const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
-    const QsaState* ext_rope = shared_kv != nullptr ? shared_kv->share_rope_from : nullptr;
+    const QsaState* ext_rope = shared_kv != nullptr && shared_kv->share_rope_from != nullptr ? shared_kv->share_rope_from : rope_from;   // rope_from: STRATA_SLOT_LAZY
     const bool omit_scr = shared_kv != nullptr && shared_kv->borrow_scratch;
     const SessionState* scr_owner = (omit_scr && shared_kv != nullptr) ? shared_kv->scratch_owner : nullptr;
     s.borrowed_scratch = omit_scr;
@@ -305,6 +305,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     return used;
+}
+
+void session_reset_tables(SessionState& s, const ModelGeometry& g) {   // [claude] STRATA_SLOT_LAZY
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        qsa_state_reset_tables(s.qsa_states[s.qsa_ord0 + j], g);
 }
 
 bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::string& error) {

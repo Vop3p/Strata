@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,38 @@ int run_on(int dev, int n_dev) {
     if (!check(c, 0, live0, sz, false)) return fail("old slots changed across the grow");
     if (!check(c, live0, full, sz, true)) return fail("new slots not zero");
     if (!fill(c, live0, full, sz) || !check(c, 0, full, sz, false)) return fail("new slots not writable");
+    // [claude] E730: shrink to about half and grow again through the generic resizable() interface, with the OTHER
+    // device current (the layer split's main thread resizes a later stage's cache from CUDA0): the prefix keeps its
+    // bytes, the VRAM comes off / goes back to this card only, and the regrown slots read zero and take writes
+    if (!c.resizable()) return fail("a partial VMM cache is not resizable()");
+    const int other = n_dev > 1 ? 1 - dev : dev;
+    const size_t fs0 = free_on(dev), fso0 = n_dev > 1 ? free_on(other) : 0;
+    cudaSetDevice(other);
+    if (!c.shrink(c.full_bytes() / 2, err)) return fail("shrink", err);
+    const int64_t live_s = c.slots();
+    const size_t fs1 = free_on(dev), fso1 = n_dev > 1 ? free_on(other) : 0;
+    if (live_s <= 0 || live_s >= full) return fail("shrink did not leave a proper prefix");
+    if ((int64_t) fs1 - (int64_t) fs0 < c.full_bytes() / 2 - 2 * g - (2 << 20)) return fail("shrink did not give this card's VRAM back");
+    std::printf("device %d: shrink with device %d current: this card free %zu -> %zu MiB, other card %zu -> %zu MiB\n", dev, other,
+                fs0 >> 20, fs1 >> 20, fso0 >> 20, fso1 >> 20);
+    if (n_dev > 1 && std::llabs((long long) fso1 - (long long) fso0) > (8 << 20)) return fail("shrink moved the other card's VRAM");
+    cudaSetDevice(dev);   // the arena is this card's: read it from here
+    if (!check(c, 0, live_s, sz, false)) return fail("the prefix changed across the shrink");
+    cudaSetDevice(other);
+    if (!c.grow(c.full_bytes() + g, err)) return fail("grow after shrink", err);
+    const size_t fs2 = free_on(dev), fso2 = n_dev > 1 ? free_on(other) : 0;
+    if (c.slots() != full) return fail("not every slot live after the regrow");
+    if ((int64_t) fs1 - (int64_t) fs2 < c.full_bytes() / 2 - 2 * g - (2 << 20)) return fail("the regrow did not take this card's VRAM");
+    std::printf("device %d: regrow with device %d current: this card free %zu -> %zu MiB, other card %zu -> %zu MiB\n", dev, other,
+                fs1 >> 20, fs2 >> 20, fso1 >> 20, fso2 >> 20);
+    if (n_dev > 1 && std::llabs((long long) fso2 - (long long) fso1) > (8 << 20)) return fail("the regrow took the other card's VRAM");
+    cudaSetDevice(dev);
+    if (!check(c, 0, live_s, sz, false)) return fail("the prefix changed across the regrow");
+    if (!check(c, live_s, full, sz, true)) return fail("regrown slots not zero");
+    if (!fill(c, live_s, full, sz) || !check(c, 0, full, sz, false)) return fail("regrown slots not writable from this card");
+    std::printf("device %d: shrink %lld -> %lld slots (%zu MiB back), regrow -> %lld (other card moved %lld / %lld MiB)\n", dev,
+                (long long) full, (long long) live_s, (fs1 - fs0) >> 20, (long long) c.slots(),
+                (long long) (((long long) fso1 - (long long) fso0) >> 20), (long long) (((long long) fso2 - (long long) fso1) >> 20));
     const size_t f2 = free_on(dev);
     const int64_t full_mapped = c.mapped_bytes();
     c.close();
@@ -92,9 +125,50 @@ int run_on(int dev, int n_dev) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) { std::printf("SKIP: no GPU\n"); return 77; }
+    // [claude] E730: every device's runtime context up front, so a later first use of the other card (its context takes
+    // ~150 MiB on HIP 7.1) is not read as the cache moving that card's VRAM
+    for (int d = 0; d < n && d < 2; ++d) {
+        cudaSetDevice(d);
+        void* p = nullptr;
+        cudaMalloc(&p, 1 << 20);
+        cudaMemset(p, 0, 1 << 20);
+        cudaDeviceSynchronize();
+        cudaFree(p);
+    }
     for (int d = 0; d < n && d < 2; ++d) {
         const int r = run_on(d, n);
         if (r != 0) return r;
+    }
+    // [claude] E730: a layer split's prompt path copies between a cache and the other card (DP staging in the loan):
+    // with vmm_set_access_all a peer copy out of a VMM cache reads the cache's bytes; without it (control) it is printed
+    if (n >= 2) {
+        for (int all = 0; all < 2; ++all) {
+            strata::core::vmm_set_access_all(all == 1);
+            cudaSetDevice(0);
+            std::vector<int64_t> sz(16, 1 << 20);
+            strata::core::ExpertCache c;
+            c.set_vmm_map_bytes(1LL << 40);   // all of it
+            std::string err;
+            if (!c.open_sized(sz, 4, 16, err)) return fail("open for the peer copy", err);
+            if (!fill(c, 0, 16, sz)) return fail("fill for the peer copy");
+            cudaSetDevice(1);
+            void* dst = nullptr;
+            cudaMalloc(&dst, 1 << 20);
+            const cudaError_t e = cudaMemcpyPeer(dst, 1, c.device_slot(5), 0, 1 << 20);
+            const cudaError_t s2 = cudaDeviceSynchronize();
+            std::vector<uint8_t> back(1 << 20);
+            cudaMemcpy(back.data(), dst, back.size(), cudaMemcpyDeviceToHost);
+            bool same = e == cudaSuccess && s2 == cudaSuccess;
+            for (const uint8_t x : back) same = same && x == (uint8_t) (5 * 7 + 1);
+            std::printf("peer copy out of a VMM cache, access to every card %s: %s (%s / %s)\n", all ? "on" : "off (control)",
+                        same ? "bytes match" : "WRONG or failed", cudaGetErrorString(e), cudaGetErrorString(s2));
+            (void) cudaGetLastError();
+            cudaFree(dst);
+            cudaSetDevice(0);
+            c.close();
+            if (all == 1 && !same) return fail("a peer copy out of a VMM cache with access to every card");
+        }
+        strata::core::vmm_set_access_all(false);
     }
     std::printf("PASS\n");
     return 0;

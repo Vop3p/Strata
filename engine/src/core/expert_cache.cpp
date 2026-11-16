@@ -507,6 +507,7 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
 }
 
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
+    if (vmm_partial()) return vmm_shrink(keep_bytes, err);   // [claude] E730
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -548,6 +549,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
 }
 
 bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
+    if (vmm_partial()) return vmm_grow(want_bytes, err);   // [claude] E730
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -589,20 +591,66 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 bool ExpertCache::vmm_grow(int64_t want_bytes, std::string& err) {   // [claude] E723
     if (!vmm_partial()) { err = "ExpertCache: vmm_grow needs a VMM arena opened in part (set_vmm_map_bytes)"; return false; }
     const int64_t g = (int64_t) vmm_granularity();
-    const int64_t before = mapped_bytes();
+    // [claude] E730: zero from the first slot that was not live (after a shrink the kept chunk under it still holds old
+    // bytes), so every slot this grow makes live reads zero
+    const int64_t before = std::min<int64_t>(mapped_bytes(), (int64_t) slot_offset(live_slots_));
     const int64_t hi = std::min<int64_t>(vmm_->chunks(), std::max<int64_t>(0, want_bytes) / g);
     int64_t lo = 0;
     while (lo < vmm_->chunks() && vmm_->mapped(lo)) ++lo;
     bool ok = true;
     if (hi > lo) ok = vmm_->map_range(lo, hi, [] { return (VmmChunk) 0; });
     const int64_t after = mapped_bytes();
-    if (after > before && cudaMemset(base_ + before, 0, (size_t) (after - before)) != cudaSuccess) {
+    int cur = -1;   // [claude] E730: the zeroing runs on this cache's card, whichever device is current
+    cudaGetDevice(&cur);
+    if (cur != vmm_->device()) cudaSetDevice(vmm_->device());
+    if (after > before && (cudaMemset(base_ + before, 0, (size_t) (after - before)) != cudaSuccess ||
+                           cudaDeviceSynchronize() != cudaSuccess)) {
         err = "ExpertCache: zeroing the newly mapped part failed";
         ok = false;
     }
+    if (cur >= 0 && cur != vmm_->device()) cudaSetDevice(cur);
     live_slots_ = slots_within(after);
     if (!ok && err.empty()) err = "ExpertCache: the driver has no VRAM for another chunk";
     return ok;
+}
+
+bool ExpertCache::vmm_shrink(int64_t keep_bytes, std::string& err) {   // [claude] E730
+    if (!vmm_partial()) { err = "ExpertCache: vmm_shrink needs a VMM arena opened with set_vmm_map_bytes"; return false; }
+    const int64_t g = (int64_t) vmm_granularity();
+    const int64_t keep = std::min<int64_t>(vmm_->chunks(), (std::max<int64_t>(0, keep_bytes) + g - 1) / g);
+    int64_t hi = 0;   // the leading mapped chunks
+    while (hi < vmm_->chunks() && vmm_->mapped(hi)) ++hi;
+    if (keep >= hi) return true;
+    {   // nothing in flight on this cache's card may still read or write the chunks that go
+        int cur = -1;
+        cudaGetDevice(&cur);
+        if (cur != vmm_->device()) cudaSetDevice(vmm_->device());
+        const cudaError_t e = cudaDeviceSynchronize();
+        if (cur >= 0 && cur != vmm_->device()) cudaSetDevice(cur);
+        if (e != cudaSuccess) {
+            err = std::string("ExpertCache: the device failed before the cache shrank: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    for (int64_t i = hi - 1; i >= keep; --i) vmm_chunk_free(vmm_->unmap(i));
+    live_slots_ = slots_within(mapped_bytes());
+    // [claude] E730j: the in-tree amdgpu (large BAR, CPU page-table updates for compute VMs) does not flush the GPU TLB
+    // after hipMemUnmap (ROCm/TheRock#8744, ROCm/rocm-systems#11693): the next map at these addresses (a grow) was reached
+    // through the old translation, into the released BO being cleared - refilled slots read zeros or half their bytes.
+    // An allocation through KFD flushes it (the workaround of ROCm/rocm-systems#13106): 4 MiB taken and given back on this
+    // cache's card.  STRATA_VMM_TLB_FLUSH=0 skips it.
+    static const bool tlb_flush = [] { const char* v = std::getenv("STRATA_VMM_TLB_FLUSH"); return v == nullptr || v[0] != '0'; }();
+    if (tlb_flush) {
+        int cur = -1;
+        cudaGetDevice(&cur);
+        if (cur != vmm_->device()) cudaSetDevice(vmm_->device());
+        void* p = nullptr;
+        const cudaError_t a = cudaMalloc(&p, (size_t) 4 << 20);
+        if (a == cudaSuccess) cudaFree(p);
+        else (void) cudaGetLastError();   // no VRAM for it: the shrink still stands (it only gave memory back)
+        if (cur >= 0 && cur != vmm_->device()) cudaSetDevice(cur);
+    }
+    return true;
 }
 
 #if defined(STRATA_USE_HIP)

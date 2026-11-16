@@ -1,5 +1,15 @@
 #include "strata/core/vmm.hpp"
 
+#include <vector>
+
+// [claude] E730: vmm_set_access_all (shared by every backend below)
+namespace strata::core {
+namespace {
+bool g_access_all = false;
+}  // namespace
+void vmm_set_access_all(bool on) { g_access_all = on; }
+}  // namespace strata::core
+
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -71,13 +81,14 @@ const Api& api() {
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 
-VmmChunk vmm_chunk_new() {
+VmmChunk vmm_chunk_new(int dev) {
     const Api& a = api();
     if (!a.ok) return 0;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = a.dev; }   // [claude] E730: the current device
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = a.dev;
+    prop.location.id = dev;
     CUmemGenericAllocationHandle h = 0;
     if (a.create(&h, (size_t) a.gran, &prop, 0) != CUDA_SUCCESS) return 0;
     return (VmmChunk) h;
@@ -93,6 +104,7 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (!a.ok || bytes == 0) return false;
     const uint64_t n = (bytes + a.gran - 1) / a.gran;
     CUdeviceptr p = 0;
+    if (cudaGetDevice(&dev_) != cudaSuccess) { (void) cudaGetLastError(); dev_ = a.dev; }   // [claude] E730: this range's card
     if (a.reserve(&p, (size_t) (n * a.gran), 0, 0, 0) != CUDA_SUCCESS) return false;
     base_ = (unsigned long long) p;
     h_.assign((size_t) n, 0);
@@ -126,12 +138,18 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
 bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hi <= lo) return true;
     const Api& a = api();
-    CUmemAccessDesc d{};
-    d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    d.location.id = a.dev;
-    d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    return a.access((CUdeviceptr) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), &d, 1) ==
-           CUDA_SUCCESS;
+    std::vector<CUmemAccessDesc> ds;   // [claude] E730: the range's card, and every other one when vmm_set_access_all
+    int nd = 1;
+    if (g_access_all && (cudaGetDeviceCount(&nd) != cudaSuccess || nd < 1)) { (void) cudaGetLastError(); nd = 1; }
+    for (int k = 0; k < (g_access_all ? nd : 1); ++k) {
+        CUmemAccessDesc d{};
+        d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        d.location.id = g_access_all ? k : dev_;
+        d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        ds.push_back(d);
+    }
+    return a.access((CUdeviceptr) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), ds.data(),
+                    ds.size()) == CUDA_SUCCESS;
 }
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
@@ -215,14 +233,20 @@ const Api& api() {
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 
-VmmChunk vmm_chunk_new() {
+VmmChunk vmm_chunk_new(int dev) {
     const Api& a = api();
     if (!a.ok) return 0;
-    int dev = a.dev;   // [claude] E723: the current device, not the first caller's
-    if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); dev = a.dev; }
+    if (dev < 0 && hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); dev = a.dev; }   // [claude] E723: the current device
     const hipMemAllocationProp prop = alloc_prop(dev);
+    // [claude] E730 (E727): HIP 7.1 and ROCm 10 place the chunk on the CURRENT device whatever prop.location.id says (the
+    // handle still reports the asked device), so the asked device is made current for the call
+    int cur = dev;
+    if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = dev; }
+    if (cur != dev && hipSetDevice(dev) != hipSuccess) { fail("hipSetDevice", hipGetLastError()); return 0; }
     hipMemGenericAllocationHandle_t h = nullptr;
-    if (const hipError_t e = hipMemCreate(&h, (size_t) a.gran, &prop, 0); e != hipSuccess) { fail("hipMemCreate", e); return 0; }
+    const hipError_t ce = hipMemCreate(&h, (size_t) a.gran, &prop, 0);
+    if (cur != dev) (void) hipSetDevice(cur);
+    if (ce != hipSuccess) { fail("hipMemCreate", ce); return 0; }
 #ifdef STRATA_VRAM_LEDGER
     ::strata::vram::note_alloc((void*) h, dev, (size_t) a.gran, __FILE__, __LINE__);   // [claude] E723: VMM chunks in the ledger
 #endif
@@ -281,12 +305,18 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
 bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hi <= lo) return true;
     const Api& a = api();
-    hipMemAccessDesc d{};
-    d.location.type = hipMemLocationTypeDevice;
-    d.location.id = dev_;   // [claude] E723: the range's card (was the first caller's)
-    d.flags = hipMemAccessFlagsProtReadWrite;
+    std::vector<hipMemAccessDesc> ds;   // [claude] E723: the range's card; E730: every card when vmm_set_access_all
+    int nd = 1;
+    if (g_access_all && (hipGetDeviceCount(&nd) != hipSuccess || nd < 1)) { (void) hipGetLastError(); nd = 1; }
+    for (int k = 0; k < (g_access_all ? nd : 1); ++k) {
+        hipMemAccessDesc d{};
+        d.location.type = hipMemLocationTypeDevice;
+        d.location.id = g_access_all ? k : dev_;
+        d.flags = hipMemAccessFlagsProtReadWrite;
+        ds.push_back(d);
+    }
     const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
-                                         &d, 1);
+                                         ds.data(), ds.size());
     const bool ok = e == hipSuccess;
     if (!ok) fail("hipMemSetAccess", e);
     return ok;
@@ -313,7 +343,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
 namespace strata::core {
 bool vmm_available() { return false; }
 uint64_t vmm_granularity() { return 0; }
-VmmChunk vmm_chunk_new() { return 0; }
+VmmChunk vmm_chunk_new(int) { return 0; }
 void vmm_chunk_free(VmmChunk) {}
 bool VmmRange::reserve(uint64_t) { return false; }
 void VmmRange::release() {}

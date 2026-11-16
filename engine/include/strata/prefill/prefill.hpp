@@ -348,6 +348,16 @@ public:
     /// drafter's GPU) and is at least `min_last` tokens when the prompt allows.  `b`'s on_chunk reports b's chunks.
     static bool run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                        int64_t min_last, std::string& err);
+    /// [claude] E733b: run_dp that can stop early.  `want_stop` (may be null) is asked at the plan's chunk boundaries;
+    /// once it says true the two paths agree on one boundary S right after one of b's chunks (an a chunk's start, past
+    /// every boundary either path has passed, on a K/V block, with more than `min_rest` tokens after it) and both end
+    /// there: the owners' sessions then hold the state at S exactly as at the end of a read of S tokens.  `*stopped`
+    /// is S (-1: read all).  `force_step` > 0 plans with that step instead of the one derived from n - a read that goes
+    /// on from S with the step it stopped with reads the same chunks as the uninterrupted read.  `*step_out` (may be
+    /// null) is the step this read planned.
+    static bool run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
+                          int64_t min_last, int64_t force_step, const std::function<bool()>* want_stop,
+                          int64_t min_rest, int64_t* stopped, int64_t* step_out, std::string& err);
     static std::shared_ptr<DpLink> make_dp_link(int n_layers, int dev_a, int dev_b, std::string& err);
     /// true when each card of the link maps the other's memory (peer access on both ways): a kernel on one card can then
     /// read the other's expert slots (STRATA_DP_PEER_RES) and weights in place
@@ -411,9 +421,12 @@ private:
     int dp_index_ = 0;
     struct DpChunk { int64_t c0, T, k; int who; };
     std::vector<DpChunk> dp_plan_;      ///< set by run_dp for one prompt: every chunk, and who reads it
+    const std::function<bool()>* dp_want_stop_ = nullptr;   ///< [claude] E733b: run_dp_ex's want_stop for this read
+    int64_t dp_min_rest_ = 0;           ///< [claude] E733b: tokens a stop must leave after it
     std::vector<int32_t> dp_res_;       ///< this GPU's residency view for one prompt (foreign layers -1)
     bool dp_active_ = false;
     bool dp_wait(int64_t l, int64_t k, std::string& err);
+    bool dp_stop_check(int64_t c0, int64_t n, int64_t pos0);   // [claude] E733b
     bool dp_publish(int64_t l, int64_t k, int64_t p0, int64_t T, std::string& err);
     // [claude] STRATA_DP_STAGE_W=N (opt-in; a DP read beside a stage-trimmed peer): the peer's big dense rows of each
     // foreign layer copied into N local VRAM slots a layer or two ahead, instead of read in place over the link

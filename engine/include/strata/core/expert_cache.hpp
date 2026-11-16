@@ -135,6 +135,9 @@ public:
     /// A sized slot's arena bytes: the blob plus the guard, 256-byte aligned.
     static int64_t slot_stride(int64_t blob, int64_t guard = 0) { return (blob + guard + 255) / 256 * 256; }
     bool segmented() const { return !segs_.empty(); }
+    /// [claude] E730: the cache can give VRAM back and take it again (`shrink` / `grow`): segmented (#533, CUDA) or a VMM
+    /// arena opened with set_vmm_map_bytes (any backend with VMM, one per card on a layer split).
+    bool resizable() const { return segmented() || vmm_partial(); }
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
@@ -240,6 +243,9 @@ public:
     /// what it maps and moves slots() up; the new slots are empty until the caller fills them.  Stops at the first chunk
     /// the driver cannot back (false, `err`; what was mapped stays).  Every slot keeps its address.
     bool vmm_grow(int64_t want_bytes, std::string& err);
+    /// [claude] E730: unmaps the arena's chunks past the first `keep_bytes` (rounded UP to whole chunks) and gives them to
+    /// the driver; slots() becomes the slots wholly inside what stays.  Waits for this cache's device first.
+    bool vmm_shrink(int64_t keep_bytes, std::string& err);
     /// Byte offset of slot `s` in the arena (s == slots(): the end).
     uint64_t slot_offset(int64_t s) const { return off_.empty() ? (uint64_t) s * (uint64_t) blob_ : off_[(size_t) s]; }
     /// The arena bytes of slot `s` (its blob, any slack and the guard).

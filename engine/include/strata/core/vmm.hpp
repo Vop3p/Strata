@@ -19,8 +19,12 @@ bool vmm_available();
 uint64_t vmm_granularity();
 /// A new physical chunk on the current device (0: out of memory), and its release.  [claude] E723 (HIP): the device is read
 /// at every call - the first caller's device used to be kept, which put a layer split's second card's chunks on the first.
-VmmChunk vmm_chunk_new();
+VmmChunk vmm_chunk_new(int dev = -1);   ///< [claude] E730: -1 = the current device
 void vmm_chunk_free(VmmChunk h);
+/// [claude] E730: every range maps its new chunks readable and writable by EVERY device (default: only the range's own
+/// card).  A layer split turns it on when its expert caches are VMM arenas: the prompt path's peer copies (DP, E722
+/// stages its buffers in the cache's loan) read and write a cache from the other card.
+void vmm_set_access_all(bool on);
 
 class VmmRange {
 public:
@@ -66,7 +70,7 @@ template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take
             continue;
         }
         VmmChunk h = take();
-        if (h == 0) h = vmm_chunk_new();
+        if (h == 0) h = vmm_chunk_new(dev_);   // [claude] E730: the range's card, whichever device is current
         if (h == 0 || !map_one(i, h)) {
             if (h != 0) vmm_chunk_free(h);
             if (run >= 0) commit_run(run, i);

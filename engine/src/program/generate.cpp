@@ -3744,6 +3744,9 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 #else
 int main(int argc, char** argv) {
 #endif
+    // [claude] E730: --vram-elastic through VMM arenas (HIP, or a layer split): set where the cache is opened
+    bool vram_vmm = false;
+    constexpr int64_t kVmmMapAll = (int64_t) 1 << 50;   // set_vmm_map_bytes: the whole arena
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -9571,18 +9574,33 @@ int main(int argc, char** argv) {
 #endif
     // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
     // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
+    // [claude] E730: on HIP, and on a layer split (a cache per GPU), the caches are VMM arenas mapped whole at open
+    // (ExpertCache::set_vmm_map_bytes): `VRAM <reserve_mib>|- [device]` unmaps / maps 2 MiB chunks of one card's cache.
+    // One CUDA GPU keeps #533's segments.
     if (o.vram_elastic) {
+        const bool use_vmm =
+#if defined(STRATA_USE_HIP)
+            true;
+#else
+            multi_gpu;
+#endif
         const char* why = !o.serve ? "it works between requests of --serve"
-                        : multi_gpu ? "a layer split has a cache per GPU"
                         : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                       [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
-                        : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
-#if defined(STRATA_USE_HIP)
-        if (why == nullptr) why = "it is NVIDIA-only for now";
-#endif
+                        : !use_vmm && o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64"
+                        : use_vmm && !strata::core::vmm_available() ? "this GPU and runtime have no virtual memory management"
+                        : nullptr;
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
             o.vram_elastic = false;
+        } else if (use_vmm) {
+            vram_vmm = true;
+            strata::core::ExpertCache::set_vmm(true);
+            if (multi_gpu) strata::core::vmm_set_access_all(true);   // the prompt path's peer copies touch the caches
+            xcache.set_vmm_map_bytes(kVmmMapAll);
+            std::fprintf(stderr, "strata generate: --vram-elastic: the expert cache%s in %llu KiB chunks of virtual memory%s\n",
+                         multi_gpu ? " of every GPU" : "", (unsigned long long) (strata::core::vmm_granularity() >> 10),
+                         multi_gpu ? ", readable by every GPU" : "");
         } else {
             xcache.set_segment_bytes(o.vram_segment_mib << 20);
         }
@@ -9929,6 +9947,7 @@ int main(int argc, char** argv) {
         // try said.  Nothing changes when the first open works.
         bool stage_open = false;
         st.cache.set_slot_guard(slot_guard);   // STRATA_MMQ_DIRECT: the stages' prompt MMQ reads their own slots
+        if (vram_vmm) st.cache.set_vmm_map_bytes(kVmmMapAll);   // [claude] E730: this card's cache resizes on its own
         for (int attempt = 0; !sized.empty(); ++attempt) {
             stage_open = native_pack ? st.cache.open_sized(sized, g.n_layers, g.n_expert, err)
                                      : st.cache.open((int64_t) sized.size(), g.n_layers, g.n_expert, (int64_t) lay.max_blob, err);
@@ -16000,7 +16019,15 @@ int main(int argc, char** argv) {
             // the driver page GPU memory, and a verify graph spinning on a host flag then never finishes
             const int64_t free_mib = (int64_t) (free_b >> 20);
             g_startup_vram_free_mib.store(free_mib);   // the first request's note compares with this
-            if (free_mib >= 256) {
+            // [claude] E739: under a loaded STRATA_VRAM_CALIB the reserve is the measured need + growth + margin, so a
+            // figure under the fixed bars is the plan, not a shortage; warn only when the card is below the margin itself
+            const bool cal_ok0 = vcal::st().loaded && vcal::reserve_mib(0) >= 0 && free_mib >= vcal::st().margin_mib;
+            if (free_mib < 256 && cal_ok0) {
+                std::fprintf(stderr, "strata serve: %lld MiB of VRAM free with everything loaded (STRATA_VRAM_CALIB: the "
+                                     "measured need plus a %lld MiB margin; not LOW)\n", (long long) free_mib,
+                             vcal::st().margin_mib);
+                rss_probe("serving");
+            } else if (free_mib >= 256) {
                 std::fprintf(stderr, "strata serve: %lld MiB of VRAM free with everything loaded\n", (long long) free_mib);
 #ifdef _WIN32
                 if (free_mib < 512 && o.prefill_auto)   // #1275: said, never changed (the chunk is the operator's to cap)
@@ -16043,7 +16070,11 @@ int main(int argc, char** argv) {
                 if (cudaMemGetInfo(&sf, &stot) != cudaSuccess) { (void) cudaGetLastError(); continue; }
                 const int64_t sf_mib = (int64_t) (sf >> 20);
                 const int later_reserve = o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
-                if (sf_mib >= 512)
+                if (sf_mib < 512 && vcal::st().loaded && vcal::reserve_mib(stp->dev) >= 0 && sf_mib >= vcal::st().margin_mib)
+                    std::fprintf(stderr, "strata serve: CUDA%d: %lld MiB of VRAM free with everything loaded (STRATA_VRAM_CALIB: "
+                                         "the measured need plus a %lld MiB margin; not LOW)\n", stp->dev, (long long) sf_mib,
+                                 vcal::st().margin_mib);   // [claude] E739
+                else if (sf_mib >= 512)
                     std::fprintf(stderr, "strata serve: CUDA%d: %lld MiB of VRAM free with everything loaded\n", stp->dev,
                                  (long long) sf_mib);
                 else
@@ -16438,39 +16469,104 @@ int main(int argc, char** argv) {
         // loan moves down to the end of what is left (a smaller chunk when it no longer fits).  A grow maps them
         // again and puts each slot's expert back (or, when the adaptive tier already brought that one back, the
         // most-routed missing expert of the same layer); the adaptive tier carries on from there.
-        std::vector<std::pair<int32_t, int32_t>> vram_evicted;   // (residency index, slot) the shrinks took
-        const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
-        auto relend = [&]() {   // the prompt path's loan: the end of the slots left, its chunk as large as fits
-            if (pf_parts.empty() || pf_parts[0].first < 0) return;
-            PfPart& p = pf_parts[0];
-            const int64_t live = xcache.slots();
-            auto fits = [&](int64_t c) {
+        // [claude] E730: per card.  `VRAM <reserve_mib>|- [device]` (#2522's syntax): one card's cache, or every card's
+        // without a device; `-` (or nothing) is each card's start reserve.  device = the engine's number: 0 the main card,
+        // a later stage its CUDA number.  Each card's cache shrinks or grows against its own free VRAM, only its own
+        // layers' rows lose or regain a slot (slot numbers are per cache), then every residency table is uploaded and the
+        // prompt path's loan laid out again on the caches as they are.  One report line per card, then VRAM-DONE.
+        struct VramTarget {
+            strata::core::ExpertCache* cache;
+            int dev;          // the engine's device number (0: the main card)
+            int on;           // the device to make current for it
+            int64_t lb, le;   // the layers whose rows it holds
+            size_t idx;       // 0: the main card, k: stages[k - 1]
+        };
+        auto vram_targets = [&]() {
+            std::vector<VramTarget> v;
+            v.push_back({&xcache, 0, primary_device, 0, multi_gpu ? (int64_t) split_at[0] : (int64_t) g.n_layers, 0});
+            size_t k = 1;
+            for (auto& st : stages) v.push_back({&st->cache, st->dev, st->dev, st->lb, st->le, k++});
+            return v;
+        };
+        std::vector<std::vector<std::pair<int32_t, int32_t>>> vram_evicted(1 + stages.size());   // per card: (row, slot)
+        const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole caches
+        auto relend = [&]() {   // the prompt path's loan: the end of each cache's slots, the largest chunk every cache lends
+            auto fits_all = [&](int64_t c) {
+                for (const PfPart& p : pf_parts) {
+                    if (p.first < 0 || p.cache == nullptr) continue;   // this part keeps its own buffers
+                    const int64_t live = p.cache->slots();
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
-                // the cap with the auto scan's tail (fit_out_rule.hpp), the floor with today's (the start-up layout)
-                const int64_t k = part_slots(p, c, o.prefill_auto ? pf_fit_tail : -1);
-                const int64_t k_floor = part_slots(p, c);
-                return k > 0 && k_floor > 0 && k_floor + g_lend_keep <= live && !(o.prefill_auto && k * 100 > kAutoLendPct * live);
+                    // the cap with the auto scan's tail (fit_out_rule.hpp), the floor with today's (the start-up layout)
+                    const int64_t k = part_slots(p, c, o.prefill_auto ? pf_fit_tail : -1), k_floor = part_slots(p, c);
+                    if (k <= 0 || k_floor <= 0 || k_floor + g_lend_keep + p.keep_head > live) return false;
 #else
-                const int64_t k = part_slots(p, c);
-                return k > 0 && k + g_lend_keep <= live && !(o.prefill_auto && k * 100 > kAutoLendPct * live);
+                    const int64_t k = part_slots(p, c);
+                    if (k <= 0 || k + g_lend_keep + p.keep_head > live) return false;
 #endif
+                    if (o.prefill_auto && k * 100 > kAutoLendPct * live) return false;
+                }
+                return true;
             };
             int64_t c = chunk_full;
-            while (c > 256 && !fits(c)) c = std::max<int64_t>(256, c / 2 / 256 * 256);
+            while (c > 256 && !fits_all(c)) c = std::max<int64_t>(256, c / 2 / 256 * 256);
             o.prefill_chunk = c;
-            p.first = (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
-            p.first_now = -1;   // laid out again at the next loan
+            for (PfPart& p : pf_parts) {
+                if (p.first < 0 || p.cache == nullptr) continue;
+                p.first = (int32_t) std::max<int64_t>(0, p.cache->slots() - part_slots(p, c));
+                p.first_now = -1;   // laid out again at the next loan
+            }
+        };
+        // [claude] E730 (E729): the adaptive tier settles before a cache moves: its round in flight runs to the end
+        // (Idle) and its job is idle, then every card drains.  E729: with only a quiesce, a round's copies still landed in
+        // the slots a grow had just refilled (non-finite logits in the next window, ~3% of grows; 0 of 150 with the tier off).
+        auto adapt_stop = [&](std::string& e) -> bool {
+            adapt_quiesce();
+            for (int k = 0; k < 10000 && astate != AState::Idle; ++k)
+                if (!adapt_tick(true)) { e = "VRAM: an adaptive round failed while the cache was settling"; return false; }
+            if (astate != AState::Idle) { e = "VRAM: the adaptive tier did not settle"; return false; }
+            if (ajob) ajob->wait();
+            int nd = 1;
+            cudaGetDeviceCount(&nd);
+            for (int d = 0; d < nd; ++d) {
+                const strata::core::OnDevice on(d);
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    e = std::string("VRAM: CUDA") + std::to_string(d) + ": " + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            return true;
         };
         auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
-            // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
-            char* end = nullptr;
-            const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
-            const long long reserve = bare ? (long long) o.vram_reserve_mib : std::strtoll(cmd.c_str() + 4, &end, 10);
-            if (!bare && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
-            if (!xcache.segmented()) {
-                e = "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)";
-                return false;
+            const char* q = cmd.c_str() + 4;
+            while (*q == ' ') ++q;
+            long long reserve = -1;   // -1: the bare form or the dash: each card's own start reserve
+            int want_dev = -1;        // -1: every card of the run
+            if (*q != '\0') {
+                if (*q == '-' && (q[1] == '\0' || q[1] == ' ')) ++q;
+                else {
+                    char* end = nullptr;
+                    reserve = std::strtoll(q, &end, 10);
+                    if (end == q || reserve < 0) { e = "expected: VRAM [reserve_mib|- [device]]"; return false; }
+                    q = end;
+                }
+                while (*q == ' ') ++q;
+                if (*q != '\0') {
+                    char* end = nullptr;
+                    const long long d = std::strtoll(q, &end, 10);
+                    while (end != nullptr && *end == ' ') ++end;
+                    if (end == q || end == nullptr || *end != '\0' || d < 0) { e = "expected: VRAM [reserve_mib|- [device]]"; return false; }
+                    want_dev = (int) d;
+                }
             }
+            std::vector<VramTarget> targets;
+            for (const VramTarget& t : vram_targets())
+                if (want_dev < 0 || t.dev == want_dev) targets.push_back(t);
+            if (targets.empty()) { e = "VRAM: this run has no GPU " + std::to_string(want_dev); return false; }
+            for (const VramTarget& t : targets)
+                if (!t.cache->resizable()) {
+                    e = "VRAM needs an engine started with --vram-elastic (--serve)";
+                    return false;
+                }
             if (src.complement_ready()) {
                 e = "VRAM: not with the resident low-RAM mode (the cache holds experts RAM does not)";
                 return false;
@@ -16479,83 +16575,219 @@ int main(int argc, char** argv) {
             for (const PfPart& p : pf_parts)
                 if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
             if (!ver.wait_commit(e)) return false;
-            adapt_quiesce();                         // the adaptive tier's swaps in flight land first (async too)
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                e = std::string("VRAM: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
+            for (auto& st : stages)
+                if (!st->ver.wait_commit(e)) return false;
+            if (!adapt_stop(e)) return false;
+            // `-` / bare: back to the start.  Every cache started mapped whole (kVmmMapAll), so that is "grow to the full
+            // arena", keeping at least kVramFloorMib free on the card (E724's margin) when another program still holds VRAM.
+            // (Not the start reserve: the start sized the cache with the reserve AND what is allocated after it, so a grow to
+            // "reserve free" left a later stage short of its start size - 5009 -> 4713 slots in E728.)
+            // [claude] E730h debug: STRATA_VRAM_FLOOR_MIB overrides the floor (does a grow to a nearly full card corrupt slots?)
+            static const long long kVramFloorMib = [] { const char* v = std::getenv("STRATA_VRAM_FLOOR_MIB"); return v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : 192LL; }();
+            auto start_reserve = [&](const VramTarget&) -> long long { return kVramFloorMib; };
             const auto t0 = Clock::now();
-            size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
-            const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
-            const int64_t before = xcache.slots();
-            // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
-            const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
-                g_lend_keep + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
-            std::string note;
-            if ((int64_t) free_b < want_free) {
-                const int64_t floor_b = xcache.bytes_of(floor_slots);
-                int64_t keep = mapped - (want_free - (int64_t) free_b);
-                if (keep < floor_b) {
-                    keep = floor_b;
-                    note = " (the cache keeps its smallest size: the prompt path's buffers)";
-                }
-                // a shrink the driver refused part way has given segments back too: the slots past what stays mapped
-                // hold nothing either way, so the tables and the loan follow what is left before the error goes out
-                const bool shrunk = xcache.shrink(keep, e);
-                strata::core::evict_slots_past(host_res, xcache.slots(), vram_evicted);
-                res_upload();
-                if (!shrunk) {
-                    relend();
-                    return false;
-                }
-            } else if (mapped < xcache.full_bytes()) {
-                std::string gerr;
-                if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
-                const int64_t live = xcache.slots();
-                std::string ferr;
-                std::vector<std::pair<int32_t, int32_t>> keep_out;
-                for (const auto& [i, slot] : vram_evicted) {
-                    if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
-                    const int64_t layer = i / g.n_expert;
-                    int64_t pick = i;
-                    if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                        pick = -1;
-                        float best = -1.0f;
-                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                            const size_t j = (size_t) (layer * g.n_expert + ex);
-                            if (host_res[j] >= 0) continue;
-                            const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                            if (u > best) { best = u; pick = (int64_t) j; }
+            std::vector<int64_t> before(targets.size());
+            std::vector<long long> asked(targets.size());
+            std::vector<std::string> notes(targets.size());
+            bool moved = false, ok = true;
+            std::unordered_map<int32_t, int64_t> vv_wrote;   // [claude] E730d debug: slot -> the row the refill wrote there
+            const bool vv_on = [] { const char* v = std::getenv("STRATA_VRAM_VERIFY"); return v != nullptr && v[0] == '1'; }();
+            std::vector<uint8_t> vv_tmp;
+            int64_t vv_now_n = 0, vv_now_bad = 0;
+            for (size_t k = 0; k < targets.size() && ok; ++k) {
+                const VramTarget& t = targets[k];
+                strata::core::ExpertCache& xc = *t.cache;
+                auto& ev = vram_evicted[t.idx];
+                const strata::core::OnDevice on(t.on);
+                size_t free_b = 0, total_b = 0;
+                cudaMemGetInfo(&free_b, &total_b);
+                asked[k] = reserve >= 0 ? reserve : start_reserve(t);
+                const int64_t want_free = (int64_t) asked[k] << 20, mapped = xc.mapped_bytes();
+                before[k] = xc.slots();
+                auto owns = [&](size_t i) { const int64_t l = (int64_t) i / g.n_expert; return l >= t.lb && l < t.le; };
+                // what stays at least: the prompt path's smallest loan (256 tokens), the slots it must leave and the head
+                // the slot sessions use (E717)
+                int64_t floor_slots = g_lend_keep;
+                for (const PfPart& p : pf_parts)
+                    if (p.cache == t.cache && p.first >= 0) floor_slots += part_slots(p, 256) + p.keep_head;
+                floor_slots = std::min<int64_t>(xc.full_slots(), floor_slots);
+                if ((int64_t) free_b < want_free) {
+                    const int64_t floor_b = xc.bytes_of(floor_slots);
+                    int64_t keep = mapped - (want_free - (int64_t) free_b);
+                    if (keep < floor_b) { keep = floor_b; notes[k] = " (the cache keeps its smallest size: the prompt path's buffers)"; }
+                    if (!xc.shrink(keep, e)) ok = false;
+                    const int64_t live = xc.slots();
+                    for (size_t i = 0; i < host_res.size(); ++i)   // also after a shrink that stopped part-way
+                        if (owns(i) && host_res[i] >= live) {
+                            ev.emplace_back((int32_t) i, host_res[i]);
+                            host_res[i] = strata::core::kNotResident;
+                        }
+                    moved = true;
+                } else if (mapped < xc.full_bytes()) {
+                    std::string gerr;
+                    if (!xc.grow(mapped + ((int64_t) free_b - want_free), gerr)) notes[k] = " (" + gerr + ")";
+                    const int64_t live = xc.slots();
+                    std::string ferr;
+                    std::vector<std::pair<int32_t, int32_t>> keep_out;
+                    for (const auto& [i, slot] : ev) {
+                        if (!ok || slot >= live) { keep_out.emplace_back(i, slot); continue; }
+                        const int64_t layer = i / g.n_expert;
+                        int64_t pick = i;
+                        if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
+                            pick = -1;
+                            float best = -1.0f;
+                            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                const size_t j = (size_t) (layer * g.n_expert + ex);
+                                if (host_res[j] >= 0) continue;
+                                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
+                                if (u > best) { best = u; pick = (int64_t) j; }
+                            }
+                        }
+                        if (pick < 0) continue;
+                        // [claude] E730: a BLOCKING copy per slot.  blob_stable() falls back to blob() when the source has no
+                        // I/O prefetch, and blob()'s pointer for an expert outside RAM is a staging buffer that the NEXT blob()
+                        // call reuses: with queued copies, a later expert's bytes landed in earlier slots (V1b: 905 of 1370
+                        // refilled slots wrong, the next request non-finite).  The adaptive tier moves experts out of RAM, which
+                        // is why turning it off hid this (E729c).
+                        const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
+                        if (b == nullptr || !xc.fill_slot_blocking(slot, b, ferr,
+                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                            e = "VRAM: refilling the cache failed: " + ferr;
+                            ok = false;
+                            keep_out.emplace_back(i, slot);
+                            continue;
+                        }
+                        host_res[(size_t) pick] = slot;
+                        vv_wrote[slot] = pick;
+                        if (vv_on) {   // [claude] E730e debug: read the slot back at once (did the write land here?)
+                            const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+                            vv_tmp.resize(nb);
+                            if (cudaMemcpy(vv_tmp.data(), xc.device_slot(slot), nb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                std::memcmp(vv_tmp.data(), b, nb) != 0)
+                                ++vv_now_bad;
+                            ++vv_now_n;
                         }
                     }
-                    if (pick < 0) continue;
-                    const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
-                    if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
-                            (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
-                        e = "VRAM: refilling the cache failed: " + ferr;
-                        return false;
+                    ev.swap(keep_out);
+                    // the copies land before any table names their slots (a failed wait: nothing it queued is resident)
+                    if (!xc.sync_queued(ferr) || cudaDeviceSynchronize() != cudaSuccess) {
+                        e = "VRAM: " + (ferr.empty() ? std::string(cudaGetErrorString(cudaGetLastError())) : ferr);
+                        ok = false;
                     }
-                    srcp->note_async_read(b, nullptr);   // #1237: the queued copy reads a stage buffer; it is not recycled under it
-                    host_res[(size_t) pick] = slot;
+                    moved = true;
                 }
-                vram_evicted.swap(keep_out);
-                if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
-                res_upload();
             }
-            relend();
-            cudaMemGetInfo(&free_b, &total_b);
-            std::fprintf(stderr, "strata serve: VRAM %lld MiB kept free: the expert cache %lld -> %lld of %lld slots "
-                                 "(%.2f of %.2f GiB), %lld MiB free now, prompt chunk %lld, in %.0f ms%s\n",
-                         reserve, (long long) before, (long long) xcache.slots(), (long long) xcache.full_slots(),
-                         (double) xcache.mapped_bytes() / 1073741824.0, (double) xcache.full_bytes() / 1073741824.0,
-                         (long long) (free_b >> 20), (long long) o.prefill_chunk,
-                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), note.c_str());
-            std::printf("VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld "
-                        "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld\n", reserve,
-                        (long long) xcache.slots(), (long long) xcache.full_slots(),
-                        (long long) (xcache.mapped_bytes() >> 20), (long long) (xcache.full_bytes() >> 20),
-                        (long long) (free_b >> 20), (long long) o.prefill_chunk);
+            if (moved) {   // every exit after a move: the tables as they are, the loan laid out on the caches as they are
+                res_upload();
+                relend();
+            }
+            // [claude] E730 debug (local only): STRATA_VRAM_VERIFY=1 reads back every resident slot at or past the pre-grow
+            // size of each card that grew, and 64 untouched slots as a control, and compares them with their blobs
+            if (const char* vv = std::getenv("STRATA_VRAM_VERIFY"); vv != nullptr && vv[0] == '1')
+                for (size_t k = 0; k < targets.size(); ++k) {
+                    const VramTarget& t = targets[k];
+                    if (t.cache->slots() <= before[k]) continue;
+                    const strata::core::OnDevice on(t.on);
+                    cudaDeviceSynchronize();
+                    int64_t checked = 0, bad = 0, first_bad = -1, ctl_n = 0, ctl_bad = 0;
+                    std::vector<uint8_t> back;
+                    std::vector<std::pair<int64_t, int32_t>> bad_rows;
+                    for (size_t i = 0; i < host_res.size(); ++i) {
+                        const int64_t l = (int64_t) i / g.n_expert;
+                        if (l < t.lb || l >= t.le || host_res[i] < 0) continue;
+                        const int32_t slot = host_res[i];
+                        const bool ctl = slot < before[k];
+                        if (ctl && ctl_n >= 64) continue;
+                        const uint8_t* b = srcp->blob_stable(l, (int64_t) i % g.n_expert);
+                        const size_t n = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                        if (b == nullptr) continue;
+                        back.resize(n);
+                        if (cudaMemcpy(back.data(), t.cache->device_slot(slot), n, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            ++bad;
+                            continue;
+                        }
+                        const bool diff = std::memcmp(back.data(), b, n) != 0;
+                        if (ctl) { ++ctl_n; ctl_bad += diff; continue; }
+                        ++checked;
+                        if (diff) { ++bad; if (first_bad < 0) first_bad = slot; bad_rows.emplace_back((int64_t) i, slot); }
+                    }
+                    // [claude] E730d debug: what a bad slot holds - zeros, another row of the table (two rows naming one
+                    // slot), or which expert of its layer; and the bad slots' range
+                    if (!bad_rows.empty()) {
+                        std::unordered_map<int32_t, int> per_slot;
+                        int64_t dup_slots = 0;
+                        for (size_t i = 0; i < host_res.size(); ++i) {
+                            const int64_t l = (int64_t) i / g.n_expert;
+                            if (l >= t.lb && l < t.le && host_res[i] >= 0 && ++per_slot[host_res[i]] == 2) ++dup_slots;
+                        }
+                        int32_t lo = INT32_MAX, hi = -1;
+                        int64_t bad_dup = 0;
+                        for (const auto& [i, slot] : bad_rows) { lo = std::min(lo, slot); hi = std::max(hi, slot); bad_dup += per_slot[slot] > 1; }
+                        std::fprintf(stderr, "strata vram-verify:   bad slots %d..%d; slots named by 2+ rows on this card: %lld (of them bad: %lld)\n",
+                                     (int) lo, (int) hi, (long long) dup_slots, (long long) bad_dup);
+                        for (size_t k2 = 0; k2 < bad_rows.size() && k2 < 6; ++k2) {
+                            const auto [i, slot] = bad_rows[k2];
+                            const int64_t l = i / g.n_expert;
+                            const size_t n = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                            back.resize(n);
+                            cudaMemcpy(back.data(), t.cache->device_slot(slot), n, cudaMemcpyDeviceToHost);
+                            bool zero = true;
+                            for (size_t z = 0; z < n && zero; ++z) zero = back[z] == 0;
+                            int d2d_eq = -1;   // [claude] E730e: the same slot through a device-side copy into a plain buffer
+                            {
+                                void* plain = nullptr;
+                                std::vector<uint8_t> via(n);
+                                if (cudaMalloc(&plain, n) == cudaSuccess) {
+                                    if (cudaMemcpy(plain, t.cache->device_slot(slot), n, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                                        cudaMemcpy(via.data(), plain, n, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                                        const uint8_t* bw = srcp->blob_stable(l, i % g.n_expert);
+                                        d2d_eq = bw != nullptr && std::memcmp(via.data(), bw, n) == 0 ? 1 : (std::memcmp(via.data(), back.data(), n) == 0 ? 0 : 2);
+                                    }
+                                    cudaFree(plain);
+                                }
+                                (void) cudaGetLastError();
+                            }
+                            int64_t match = -1, same_bytes = 0;
+                            for (int64_t ex = 0; ex < g.n_expert && match < 0; ++ex) {
+                                const uint8_t* b2 = srcp->blob_stable(l, ex);
+                                if (b2 != nullptr && std::memcmp(back.data(), b2, n) == 0) match = ex;
+                            }
+                            if (const uint8_t* b3 = srcp->blob_stable(l, i % g.n_expert))
+                                for (size_t z = 0; z < n; ++z) same_bytes += back[z] == b3[z];
+                            std::fprintf(stderr, "strata vram-verify:   row %lld (layer %lld expert %lld) slot %d: zero %d, holds expert %lld of "
+                                                 "its layer, %.1f%% bytes equal, %d rows name this slot, RAM %d, the refill wrote row %lld, d2d %d (1 blob, 0 same as D2H, 2 other)\n",
+                                         (long long) i, (long long) l, (long long) (i % g.n_expert), (int) slot, (int) zero,
+                                         (long long) match, 100.0 * (double) same_bytes / (double) n, per_slot[slot],
+                                         (int) src.has_resident(l, i % g.n_expert),
+                                         (long long) (vv_wrote.count(slot) ? vv_wrote[slot] : -1), d2d_eq);
+                        }
+                    }
+                    std::fprintf(stderr, "strata vram-verify: CUDA%d grew %lld -> %lld slots: %lld refilled slots checked, %lld differ "
+                                         "(first %lld); control %lld checked, %lld differ; read back at the refill: %lld of %lld differed\n", t.dev, (long long) before[k],
+                                 (long long) t.cache->slots(), (long long) checked, (long long) bad, (long long) first_bad,
+                                 (long long) ctl_n, (long long) ctl_bad, (long long) vv_now_bad, (long long) vv_now_n);
+                }
+            for (size_t k = 0; k < targets.size(); ++k) {
+                const VramTarget& t = targets[k];
+                const strata::core::OnDevice on(t.on);
+                size_t free_b = 0, total_b = 0;
+                cudaMemGetInfo(&free_b, &total_b);
+                std::fprintf(stderr, "strata serve: VRAM %lld MiB kept free on CUDA%d: the expert cache %lld -> %lld of %lld slots "
+                                     "(%.2f of %.2f GiB), %lld MiB free now, prompt chunk %lld, in %.0f ms%s\n",
+                             asked[k], t.dev, (long long) before[k], (long long) t.cache->slots(), (long long) t.cache->full_slots(),
+                             (double) t.cache->mapped_bytes() / 1073741824.0, (double) t.cache->full_bytes() / 1073741824.0,
+                             (long long) (free_b >> 20), (long long) o.prefill_chunk,
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), notes[k].c_str());
+                if (ok)
+                    std::printf("VRAM reserve_mib=%lld gpu=%d expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld "
+                                "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld\n", asked[k], t.dev,
+                                (long long) t.cache->slots(), (long long) t.cache->full_slots(),
+                                (long long) (t.cache->mapped_bytes() >> 20), (long long) (t.cache->full_bytes() >> 20),
+                                (long long) (free_b >> 20), (long long) o.prefill_chunk);
+            }
+            if (!ok) return false;
+            std::printf("VRAM-DONE\n");
             return true;
         };
         // ---- --batch: the slots of the batch windows
@@ -16617,6 +16849,8 @@ int main(int argc, char** argv) {
             bool rd_ck_due = false;        ///< its read is at rd_ck: the checkpoint is taken once nothing is in flight
             Clock::time_point rd_t0;
             double rd_ms = 0.0;
+            int64_t partial_dp_step = 0;   ///< [claude] E733b: a DP read that stopped here: its step (the rest, same chunks)
+            bool partial_dp_small = false;   ///< [claude] E733h: it stopped for a VRAM waiter (`BYIELD <slot> v`): the rest in small chunks
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
@@ -16769,6 +17003,8 @@ int main(int argc, char** argv) {
                 sl.cached = false;
                 sl.partial = false;
                 sl.partial_plan = ConvCheckpoint::PromptPlan{};
+                sl.partial_dp_step = 0;
+                sl.partial_dp_small = false;
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                 sl.checks.clear();
@@ -16864,6 +17100,80 @@ int main(int argc, char** argv) {
             }
             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
             return true;
+        };
+        // [claude] E733b debug (STRATA_DP_YIELD_HASH=1): a fingerprint of every stage's session over [0, L) - the GDN
+        // state (per GDN layer), the PLE history and the indexer's tail / dead / block position / pooled rows up to and
+        // with the spare row (per QSA layer) - printed where a DP read gives way (before the park) and where it goes on
+        // (after the slot is back, before the rest is read): the same position, so the two must match.  K/V not covered.
+        auto dbg_state_hash = [&](const char* tag, int64_t L) {
+            static const bool on = [] { const char* v = std::getenv("STRATA_DP_YIELD_HASH"); return v != nullptr && v[0] == '1'; }();
+            if (!on) return;
+            std::vector<uint8_t> hb(1 << 16);
+            auto hdev = [&](const void* p, size_t bytes, uint64_t h) -> uint64_t {
+                for (size_t off = 0; p != nullptr && off < bytes;) {
+                    const size_t n = std::min(hb.size(), bytes - off);
+                    if (cudaMemcpy(hb.data(), static_cast<const uint8_t*>(p) + off, n, cudaMemcpyDefault) != cudaSuccess) return h ^ 0xdeadull;
+                    h = fnv1a(hb.data(), n, h);
+                    off += n;
+                }
+                return h;
+            };
+            const int64_t blk = std::max<int64_t>(1, strata::kernels::qsa_real_shapes().idx_block);
+            for (size_t k = 0; k <= stages.size(); ++k) {
+                strata::core::SessionState& S = k == 0 ? ss : stages[k - 1]->ss;
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                (void) cudaDeviceSynchronize();
+                const ConvStateSizes z = conv_state_sizes(g, S);
+                std::string gl, ql;
+                char b[24];
+                const uint64_t h0 = 1469598103934665603ull;
+                const size_t per = S.gdn_alloc > 0 ? z.gdn / (size_t) S.gdn_alloc : 0;
+                uint64_t hg = h0;
+                for (int64_t i = 0; i < S.gdn_alloc; ++i) {
+                    const uint64_t hi = hdev((const uint8_t*) S.gdn_state + i * per, per, h0);
+                    hg = fnv1a(&hi, sizeof hi, hg);
+                    std::snprintf(b, sizeof b, "%04llx ", (unsigned long long) (hi & 0xffff)); gl += b;
+                }
+                const uint64_t hp = hdev(S.ple_hist, S.ple_hist ? z.ple : 0, h0);
+                uint64_t ht = h0, hd = h0, hbp = h0, hpool = h0;
+                for (int64_t j = 0; j < S.qsa_alloc; ++j) {
+                    const strata::core::QsaState& st = S.qsa_states[S.qsa_ord0 + j];
+                    ht = hdev(st.idx_tail, z.tail, ht);
+                    hd = hdev(st.idx_dead, z.dead, hd);
+                    hbp = hdev(st.idx_block_pos, z.block_pos, hbp);
+                    const int64_t rows = std::min<int64_t>(L / blk + 1, st.idx_pooled_rows);
+                    const uint64_t hq = hdev(st.idx_pooled, (size_t) (rows * g.idx_key_dim) * 4, h0);
+                    hpool = fnv1a(&hq, sizeof hq, hpool);
+                    std::snprintf(b, sizeof b, "%04llx ", (unsigned long long) (hq & 0xffff)); ql += b;
+                    // K/V over [0, L): the bytes a slot copy moves (conversation_kv_save), per layer, and K in 16 byte
+                    // ranges (to see whether a difference starts at the front or near L)
+                    strata::core::ConversationKv img;
+                    std::string ke;
+                    if (strata::core::conversation_kv_save(img, st, g, L, false, ke)) {
+                        auto hbuf = [&](const strata::core::ConversationBuffer& cb, size_t off, size_t cnt, uint64_t h) {
+                            cb.visit(off, cnt, [&](const uint8_t* p, size_t n, size_t) { h = fnv1a(p, n, h); return true; });
+                            return h;
+                        };
+                        const uint64_t hk = hbuf(img.k, 0, img.k.size(), h0), hv = hbuf(img.v, 0, img.v.size(), h0),
+                                       hs = hbuf(img.v_scale, 0, img.v_scale.size(), hbuf(img.k_scale, 0, img.k_scale.size(), h0));
+                        std::string kr;
+                        const size_t seg = (img.k.size() + 15) / 16;
+                        for (size_t r = 0; seg > 0 && r * seg < img.k.size(); ++r) {
+                            const uint64_t hr = hbuf(img.k, r * seg, std::min(seg, img.k.size() - r * seg), h0);
+                            std::snprintf(b, sizeof b, "%03llx ", (unsigned long long) (hr & 0xfff)); kr += b;
+                        }
+                        std::fprintf(stderr, "strata serve: YIELD_KV %s L=%lld stage %zu qsa %lld k=%016llx v=%016llx scales=%016llx "
+                                             "bytes=%zu | k/16 %s\n", tag, (long long) L, k, (long long) j, (unsigned long long) hk,
+                                     (unsigned long long) hv, (unsigned long long) hs, img.k.size(), kr.c_str());
+                    } else {
+                        std::fprintf(stderr, "strata serve: YIELD_KV %s qsa %lld: %s\n", tag, (long long) j, ke.c_str());
+                    }
+                }
+                std::fprintf(stderr, "strata serve: YIELD_HASH %s L=%lld stage %zu gdn=%016llx ple=%016llx tail=%016llx dead=%016llx "
+                                     "bpos=%016llx pooled=%016llx | gdn/layer %s| pooled/qsa %s\n", tag, (long long) L, k,
+                             (unsigned long long) hg, (unsigned long long) hp, (unsigned long long) ht, (unsigned long long) hd,
+                             (unsigned long long) hbp, (unsigned long long) hpool, gl.c_str(), ql.c_str());
+            }
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             if (!slot_borrow(e)) return false;   // [claude] STRATA_SLOT_LAZY
@@ -18363,7 +18673,14 @@ int main(int argc, char** argv) {
             }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
-                if (batch_on()) verr = "VRAM: not while batch slots are decoding";
+                // [claude] E730-E: also while batch slots decode.  Here nothing is in flight: the pipelined loop drained above
+                // (every line but BSTOP), and batch_step returns with each stage's stream synchronised (run_slot_rows) and
+                // its draft graphs finished - the point where the adaptive tier swaps between windows too.  The slot sessions
+                // sit in the cache's head (E717), which vram_command's floor keeps; a prompt loan still out is refused there.
+                // STRATA_VRAM_BATCH=0: refused as before.
+                static const bool vram_batch = [] { const char* v = std::getenv("STRATA_VRAM_BATCH"); return v == nullptr || v[0] != '0'; }();
+                if (batch_on() && !vram_batch) verr = "VRAM: not while batch slots are decoding";
+                else if (piped && !pipe_drain()) return 1;
                 else vram_command(line, verr);
                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
                 std::fflush(stdout);
@@ -19206,6 +19523,8 @@ int main(int argc, char** argv) {
             // where it goes on; read_part reads the rest of that segment in its chunks
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
+            int64_t dp_force_at = -1, dp_force_step = 0;   // [claude] E733b: a DP read going on here keeps this step
+            int64_t dp_force_cap = 0;   // [claude] E733h: ... or, after a VRAM waiter, chunks of at most this (balanced, even count)
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
             if (o.prompt_cache > 0 && req_imgs.empty())
                 for (int b = 0; b < (int) bs.size(); ++b) {
@@ -19691,6 +20010,20 @@ int main(int argc, char** argv) {
                         resume_plan_end = resume_plan.to;
                         bs[(size_t) slot_source].partial = false;
                         bs[(size_t) slot_source].partial_plan = {};
+                        if (bs[(size_t) slot_source].partial_dp_step > 0) {   // [claude] E733b
+                            dp_force_at = slot_tokens;
+                            dp_force_step = bs[(size_t) slot_source].partial_dp_step;
+                            // [claude] E733h STRATA_DP_YIELD_SMALL=N (256-multiple, 0 off): a read that gave way to a VRAM
+                            // waiter (an image is coming once its encoder is up) goes on in N-token chunks, so the image's
+                            // own request finds a boundary soon; a read that gave way to a request keeps its step
+                            if (bs[(size_t) slot_source].partial_dp_small) {
+                                static const int64_t small = [] { const char* v = std::getenv("STRATA_DP_YIELD_SMALL");
+                                    const long long x = v != nullptr ? std::atoll(v) : 0; return (int64_t) (x / 256 * 256); }();
+                                if (small > 0 && small < dp_force_step) dp_force_cap = small;   // (run: balanced under it)
+                            }
+                        }
+                        bs[(size_t) slot_source].partial_dp_step = 0;
+                        bs[(size_t) slot_source].partial_dp_small = false;
                     }
                     // the slot's checkpoints come along (the one continued from, and any shorter one: prefixes of what
                     // was copied back, their K/V cells with it), so the chain keeps its branch points and the parked
@@ -20695,6 +21028,12 @@ int main(int argc, char** argv) {
                     return true;
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
+                // [claude] E733b (STRATA_DP_YIELD=1): a DP read in one run can stop at a chunk boundary for a BYIELD.
+                // dp_want: set around such a run; dp_stopped: the absolute position it stopped at (-1: read all);
+                // dp_step_used: the step it planned; a read that goes on at dp_force_at keeps dp_force_step.
+                const std::function<bool()>* dp_want = nullptr;
+                int64_t dp_stopped = -1, dp_step_used = 0;
+                int64_t dp_min_rest = 0;   // [claude] E733b: what give_way needs left after a stop (set where C_read is known)
                 auto run = [&](int64_t q, int64_t r) -> bool {
                     // [claude] STRATA_DP_TRACE=1: why a read did or did not take the DP path
                     static const bool dp_trace = [] { const char* v = std::getenv("STRATA_DP_TRACE"); return v != nullptr && v[0] == '1'; }();
@@ -20710,9 +21049,40 @@ int main(int argc, char** argv) {
                         const int64_t head = dp_head(q);
                         if (head > 0 && !sp.run(ids.data() + q, head, q, e)) return false;
                         std::string de;
-                        if (strata::prefill::Prefill::run_dp(sp, stages[0]->sp, ids.data() + q + head, r - q - head, q + head,
-                                                             o.prefill_chunk, kDpMinLast, de))
+                        int64_t fstep = dp_force_at == q + head ? dp_force_step : 0;
+                        if (fstep > 0 && dp_force_cap > 0) {
+                            // [claude] E733h: the plan's own rule (an even number of balanced 256-multiple chunks, the last on
+                            // b) with the cap as the chunk, so the last chunk is not a stub run_dp_ex refuses
+                            const int64_t nn = r - q - head;
+                            int64_t k = std::max<int64_t>(2, (nn + dp_force_cap - 1) / dp_force_cap);
+                            if (k & 1) ++k;
+                            int64_t st2 = ((nn + k - 1) / k + 255) / 256 * 256;
+                            while (k > 2 && nn - (k - 1) * st2 < kDpMinLast) {   // the last chunk >= kDpMinLast: fewer chunks
+                                k -= 2;
+                                st2 = ((nn + k - 1) / k + 255) / 256 * 256;
+                            }
+                            if (st2 > 0 && st2 < fstep && nn - (k - 1) * st2 >= kDpMinLast) {
+                                std::fprintf(stderr, "strata serve: DP read gave way to a VRAM waiter: the rest (%lld tokens) in "
+                                                     "%lld chunks of %lld (was %lld, STRATA_DP_YIELD_SMALL %lld)\n", (long long) nn,
+                                             (long long) k, (long long) st2, (long long) fstep, (long long) dp_force_cap);
+                                fstep = st2;
+                            }
+                        }
+                        if (fstep > 0) dbg_state_hash("resume", q + head);   // [claude] E733b debug
+                        dp_force_at = -1;
+                        dp_force_step = 0;
+                        dp_force_cap = 0;
+                        int64_t st = -1;
+                        if (strata::prefill::Prefill::run_dp_ex(sp, stages[0]->sp, ids.data() + q + head, r - q - head, q + head,
+                                                                o.prefill_chunk, kDpMinLast, fstep, dp_want,
+                                                                dp_min_rest > 0 ? dp_min_rest : std::max<int64_t>(sp.chunk(), o.short_read),
+                                                                &st, &dp_step_used, de)) {
+                            dp_stopped = st > 0 ? q + head + st : -1;
+                            if (fstep > 0)
+                                std::fprintf(stderr, "strata serve: DP read goes on at %lld with the step it stopped with (%lld)\n",
+                                             (long long) (q + head), (long long) fstep);
                             return true;
+                        }
                         if (de.rfind("prefill DP: the p", 0) != 0) { e = de; return false; }
                         std::fprintf(stderr, "strata serve: %s - the layer pipeline reads it\n", de.c_str());
                         if (head > 0) {
@@ -21192,6 +21562,66 @@ int main(int argc, char** argv) {
                     }
                 }
                 int64_t piece = piece_now();
+                // [claude] E733b (STRATA_DP_YIELD=1): the whole rest in one run - a DP read there stops at a chunk
+                // boundary when a BYIELD is waiting, gives way into its slot as between pieces, or reads on from there
+                // (the same step: the same chunks) when it cannot.  Off: one run, as before.
+                static const bool dp_yield = [] { const char* v = std::getenv("STRATA_DP_YIELD"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
+                if (piece <= 0 && dp_yield && dp_on) {
+                    // [claude] E733b debug: STRATA_DP_SPLIT_AT=<position> stops the first DP run exactly there with no BYIELD
+                    // and reads on in place with the same step (no slot round trip)
+                    static const int64_t split_at = [] { const char* v = std::getenv("STRATA_DP_SPLIT_AT"); return v ? std::atoll(v) : 0LL; }();
+                    bool split_done = split_at <= 0;
+                    const std::function<bool()> want = [&] {
+                        if (!split_done) return true;
+                        std::lock_guard<std::mutex> lk(in_mu);
+                        for (const std::string& l : in_lines)
+                            if (l.rfind("BYIELD ", 0) == 0) return true;
+                        return false;
+                    };
+                    dp_min_rest = std::max<int64_t>(C_read, o.short_read);   // = give_way's own test
+                    for (int64_t q = a0; q < b0;) {
+                        dp_stopped = -1;
+                        dp_want = &want;
+                        const bool ok = run(q, b0);
+                        dp_want = nullptr;
+                        if (!ok) return false;
+                        split_done = true;
+                        if (dp_stopped < 0 || dp_stopped <= q || dp_stopped >= b0) return true;
+                        q = dp_stopped;
+                        int ys = -1;
+                        bool ys_vram = false;
+                        {   // as between pieces: a BSTOP ends its slot at its next window; the BYIELD is for this read
+                            std::lock_guard<std::mutex> lk(in_mu);
+                            for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                if (it->rfind("BSTOP ", 0) == 0) {
+                                    const int bb = std::atoi(it->c_str() + 6);
+                                    if (bb >= 0 && bb < (int) bs.size()) bs[(size_t) bb].stop = true;
+                                    it = in_lines.erase(it);
+                                } else if (it->rfind("BYIELD ", 0) == 0 && ys < 0) {
+                                    ys = std::atoi(it->c_str() + 7);
+                                    ys_vram = it->size() >= 2 && it->compare(it->size() - 2, 2, " v") == 0;   // [claude] E733h
+                                    it = in_lines.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        }
+                        std::fprintf(stderr, "strata serve: DP read stopped at %lld of %lld for BYIELD %d (step %lld)\n",
+                                     (long long) q, (long long) b0, ys, (long long) dp_step_used);
+                        dbg_state_hash("park", q);   // [claude] E733b debug
+                        if (ys >= 0 && give_way(ys, q, e)) {
+                            if (yielded_slot >= 0) {
+                                bs[(size_t) yielded_slot].partial_dp_step = dp_step_used;
+                                bs[(size_t) yielded_slot].partial_dp_small = ys_vram;   // [claude] E733h
+                            }
+                            return false;
+                        }
+                        dp_force_at = q;   // not taken: on from here in the same chunks
+                        dbg_state_hash("inplace", q);   // [claude] E733b debug
+                        dp_force_step = dp_step_used;
+                    }
+                    return true;
+                }
                 if (piece <= 0) return run(a0, b0);
                 for (int64_t q = a0; q < b0;) {
                     const int64_t r = std::min(b0, q + piece);

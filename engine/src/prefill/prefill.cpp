@@ -4442,6 +4442,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             stopped_at_ = c0;
             break;
         }
+        // [claude] E733b: DP stops only where both paths stop, at a boundary neither has gone past.  Every path walks
+        // every boundary of the plan (the other path's chunks are skipped below), so the first path to see a stop
+        // wanted picks the first a-chunk start past both paths' last boundaries; each path ends when it reaches it.
+        if (dp && c0 > 0 && dp_link_ != nullptr && dp_want_stop_ != nullptr && *dp_want_stop_ && dp_stop_check(c0, n, pos0)) {
+            stopped_at_ = c0;
+            break;
+        }
         if (std::getenv("STRATA_TRACE")) {
             static Clock::time_point t0;   // process-wide: the stages run on different threads
             static bool set = false;
@@ -9749,6 +9756,10 @@ struct Prefill::DpLink {
     int dev[2] = {0, 0};
     bool mapped = false;   // peer access on both ways (dp_link_mapped)
     bool abort = false;
+    // [claude] E733b (run_dp_ex): the boundary both paths stop at (INT64_MAX: none decided) and the last boundary each
+    // path went past (-1: none); both under mu
+    int64_t stop_at = INT64_MAX;
+    int64_t passed[2] = {-1, -1};
     ~DpLink() {
         for (int i = 0; i < 2; ++i) {
             const core::OnDevice on(dev[i]);
@@ -9756,6 +9767,31 @@ struct Prefill::DpLink {
         }
     }
 };
+
+// [claude] E733b: see run_impl - true when this path ends its DP read at boundary c0
+bool Prefill::dp_stop_check(int64_t c0, int64_t n, int64_t pos0) {
+    std::lock_guard<std::mutex> lk(dp_link_->mu);
+    if (dp_link_->stop_at == INT64_MAX && (*dp_want_stop_)()) {
+        const int64_t past = std::max(dp_link_->passed[0], dp_link_->passed[1]);
+        const int64_t blk = std::max<int64_t>(1, strata::kernels::qsa_real_shapes().idx_block);
+        // STRATA_DP_YIELD=2: after any chunk, not only after one of b's: dp_publish hands every layer's state of the chunk
+        // just read to the other path's session (the owner's when it owns the layer), and the K/V goes to the shared
+        // host copy, so after one of a's chunks the owners hold the state too; the drafter has a's rows with
+        // STRATA_DP_MTP_ALL=1 (without it a's chunks never reach it, as in a whole read).  A read going on from there
+        // with the same step plans the rest with b first, as the uninterrupted plan has it.
+        static const bool any_chunk = [] { const char* v = std::getenv("STRATA_DP_YIELD"); return v != nullptr && v[0] == '2'; }();
+        static const int64_t split_at = [] { const char* v = std::getenv("STRATA_DP_SPLIT_AT"); return v ? std::atoll(v) : 0LL; }();   // debug
+        for (const DpChunk& ch : dp_plan_)
+            if ((split_at <= 0 || pos0 + ch.c0 == split_at) && (any_chunk || ch.who == 0) && ch.c0 > 0 && ch.c0 > past && ch.c0 >= c0 && (pos0 + ch.c0) % blk == 0 &&
+                n - ch.c0 > dp_min_rest_) {
+                dp_link_->stop_at = ch.c0;
+                break;
+            }
+    }
+    if (c0 >= dp_link_->stop_at) return true;
+    dp_link_->passed[dp_index_] = c0;
+    return false;
+}
 
 std::shared_ptr<Prefill::DpLink> Prefill::make_dp_link(int n_layers, int dev_a, int dev_b, std::string& err) {
     auto L = std::make_shared<DpLink>();
@@ -10152,6 +10188,13 @@ bool Prefill::dp_publish(int64_t l, int64_t k, int64_t p0, int64_t T, std::strin
 
 bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                      int64_t min_last, std::string& err) {
+    return run_dp_ex(a, b, tokens, n, pos0, chunk, min_last, 0, nullptr, 0, nullptr, nullptr, err);
+}
+
+bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
+                        int64_t min_last, int64_t force_step, const std::function<bool()>* want_stop, int64_t min_rest,
+                        int64_t* stopped, int64_t* step_out, std::string& err) {
+    if (stopped != nullptr) *stopped = -1;
     if (!a.dp_link_ || a.dp_link_ != b.dp_link_ || a.dp_peer_ != &b || b.dp_peer_ != &a) {
         err = "prefill DP: the two paths are not linked";
         return false;
@@ -10173,7 +10216,10 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     int64_t k = std::max<int64_t>(2, (n + C - 1) / C);
     if (k & 1) ++k;
     int64_t step = ((n + k - 1) / k + 255) / 256 * 256;
+    // [claude] E733b: a read going on from where an earlier one stopped keeps that read's step (the same chunks)
+    if (force_step > 0 && force_step % 256 == 0 && force_step <= C && force_step < n) step = force_step;
     if (step > C) { err = "prefill DP: the plan does not fit the chunk"; return false; }
+    if (step_out != nullptr) *step_out = step;
     std::vector<DpChunk> plan;
     for (int64_t c0 = 0; c0 < n; c0 += step) plan.push_back({c0, std::min(step, n - c0), (int64_t) plan.size(), 0});
     for (size_t i = 0; i < plan.size(); ++i) plan[i].who = ((plan.size() - 1 - i) % 2 == 0) ? 1 : 0;
@@ -10213,6 +10259,8 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         X.force_planned_ = false;
         X.dp_plan_ = plan;
         X.dp_active_ = true;
+        X.dp_want_stop_ = want_stop;   // [claude] E733b
+        X.dp_min_rest_ = std::max<int64_t>(0, min_rest);
         if (xm.wt != nullptr && P[1 - i]->impl_->wt != nullptr && xm.wt != P[1 - i]->impl_->wt)
             xm.wt->set_dp_fallback(P[1 - i]->impl_->wt);   // a trimmed stage: the other card's rows of its foreign layers
         X.dpw_begin();   // [claude] STRATA_DP_STAGE_W (no-op without it)
@@ -10221,6 +10269,8 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         std::lock_guard<std::mutex> lk(a.dp_link_->mu);
         for (int i = 0; i < 2; ++i) std::fill(a.dp_link_->pub[i].begin(), a.dp_link_->pub[i].end(), (int64_t) -1);
         a.dp_link_->abort = false;
+        a.dp_link_->stop_at = INT64_MAX;   // [claude] E733b
+        a.dp_link_->passed[0] = a.dp_link_->passed[1] = -1;
     }
     // the foreign sessions start from the owners' state at pos0: a fresh prompt's zeroed state, a resumed checkpoint,
     // or the live state of an earlier turn - never what the last DP prompt left in them
@@ -10343,10 +10393,24 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         X.stop_at_chunk = std::move(sv[i].sac);
         X.dpw_end();   // [claude] STRATA_DP_STAGE_W
         X.dp_active_ = false;
+        X.dp_want_stop_ = nullptr;   // [claude] E733b
+        X.dp_min_rest_ = 0;
         if (X.impl_->wt != nullptr) X.impl_->wt->set_dp_fallback(nullptr);
     }
+    // [claude] E733b: a read both paths ended early (run_dp_ex) read the tokens before the agreed boundary
+    int64_t n_read = n;
+    {
+        std::lock_guard<std::mutex> lk(a.dp_link_->mu);
+        const int64_t S = a.dp_link_->stop_at;
+        if (S != INT64_MAX && S > 0 && S < n && a.stopped_at_ == S && b.stopped_at_ == S) n_read = S;
+        else if (S != INT64_MAX && ok_a && ok_b && (a.stopped_at_ == S) != (b.stopped_at_ == S)) {
+            err = "prefill DP: the two paths did not stop at the same boundary";   // (cannot happen: both walk every boundary)
+            return false;
+        }
+    }
+    if (stopped != nullptr && n_read < n) *stopped = n_read;
     int32_t last[2] = {prev0[0], prev0[1]};
-    for (int64_t t = 0; t < n; ++t) { last[0] = last[1]; last[1] = (int32_t) tokens[t]; }
+    for (int64_t t = 0; t < n_read; ++t) { last[0] = last[1]; last[1] = (int32_t) tokens[t]; }
     for (int i = 0; i < 2; ++i) {
         P[i]->impl_->ss->ple_prev[0] = last[0]; P[i]->impl_->ss->ple_prev[1] = last[1];
         if (P[i]->dp_foreign_) { P[i]->dp_foreign_->ple_prev[0] = last[0]; P[i]->dp_foreign_->ple_prev[1] = last[1]; }

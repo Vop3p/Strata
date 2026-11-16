@@ -517,12 +517,13 @@ const WeightRef* WeightTable::find(const std::string& name) const {
     }
     const auto it = table_.find(name);
     const WeightRef* r = it == table_.end() ? nullptr : &it->second;
-    if (dp_fallback_ != nullptr && (r == nullptr || (r->data == nullptr && r->native_data == nullptr && r->hc_q8 == nullptr))) {
+    if (dp_fallback_ != nullptr && (r == nullptr || (r->data == nullptr && r->native_data == nullptr && r->hc_q8 == nullptr &&
+                                                     r->hc_i8 == nullptr))) {
         // the other table's own row only: both tables point at each other during a DP read, so a name neither holds
         // would otherwise recurse until the stack overflows (SIGSEGV)
         const auto ot = dp_fallback_->table_.find(name);
         const WeightRef* o = ot == dp_fallback_->table_.end() ? nullptr : &ot->second;
-        if (o != nullptr && (o->data != nullptr || o->native_data != nullptr || o->hc_q8 != nullptr)) return o;
+        if (o != nullptr && (o->data != nullptr || o->native_data != nullptr || o->hc_q8 != nullptr || o->hc_i8 != nullptr)) return o;
     }
     return r;
 }

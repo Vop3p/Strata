@@ -46,6 +46,7 @@
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_mmvq.hpp"   // [claude] STRATA_DP_STAGE_W: native_mmvq_weight_bytes
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -1539,6 +1540,7 @@ struct PrefillWarmer {
 };
 
 struct Prefill::Impl {
+    void* dp_room = nullptr;   // [claude] STRATA_DP_LAZY: the DP foreign session's room in this layout (carve)
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
@@ -2714,6 +2716,15 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 
 // Every device buffer of a chunk of T tokens, from the Alloc `alloc` (after the GEMM scratch and workspace): `init`
 // once, and `relayout` for a request's own chunk.  The order is `bytes_needed`'s.
+// [claude] STRATA_DP_LAZY: the DP foreign session's bytes per prompt path (keyed by the path's session), taken last by
+// bytes_needed_impl and carve (Prefill::set_dp_room)
+namespace {
+std::map<const core::SessionState*, uint64_t>& dp_rooms() { static std::map<const core::SessionState*, uint64_t> m; return m; }
+uint64_t dp_room_of(const core::SessionState* ss) { const auto it = dp_rooms().find(ss); return it == dp_rooms().end() ? 0 : it->second; }
+}  // namespace
+void Prefill::set_dp_room(const core::SessionState* owner, uint64_t bytes) { dp_rooms()[owner] = bytes; }
+bool Prefill::dp_room_ready() const { return impl_ && impl_->dp_room != nullptr; }
+
 bool Prefill::carve(size_t T, void* alloc) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
@@ -2866,6 +2877,10 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
     take_stage(o, ss, s, m.stage, ok);
+    {   // [claude] STRATA_DP_LAZY: the foreign session's room, last (bytes_needed_impl takes it last too)
+        const uint64_t room = dp_room_of(&ss);
+        m.dp_room = room > 0 ? (void*) o.take<uint8_t>((size_t) room, ok) : nullptr;
+    }
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
@@ -3748,6 +3763,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
+    if (const uint64_t room = dp_room_of(&ss)) o.take<uint8_t>((size_t) room, ok);   // [claude] STRATA_DP_LAZY (carve's last take)
     return o.used + (8u << 20);   // alignment slack
 }
 
@@ -4205,6 +4221,9 @@ struct KvaTap {
 };
 }  // namespace
 
+// DP: a residency entry with this bit is a slot of the OTHER GPU's cache (read over the peer link), not of this one's
+constexpr int32_t kDpPeerRes = 0x40000000;
+
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     // force_chunk is for this run only: taken before any early return can leave it to the next one
@@ -4218,6 +4237,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
+    // DP (run_dp): every layer here, every other chunk; the state of a layer this GPU does not own lives in
+    // the foreign session, and the PLE run is the one of the session holding layer 1
+    const bool dp = dp_active_;
+    auto owns_gdn = [](const core::SessionState& S, int64_t gi) { return gi >= S.gdn_ord0 && gi < S.gdn_ord0 + S.gdn_alloc; };
+    auto owns_qsa = [](const core::SessionState& S, int64_t qi) { return qi >= S.qsa_ord0 && qi < S.qsa_ord0 + S.qsa_alloc; };
+    // DP: a slot pointer of this path's residency entry (the peer's cache for kDpPeerRes entries) and the slot of THIS
+    // GPU's cache it names (-1 for the peer's: not in this GPU's slots)
+    auto res_ptr = [&m, this](int32_t s) -> const uint8_t* {
+        return (s & kDpPeerRes) ? dp_peer_->impl_->cache->device_slot(s & ~kDpPeerRes) : m.cache->device_slot(s);
+    };
+    auto res_cslot = [](int32_t s) -> int32_t { return (s & kDpPeerRes) ? -1 : s; };
+    core::PleRun& PR = (dp && dp_foreign_ != nullptr && !ss.ple.ready() && dp_foreign_->ple.ready()) ? dp_foreign_->ple : ss.ple;
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
     // stage, no capture).  Positions [0, kva_frontier) are approximated in the layers at and after the split.
     const KvaConfig& kva = kva_config();
@@ -4289,12 +4320,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
     const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
+    // DP (run_dp): the plan's chunk boundaries (both paths walk the same plan); else this run's chunk C
+    auto step_at = [C, dp, this, n](int64_t c0) -> int64_t {
+        if (dp) {
+            for (const DpChunk& c : dp_plan_)
+                if (c.c0 == c0) return c.T;
+            return n - c0;
+        }
+        return C;
+    };
+    // the next chunk this path reads after the one at c0 (DP: the next of its own; n: none)
+    auto next_mine = [&](int64_t c0) -> int64_t {
+        if (!dp) return c0 + step_at(c0);
+        bool after = false;
+        for (const DpChunk& c : dp_plan_) {
+            if (after && c.who == dp_index_) return c.c0;
+            if (c.c0 == c0) after = true;
+        }
+        return n;
+    };
     const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
     // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
     // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
     const bool pipe_chunked = hand_in_ == nullptr ? (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))
                                                   : pipe_chunked_;
-    const bool helped = single_chunk && bind_stage_helper(n);
+    const bool helped = !dp && single_chunk && bind_stage_helper(n);
     if (helped) std::swap(m.pp, m.help_pp);
     struct HelpScope {
         Impl& m;
@@ -4318,21 +4368,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // The PLE rows of a chunk are read from the model file on the host (an SSD read per missed row): the chunk
     // after this one is read on a thread while the GPU runs this one, into the other of two buffers.  The rows
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
-    const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
+    const bool ple_on = PR.ready() && LB <= 1 && 1 < LE;
     // the PLE block batched over the chunk: the pinned postops and a BF16 or GGUF-native key (else token by token);
     // STRATA_PLE_BATCH=0 keeps the per-token block (the A/B)
     const bool ple_batch_env = ple_batch_enabled();
     const bool ple_batch = ple_on && ple_batch_env && strata::kernels::ple_native_postops_enabled() &&
-                           (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
+                           (PR.w.key_bf16 != nullptr || PR.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(C, n - c0);
+    auto ple_gather = [&m, &PR, tokens, n, prev0, step_at](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = std::min(step_at(c0), n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
             const int32_t tok = (int32_t) tokens[c0 + t];
-            strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
+            strata::kernels::ngram_rows(&tok, pv, 1, PR.consts,
                                         m.ple_rows[buf].data() + t * strata::kernels::PLE_N_HEADS);
             pv[0] = pv[1];
             pv[1] = tok;
@@ -4340,12 +4390,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // STRATA_PLE_COMPACT=1: the raw rows (1,440 bytes a token instead of 10,240 floats' bytes) into the same pinned
         // buffer; ple_land uploads them and dequantizes on the device
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
-            ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+            PR.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
             m.ple_compact[buf] = true;
             return true;
         }
         m.ple_compact[buf] = false;
-        return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
+        return PR.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
     };
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
@@ -4370,7 +4420,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }
 #endif
-    for (int64_t c0 = 0; c0 < n; c0 += C) {
+    for (int64_t c0 = 0; c0 < n; c0 += step_at(c0)) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
@@ -4387,7 +4437,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
-        const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        const int64_t T = std::min(step_at(c0), n - c0), p0 = pos0 + c0;
+        int64_t dp_k = 0;   // DP: this chunk's index in the plan; the other path's chunks are skipped
+        if (dp) {
+            while (dp_k + 1 < (int64_t) dp_plan_.size() && dp_plan_[(size_t) dp_k].c0 != c0) ++dp_k;
+            if (dp_plan_[(size_t) dp_k].who != dp_index_) continue;
+        }
         // A fused layout carved with a tail (relayout's `tail`, loan_rules.hpp) holds MMQ's rows for that many tokens of a
         // chunk below the stream floor: a longer one would overrun GU / H / Xq / Hq (an illegal access, or a hang).  The
         // lend sizes the tail from the segment, so this is the clean error for anything that drifts from it.
@@ -4562,13 +4617,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
             }
-            if (c0 + C < n) {
+            if (next_mine(c0) < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
                 if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = next_mine(c0), b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
                 });
@@ -4593,7 +4648,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (kv_pending >= 0) return true;   // one staging pool: the pending prefetch has not been consumed yet
             for (int64_t l = layer; l < LE; ++l) {
                 if (!core::is_qsa_layer(g, l)) continue;
-                const core::QsaState& state = ss.qsa_states[ordinal];
+                const core::QsaState& state = (dp && dp_foreign_ != nullptr && !owns_qsa(ss, ordinal))
+                                                      ? dp_foreign_->qsa_states[ordinal] : ss.qsa_states[ordinal];
                 if (state.kv_mode != 1) { ++ordinal; continue; }
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
@@ -4985,7 +5041,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             if (l > LB) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", l - 1);
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
+            if (dp && !dpw_layer(l, err)) return false;   // [claude] STRATA_DP_STAGE_W: the foreign layer's copy, the next ones issued
             const core::LayerView v(*m.wt, l);
+            if (dp && dp_k > 0 && !dp_wait(l, dp_k, err)) return false;   // DP: chunk k-1's state of layer l
             // STRATA_KVA: `kva_layer` means this layer's output has no consumer left for this chunk, so only its
             // state advances; `kva_subst` means the block input itself is replayed from a capture (oracle mode).
             const bool kva_layer = kva_approx && l >= kva_split &&
@@ -5008,7 +5066,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // files), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
                 pt.mark(kPfPle, cs);
                 const auto tp = Clock::now();
-                const strata::kernels::PleWeights& pw = ss.ple.w;
+                const strata::kernels::PleWeights& pw = PR.w;
                 constexpr int64_t HD = strata::kernels::NG_HC_DIM;
                 const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
                 const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
@@ -5036,7 +5094,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
                     if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
                     try {
-                        strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
+                        strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, PR.hist, pw, qn, gated,
                                                                   gate, (int) nb, m.cs);
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
                 }
@@ -5049,10 +5107,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     po.normalized = m.ple_norm;
                     po.result = m.R + t * D;
                     try {
-                        strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
-                                                   ss.ple.scratch, m.cs);
+                        strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, PR.hist, PR.w, po,
+                                                   PR.scratch, m.cs);
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-                    strata::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+                    strata::kernels::ple_history_advance(PR.hist, m.ple_norm, m.cs);
                 }
                 stats_.ms_ple += ms_since(tp);
             }
@@ -5173,7 +5231,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wsa = need(v, "ssm_a", err);
                     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
                     pt.mark(kPfGdn, cs);
-                    float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+                    core::SessionState& gs = (dp && dp_foreign_ != nullptr && !owns_gdn(ss, gdn_index)) ? *dp_foreign_ : ss;
+                    float* state = gs.gdn_state + (size_t) (gdn_index - gs.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                     const bool qkv16_req = f16_nowiden() && gdn_conv_f16_ok() && !kva_state_only;
                     if (qkv16_req) m.gemm.keep_f16_slices_once(wqkv->ne1);
@@ -5243,7 +5302,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 } else if (half == 0) {
                     // ======================= QSA =======================
-                    const core::QsaState& st = ss.qsa_states[qsa_index];
+                    const core::QsaState& st = (dp && dp_foreign_ != nullptr && !owns_qsa(ss, qsa_index))
+                                                   ? dp_foreign_->qsa_states[qsa_index] : ss.qsa_states[qsa_index];
                     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                                           *wik = need(v, "indexer.k_proj.weight", err),
@@ -5817,7 +5877,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                                     ++k;
                                 } else {                  // not streamed: resident (the walk streams all others)
-                                    blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                    blob[e - b.e0] = res_ptr(m.host_res[(size_t) l * m.g->n_expert + e]);
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
                                     // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
                                     ++stats_.experts_resident;
@@ -6497,7 +6557,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // fused layout (its Hq holds stream_all_min() - 1 tokens' rows).
                             static const bool ws_dbg = std::getenv("STRATA_DBG_NAN") != nullptr;
                             const double ws_u = n > 0 ? (double) rows_local / (double) n : 0.0;
-                            if (ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
+                            if (!dp && ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
                                 lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l &&
                                 !mmq_plan().direct[(size_t) l] && lay.fmt[(size_t) l].up_off == mmq_gub / 2 &&
                                 order_peer.empty() && rows_cpu == 0 && rows_local == T * K && !m.fused_bufs && m.group_cap == 0 &&
@@ -7472,8 +7532,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int32_t e = order[j];
                                 if (stage_of[j] < 0) {
                                     ++stats_.experts_resident;
-                                    if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1,
-                                                 m.host_res[(size_t) l * m.g->n_expert + e])) return false;
+                                    if (!compute(j, res_ptr(m.host_res[(size_t) l * m.g->n_expert + e]), -1,
+                                                 res_cslot(m.host_res[(size_t) l * m.g->n_expert + e]))) return false;
                                 } else {
                                     if (!group_resident) {   // grouped: the flush waits once, on the group's last copy
                                         pt.mark(kPfWaitCopy, cs);
@@ -7514,7 +7574,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (!group_gather || gg_nslots == 0) give_back(consumed);   // its group was gathered
                                 } else {
                                     const bool r0 = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
-                                    const uint8_t* bp = r0 ? m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e])
+                                    const uint8_t* bp = r0 ? res_ptr(m.host_res[(size_t) l * m.g->n_expert + e])
                                                            : (m.pp && m.pp->peer ? m.pp->peer->slot_ptr(l, e) : nullptr);   // over the cap: P2P
                                     if (bp == nullptr) { err = "prefill: an expert is neither resident, streamed nor on the peer"; return false; }
                                     ++stats_.experts_resident;
@@ -7657,6 +7717,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+                // DP: the layer's state (written by its attention half) to the other GPU for chunk k+1
+                if (dp && half == 0 && !dp_publish(l, dp_k, p0, T, err)) return false;
 #if defined(STRATA_HAVE_DFLASH2)
                 if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
@@ -7855,7 +7917,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const int64_t last = (n - 1) % C;
         std::fprintf(stderr, "strata dbg: prompt end: last residual row");
         bad(m.R + last * D, D);
-        if (ss.ple.ready()) { std::fprintf(stderr, "; PLE history"); bad(ss.ple.hist, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM); }
+        if (PR.ready()) { std::fprintf(stderr, "; PLE history"); bad(PR.hist, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM); }
         std::fprintf(stderr, "; GDN state 0");
         bad(ss.gdn_state, 64 * 1024);
         std::fprintf(stderr, "\n");
@@ -9662,5 +9724,601 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     return true;
 }
 
-}  // namespace strata::prefill
+// ======================= dual data-parallel prompt path (STRATA_DP_PREFILL): nicejunjie's design (nicejunjie/Strata-rdna3).
+// Two prompt paths on two GPUs both run ALL layers, each on every other chunk;
+// chunk k+1 at layer l waits for chunk k's state of layer l, copied by the GPU that ran chunk k =======================
+struct Prefill::DpLink {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int64_t> pub[2];        // per layer: the last chunk whose layer state path i has published (-1: none)
+    std::vector<cudaEvent_t> ev[2];     // per layer, recorded on path i's stream (its device)
+    int dev[2] = {0, 0};
+    bool mapped = false;   // peer access on both ways (dp_link_mapped)
+    bool abort = false;
+    ~DpLink() {
+        for (int i = 0; i < 2; ++i) {
+            const core::OnDevice on(dev[i]);
+            for (cudaEvent_t e : ev[i]) if (e) (void) cudaEventDestroy(e);
+        }
+    }
+};
 
+std::shared_ptr<Prefill::DpLink> Prefill::make_dp_link(int n_layers, int dev_a, int dev_b, std::string& err) {
+    auto L = std::make_shared<DpLink>();
+    L->dev[0] = dev_a;
+    L->dev[1] = dev_b;
+    bool on_both = true;
+    for (int i = 0; i < 2; ++i) {
+        const core::OnDevice on(L->dev[i]);
+        L->pub[i].assign((size_t) n_layers, -1);
+        L->ev[i].assign((size_t) n_layers, nullptr);
+        for (int l = 0; l < n_layers; ++l)
+            if (cudaEventCreateWithFlags(&L->ev[i][(size_t) l], cudaEventDisableTiming) != cudaSuccess) {
+                err = "prefill DP: events";
+                return nullptr;
+            }
+        // direct copies between the two cards where the platform allows it (else cudaMemcpyPeer stages through RAM)
+        int can = 0;
+        if (cudaDeviceCanAccessPeer(&can, L->dev[i], L->dev[1 - i]) == cudaSuccess && can) {
+            const cudaError_t e = cudaDeviceEnablePeerAccess(L->dev[1 - i], 0);
+            if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
+                can = 0;
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "prefill DP: peer access CUDA%d -> CUDA%d failed: %s\n", L->dev[i], L->dev[1 - i],
+                             cudaGetErrorString(e));
+            }
+            (void) cudaGetLastError();
+        }
+        std::fprintf(stderr, "prefill DP: CUDA%d -> CUDA%d peer access %s\n", L->dev[i], L->dev[1 - i], can ? "on" : "off");
+        on_both = on_both && can != 0;
+    }
+    L->mapped = on_both;
+    return L;
+}
+
+bool Prefill::dp_link_mapped(const std::shared_ptr<DpLink>& link) { return link != nullptr && link->mapped; }
+
+void Prefill::set_dp(Prefill* peer, core::SessionState* foreign, int64_t own_lb, int64_t own_le,
+                     std::shared_ptr<DpLink> link, int index) {
+    dp_peer_ = peer;
+    dp_foreign_ = foreign;
+    dp_own_lb_ = own_lb;
+    dp_own_le_ = own_le;
+    dp_link_ = std::move(link);
+    dp_index_ = index;
+}
+
+namespace {
+// the state of a GDN / QSA ordinal in whichever of a DP path's two sessions holds it
+float* dp_gdn_of(core::SessionState& own, core::SessionState* foreign, int64_t gi, uint64_t floats) {
+    core::SessionState& S = (gi >= own.gdn_ord0 && gi < own.gdn_ord0 + own.gdn_alloc) || foreign == nullptr ? own : *foreign;
+    return S.gdn_state + (size_t) (gi - S.gdn_ord0) * floats;
+}
+core::QsaState& dp_qsa_of(core::SessionState& own, core::SessionState* foreign, int64_t qi) {
+    return (qi >= own.qsa_ord0 && qi < own.qsa_ord0 + own.qsa_alloc) || foreign == nullptr ? own.qsa_states[qi]
+                                                                                            : foreign->qsa_states[qi];
+}
+core::PleRun& dp_ple_of(core::SessionState& own, core::SessionState* foreign) {
+    return (!own.ple.ready() && foreign != nullptr && foreign->ple.ready()) ? foreign->ple : own.ple;
+}
+}  // namespace
+
+// [claude] STRATA_DP_STAGE_W=N (opt-in, N >= 2 slots): DP beside a stage-trimmed peer reads each foreign layer's weights from the
+// other card.  Read in place (the fallback) every GEMM pulls them over the link and the BF16 products re-read them per tile: on
+// PCIe 4.0 x8 that loses (E662b).  Here a foreign layer's big rows (>= 256 KiB: the native projections and the BF16
+// hyper-connection / router / indexer matrices) are copied once into one of N local slots, on a copy stream of their own, up
+// to N-1 foreign layers ahead in run order (wrapping to the next chunk's first).  The layer's compute waits for its copy, and a
+// slot is overwritten only after the layer it held has been read (`used`, recorded on the compute stream when the next layer
+// starts).  The weights do not change during a read, so a layer still in a slot from an earlier chunk is not copied again.
+// The small rows (norms, gates) stay read in place.  The slots are allocated for one read and freed after it.
+struct Prefill::DpWStage {
+    struct Seg { const void* src; uint64_t off, bytes; };
+    struct Ref { std::string name; core::WeightRef r; int64_t data_off = -1, native_off = -1; };
+    struct Layer { std::vector<Seg> segs; std::vector<Ref> refs; uint64_t bytes = 0; };
+    std::vector<Layer> L;
+    std::vector<int64_t> order;   // the staged layers, in run order
+    bool planned = false, active = false;
+    int n = 0, dev = 0, peer_dev = -1;
+    uint64_t slot_bytes = 0;
+    uint8_t* base = nullptr;
+    std::vector<int64_t> held;    // the layer in each slot (-1: none)
+    std::vector<uint64_t> seq;    // when each slot was last filled or asked for
+    uint64_t next_seq = 1;
+    std::vector<cudaEvent_t> copied, used;
+    cudaStream_t cp = nullptr;
+    int prev_slot = -1;           // the slot of the layer last entered (its `used` is recorded at the next entry)
+    uint64_t copies = 0, hits = 0, bytes_copied = 0;
+    // [claude] STRATA_DP_STAGE_TIMING=1: per copy (on cp: before / after) and per wait of the compute stream (before / after)
+    struct Tm { cudaEvent_t a, b; uint64_t bytes; };
+    std::vector<Tm> tcopy, twait;
+};
+static bool dpw_timing_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_DP_STAGE_TIMING"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+static bool dpw_ev2(cudaEvent_t& a, cudaEvent_t& b) {
+    return cudaEventCreate(&a) == cudaSuccess && cudaEventCreate(&b) == cudaSuccess;
+}
+
+static int dpw_slots_env() {
+    static const int v = [] { const char* e = std::getenv("STRATA_DP_STAGE_W"); return e != nullptr ? std::max(0, std::atoi(e)) : 0; }();
+    return v;
+}
+
+void Prefill::dpw_begin() {
+    Impl& m = *impl_;
+    const int ns = dpw_slots_env();
+    if (ns < 2 || m.wt == nullptr || m.wt->dp_fallback() == nullptr || m.g == nullptr || dp_peer_ == nullptr) return;
+    if (!dpw_) dpw_ = std::make_shared<DpWStage>();
+    DpWStage& S = *dpw_;
+    const core::WeightTable& own = *m.wt;
+    const core::WeightTable& peer = *own.dp_fallback();
+    const int64_t nl = m.g->n_layers;
+    if (!S.planned) {
+        S.L.assign((size_t) nl, DpWStage::Layer{});
+        std::map<std::string, std::pair<int64_t, uint64_t>> skipped;   // [claude] STRATA_DP_STAGE_TIMING
+        void* scratch = nullptr;   // this table's native q8_1 scratch: a staged row must not point at the peer's
+        for (const auto& [nm, r] : own.all())
+            if (r.native_q8_1 != nullptr) { scratch = r.native_q8_1; break; }
+        // [claude] STRATA_DP_STAGE_MIN=<bytes> (default 256 KiB): rows below it stay on the peer (read in place); 0 stages every row
+        static const uint64_t kMin = [] { const char* e = std::getenv("STRATA_DP_STAGE_MIN"); return e != nullptr ? (uint64_t) std::max(0LL, std::atoll(e)) : (uint64_t) (256u << 10); }();
+        for (const auto& [nm, o] : peer.all()) {
+            if (nm.rfind("blk.", 0) != 0) continue;
+            const int64_t l = std::atoll(nm.c_str() + 4);
+            if (l < 0 || l >= nl) continue;
+            const auto it = own.all().find(nm);
+            if (it != own.all().end() && (it->second.data != nullptr || it->second.native_data != nullptr || it->second.hc_q8 != nullptr))
+                continue;   // this card's own row
+            const uint64_t nb = o.native_data != nullptr && o.native_type >= 0
+                                    ? strata::kernels::native_mmvq_weight_bytes(o.native_type, (int) o.ne0, (int) o.ne1) : 0;
+            const uint64_t cb = o.data != nullptr ? o.bytes : 0;
+            if (o.hc_q8 != nullptr || o.q8_scale != nullptr || ((nb == 0 || nb < kMin) && (cb == 0 || cb < kMin))) {   // read in place over the link
+                if (dpw_timing_env()) {   // [claude] STRATA_DP_STAGE_TIMING: what stays on the peer, by the row's name past blk.N.
+                    const size_t d2 = nm.find('.', 4);
+                    const std::string kind = (o.hc_q8 != nullptr ? "hc_q8:" : o.q8_scale != nullptr ? "q8_scale:" : "small:") +
+                                             (d2 == std::string::npos ? nm : nm.substr(d2 + 1));
+                    auto& e = skipped[kind]; e.first += 1; e.second += std::max(nb, cb);
+                }
+                continue;
+            }
+            DpWStage::Layer& Ly = S.L[(size_t) l];
+            DpWStage::Ref R{nm, o};
+            auto add = [&](const void* src, uint64_t b) -> int64_t {
+                const uint64_t off = Ly.bytes;
+                Ly.segs.push_back({src, off, b});
+                Ly.bytes = (off + b + 255) / 256 * 256;
+                return (int64_t) off;
+            };
+            if (cb > 0 && cb >= kMin) R.data_off = add(o.data, cb);
+            if (nb > 0 && nb >= kMin) { R.native_off = add(o.native_data, nb); R.r.native_q8_1 = scratch; }
+            Ly.refs.push_back(std::move(R));
+        }
+        uint64_t tot = 0;
+        for (int64_t l = 0; l < nl; ++l)
+            if (!S.L[(size_t) l].segs.empty()) {
+                S.order.push_back(l);
+                S.slot_bytes = std::max(S.slot_bytes, S.L[(size_t) l].bytes);
+                tot += S.L[(size_t) l].bytes;
+            }
+        for (const auto& [k, v] : skipped)   // [claude] STRATA_DP_STAGE_TIMING
+            std::fprintf(stderr, "strata prefill DP: CUDA%d reads in place: %s x%lld (%.2f MiB)\n", m.device, k.c_str(),
+                         (long long) v.first, v.second / 1048576.0);
+        S.planned = true;
+        std::fprintf(stderr, "strata prefill DP: CUDA%d stages %zu foreign layers' big rows (%.0f MiB in all, %.1f MiB a slot) "
+                             "in %d local slots (STRATA_DP_STAGE_W)\n", m.device, S.order.size(), tot / 1048576.0,
+                     S.slot_bytes / 1048576.0, ns);
+    }
+    if (S.order.empty()) return;
+    S.dev = m.device;
+    S.peer_dev = dp_peer_->impl_->device;
+    const core::OnDevice on(S.dev);
+    S.n = std::min<int>(ns, (int) S.order.size());
+    void* b = nullptr;
+    if (cudaMalloc(&b, (size_t) S.n * S.slot_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "strata prefill DP: CUDA%d has no room for %d staging slots (%.0f MiB): the foreign layers are "
+                                 "read in place\n", S.dev, S.n, S.n * S.slot_bytes / 1048576.0);
+        return;
+    }
+    S.base = (uint8_t*) b;
+    if (S.cp == nullptr && cudaStreamCreateWithFlags(&S.cp, cudaStreamNonBlocking) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(b);
+        S.base = nullptr;
+        return;
+    }
+    while ((int) S.copied.size() < S.n) {
+        cudaEvent_t e1 = nullptr, e2 = nullptr;
+        cudaEventCreateWithFlags(&e1, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&e2, cudaEventDisableTiming);
+        S.copied.push_back(e1);
+        S.used.push_back(e2);
+    }
+    S.held.assign((size_t) S.n, -1);
+    S.seq.assign((size_t) S.n, 0);
+    S.next_seq = 1;
+    S.prev_slot = -1;
+    S.copies = S.hits = S.bytes_copied = 0;
+    for (int i = 0; i < S.n; ++i) cudaEventRecord(S.used[(size_t) i], m.cs);   // a fresh slot has no reader
+    S.active = true;
+}
+
+bool Prefill::dpw_layer(int64_t l, std::string& err) {
+    if (!dpw_ || !dpw_->active) return true;
+    DpWStage& S = *dpw_;
+    Impl& m = *impl_;
+    if (S.prev_slot >= 0) {   // the layer before: every read of its slot is on the stream now
+        cudaEventRecord(S.used[(size_t) S.prev_slot], m.cs);
+        S.prev_slot = -1;
+    }
+    const auto at = std::find(S.order.begin(), S.order.end(), l);
+    if (at == S.order.end()) return true;   // one of this card's own layers
+    const size_t pos = (size_t) (at - S.order.begin());
+    auto ensure = [&](int64_t x, int64_t keep) -> int {
+        for (int i = 0; i < S.n; ++i)
+            if (S.held[(size_t) i] == x) { ++S.hits; S.seq[(size_t) i] = S.next_seq++; return i; }
+        int v = -1;   // the oldest slot not holding `keep` (the layer about to run); an empty slot first
+        for (int i = 0; i < S.n; ++i)
+            if (S.held[(size_t) i] != keep && (v < 0 || S.seq[(size_t) i] < S.seq[(size_t) v])) v = i;
+        if (v < 0) return -1;
+        if (S.held[(size_t) v] >= 0)
+            for (const auto& R : S.L[(size_t) S.held[(size_t) v]].refs) m.wt->dp_stage_drop(R.name);
+        S.held[(size_t) v] = -1;
+        uint8_t* dst = S.base + (size_t) v * S.slot_bytes;
+        if (cudaStreamWaitEvent(S.cp, S.used[(size_t) v], 0) != cudaSuccess) return -1;
+        DpWStage::Tm tm{nullptr, nullptr, S.L[(size_t) x].bytes};
+        const bool timed = dpw_timing_env() && dpw_ev2(tm.a, tm.b);
+        if (timed) cudaEventRecord(tm.a, S.cp);
+        for (const auto& sg : S.L[(size_t) x].segs)
+            if (cudaMemcpyPeerAsync(dst + sg.off, S.dev, sg.src, S.peer_dev, sg.bytes, S.cp) != cudaSuccess) return -1;
+        if (timed) { cudaEventRecord(tm.b, S.cp); S.tcopy.push_back(tm); }
+        if (cudaEventRecord(S.copied[(size_t) v], S.cp) != cudaSuccess) return -1;
+        for (const auto& R : S.L[(size_t) x].refs) {
+            core::WeightRef r = R.r;
+            if (R.data_off >= 0) r.data = dst + R.data_off;
+            if (R.native_off >= 0) r.native_data = dst + R.native_off;
+            m.wt->dp_stage_put(R.name, r);
+        }
+        S.held[(size_t) v] = x;
+        S.seq[(size_t) v] = S.next_seq++;
+        ++S.copies;
+        S.bytes_copied += S.L[(size_t) x].bytes;
+        return v;
+    };
+    const int mine = ensure(l, INT64_MIN);   // (not -1: that is an empty slot's mark, and every slot would be kept)
+    bool ok = mine >= 0;
+    for (int j = 1; ok && j < S.n; ++j) {   // ahead: the next staged layers in run order
+        const int64_t x = S.order[(pos + (size_t) j) % S.order.size()];
+        if (x == l) break;
+        ok = ensure(x, l) >= 0;
+    }
+    DpWStage::Tm tw{nullptr, nullptr, 0};
+    const bool wtimed = ok && dpw_timing_env() && dpw_ev2(tw.a, tw.b);
+    if (wtimed) cudaEventRecord(tw.a, m.cs);
+    if (!ok || cudaStreamWaitEvent(m.cs, S.copied[(size_t) mine], 0) != cudaSuccess) {
+        err = std::string("prefill DP: staging layer ") + std::to_string(l) + "'s weights: " + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (wtimed) { cudaEventRecord(tw.b, m.cs); S.twait.push_back(tw); }
+    S.prev_slot = mine;
+    return true;
+}
+
+void Prefill::dpw_end() {
+    if (!dpw_ || !dpw_->active) return;
+    DpWStage& S = *dpw_;
+    Impl& m = *impl_;
+    const core::OnDevice on(S.dev);
+    (void) cudaStreamSynchronize(S.cp);
+    (void) cudaStreamSynchronize(m.cs);
+    m.wt->dp_stage_clear();
+    if (!S.tcopy.empty() || !S.twait.empty()) {   // [claude] STRATA_DP_STAGE_TIMING
+        double cms = 0, cmax = 0, wms = 0, wmax = 0; uint64_t cb = 0; int wn = 0;
+        for (auto& t : S.tcopy) { float x = 0; cudaEventElapsedTime(&x, t.a, t.b); cms += x; cmax = std::max<double>(cmax, x); cb += t.bytes; cudaEventDestroy(t.a); cudaEventDestroy(t.b); }
+        for (auto& t : S.twait) { float x = 0; cudaEventElapsedTime(&x, t.a, t.b); wms += x; wmax = std::max<double>(wmax, x); wn += x > 0.5f; cudaEventDestroy(t.a); cudaEventDestroy(t.b); }
+        std::fprintf(stderr, "strata prefill DP timing: CUDA%d %zu staging copies %.0f MiB in %.0f ms (%.2f GB/s, longest %.1f ms); "
+                             "the compute stream waited %.0f ms at %zu layer entries (%d over 0.5 ms, longest %.1f ms)\n",
+                     S.dev, S.tcopy.size(), cb / 1048576.0, cms, cms > 0 ? cb / (cms * 1e6) : 0.0, cmax, wms, S.twait.size(), wn, wmax);
+        S.tcopy.clear(); S.twait.clear();
+    }
+    cudaFree(S.base);
+    S.base = nullptr;
+    S.active = false;
+    S.prev_slot = -1;
+    static std::atomic<int> said{0};
+    if (said.fetch_add(1) < 6)
+        std::fprintf(stderr, "strata prefill DP: CUDA%d staged %llu foreign layer copies (%.0f MiB), %llu found in a slot\n", S.dev,
+                     (unsigned long long) S.copies, S.bytes_copied / 1048576.0, (unsigned long long) S.hits);
+}
+
+// [claude] STRATA_DP_STAGE_TIMING=1: per path, the host's wait in dp_wait for the peer's publish and the compute stream's wait
+// on the peer's event (cudaEvents around the cudaStreamWaitEvent); entries are made by run_dp before its threads start
+namespace {
+struct DpWaitStat { double host_ms = 0; int64_t n = 0; std::vector<std::pair<cudaEvent_t, cudaEvent_t>> gpu; };
+std::map<const void*, DpWaitStat>& dp_wait_stats() { static std::map<const void*, DpWaitStat> m; return m; }
+}  // namespace
+
+bool Prefill::dp_wait(int64_t l, int64_t k, std::string& err) {
+    DpLink& L = *dp_link_;
+    const int peer = 1 - dp_index_;
+    const bool timed = dpw_timing_env() && dp_wait_stats().count(this) != 0;
+    const auto th = Clock::now();
+    {
+        std::unique_lock<std::mutex> lk(L.mu);
+        L.cv.wait(lk, [&] { return L.abort || L.pub[peer][(size_t) l] >= k - 1; });
+        if (L.abort) { err = "prefill DP: the other GPU's path stopped"; return false; }
+    }
+    std::pair<cudaEvent_t, cudaEvent_t> ev{nullptr, nullptr};
+    const bool gt = timed && dpw_ev2(ev.first, ev.second);
+    if (timed) { DpWaitStat& st = dp_wait_stats()[this]; st.host_ms += ms_since(th); ++st.n; }
+    if (gt) cudaEventRecord(ev.first, impl_->cs);
+    // the event was recorded for chunk k-1 (the peer records it again only after this path published chunk k)
+    if (cudaStreamWaitEvent(impl_->cs, L.ev[peer][(size_t) l], 0) != cudaSuccess) {
+        err = std::string("prefill DP: cross-device wait: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (gt) { cudaEventRecord(ev.second, impl_->cs); dp_wait_stats()[this].gpu.push_back(ev); }
+    return true;
+}
+
+bool Prefill::dp_publish(int64_t l, int64_t k, int64_t p0, int64_t T, std::string& err) {
+    Impl& m = *impl_;
+    Impl& pm = *dp_peer_->impl_;
+    DpLink& L = *dp_link_;
+    const core::ModelGeometry& g = *m.g;
+    const int me = dp_index_;
+    const int my_dev = m.device, peer_dev = pm.device;
+    int64_t qi = 0, gi = 0;
+    for (int64_t i = 0; i < l; ++i) (core::is_qsa_layer(g, i) ? qi : gi) += 1;
+    bool ok = true;
+    auto cp = [&](void* dst, const void* src, size_t bytes) {
+        if (ok && bytes > 0 && cudaMemcpyPeerAsync(dst, peer_dev, src, my_dev, bytes, m.cs) != cudaSuccess) ok = false;
+    };
+    if (core::is_qsa_layer(g, l)) {
+        // the K/V went to the shared host copy (the append); the indexer's rows of this chunk, its tail, dead slot and
+        // block position go to the other path's state
+        const strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
+        const core::QsaState& a = dp_qsa_of(*m.ss, dp_foreign_, qi);
+        core::QsaState& b = dp_qsa_of(*pm.ss, dp_peer_->dp_foreign_, qi);
+        const int64_t D = g.idx_key_dim, blk = s.idx_block;
+        const int64_t r0 = std::min<int64_t>(p0 / blk, a.idx_pooled_rows);
+        const int64_t r1 = std::min<int64_t>((p0 + T) / blk + 2, a.idx_pooled_rows);
+        if (r1 > r0) cp(b.idx_pooled + r0 * D, a.idx_pooled + r0 * D, (size_t) ((r1 - r0) * D) * 4);
+        cp(b.idx_tail, a.idx_tail, (size_t) ((blk - 1) * D) * 4);
+        cp(b.idx_dead, a.idx_dead, (size_t) D * 4);
+        cp(b.idx_block_pos, a.idx_block_pos, 4);
+    } else {
+        const uint64_t floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+        cp(dp_gdn_of(*pm.ss, dp_peer_->dp_foreign_, gi, floats), dp_gdn_of(*m.ss, dp_foreign_, gi, floats), (size_t) floats * 4);
+    }
+    if (l == 1) {
+        core::PleRun& a = dp_ple_of(*m.ss, dp_foreign_);
+        core::PleRun& b = dp_ple_of(*pm.ss, dp_peer_->dp_foreign_);
+        if (a.hist != nullptr && b.hist != nullptr)
+            cp(b.hist, a.hist, (size_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * 4);
+    }
+    if (!ok || cudaEventRecord(L.ev[me][(size_t) l], m.cs) != cudaSuccess) {
+        err = std::string("prefill DP: the state hand-off of layer ") + std::to_string(l) + ": " +
+              cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(L.mu);
+        L.pub[me][(size_t) l] = k;
+    }
+    L.cv.notify_all();
+    return true;
+}
+
+bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
+                     int64_t min_last, std::string& err) {
+    if (!a.dp_link_ || a.dp_link_ != b.dp_link_ || a.dp_peer_ != &b || b.dp_peer_ != &a) {
+        err = "prefill DP: the two paths are not linked";
+        return false;
+    }
+    for (Prefill* X : {&a, &b}) {   // [claude] STRATA_DP_LAZY: the foreign sessions are laid out in this read's room
+        if (!X->dp_room_prepare_) continue;
+        if (X->impl_->dp_room == nullptr) { err = "prefill DP: the per-read session has no room in this layout"; return false; }
+        std::string pe;
+        if (!X->dp_room_prepare_(X->impl_->dp_room, pe)) { err = "prefill DP: the per-read session: " + pe; return false; }
+    }
+    const int64_t C = std::min({chunk, a.impl_->T, b.impl_->T});   // the current layouts (relayout may be < T_max)
+    if (pos0 % strata::kernels::qsa_real_shapes().idx_block != 0) {
+        // a continuation from the middle of a K/V block: the owner may hold that block resident (decode's map) and
+        // the other path's append would not reach its slot - the pipeline reads such a prompt
+        err = "prefill DP: the prompt starts inside a K/V block";
+        return false;
+    }
+    // an even number of balanced chunks (multiples of 256), the last one on b (the drafter's GPU)
+    int64_t k = std::max<int64_t>(2, (n + C - 1) / C);
+    if (k & 1) ++k;
+    int64_t step = ((n + k - 1) / k + 255) / 256 * 256;
+    if (step > C) { err = "prefill DP: the plan does not fit the chunk"; return false; }
+    std::vector<DpChunk> plan;
+    for (int64_t c0 = 0; c0 < n; c0 += step) plan.push_back({c0, std::min(step, n - c0), (int64_t) plan.size(), 0});
+    for (size_t i = 0; i < plan.size(); ++i) plan[i].who = ((plan.size() - 1 - i) % 2 == 0) ? 1 : 0;
+    if (plan.size() < 2 || plan.back().T < min_last) { err = "prefill DP: the prompt is too short for the plan"; return false; }
+    // per prompt: the plan, each path's residency view (the experts of the layers it does not own are streamed), the
+    // layer range, no stage chaining or per-stage checkpoint parts
+    struct Saved { int64_t lb, le; Prefill* next; const int32_t* res; std::function<bool(int64_t, std::string&)> osc;
+                   std::function<bool()> sac; };
+    Saved sv[2];
+    Prefill* P[2] = {&a, &b};
+    for (int i = 0; i < 2; ++i) {
+        Prefill& X = *P[i];
+        Impl& xm = *X.impl_;
+        const int64_t E = xm.g->n_expert, NL = xm.g->n_layers;
+        sv[i] = {X.stage_lb_, X.stage_le_, X.next_, xm.host_res, X.on_stage_chunk, X.stop_at_chunk};
+        X.dp_res_.assign((size_t) (NL * E), -1);
+        static const bool peer_res_env = [] { const char* v = std::getenv("STRATA_DP_PEER_RES"); return v == nullptr || v[0] != '0'; }();
+        const bool peer_res = peer_res_env && a.dp_link_ != nullptr && a.dp_link_->mapped;
+        if (xm.host_res != nullptr)
+            for (int64_t l = 0; l < NL; ++l) {
+                const bool own = l >= X.dp_own_lb_ && l < X.dp_own_le_;
+                for (int64_t e = 0; e < E; ++e) {
+                    const int32_t v = xm.host_res[l * E + e];
+                    // a foreign layer's expert the other GPU holds: its slot there, read over the peer link
+                    X.dp_res_[(size_t) (l * E + e)] = own ? v : (peer_res && v >= 0 ? (v | kDpPeerRes) : -1);
+                }
+            }
+        xm.host_res = X.dp_res_.data();
+        X.stage_lb_ = 0;
+        X.stage_le_ = NL;
+        X.next_ = nullptr;
+        X.hand_in_ = nullptr;   // a pipeline run leaves the previous stage's hand-off buffer here: DP embeds its tokens
+        X.on_stage_chunk = nullptr;
+        X.stop_at_chunk = nullptr;
+        X.force_chunk_ = step;   // run_impl's C for this run = the plan's step (its last chunk is shorter: step_at)
+        X.force_single_ = false;
+        X.force_planned_ = false;
+        X.dp_plan_ = plan;
+        X.dp_active_ = true;
+        if (xm.wt != nullptr && P[1 - i]->impl_->wt != nullptr && xm.wt != P[1 - i]->impl_->wt)
+            xm.wt->set_dp_fallback(P[1 - i]->impl_->wt);   // a trimmed stage: the other card's rows of its foreign layers
+        X.dpw_begin();   // [claude] STRATA_DP_STAGE_W (no-op without it)
+    }
+    {
+        std::lock_guard<std::mutex> lk(a.dp_link_->mu);
+        for (int i = 0; i < 2; ++i) std::fill(a.dp_link_->pub[i].begin(), a.dp_link_->pub[i].end(), (int64_t) -1);
+        a.dp_link_->abort = false;
+    }
+    // the foreign sessions start from the owners' state at pos0: a fresh prompt's zeroed state, a resumed checkpoint,
+    // or the live state of an earlier turn - never what the last DP prompt left in them
+    for (int i = 0; i < 2; ++i) {
+        Prefill& X = *P[i];
+        Prefill& Y = *P[1 - i];
+        core::SessionState* F = X.dp_foreign_;
+        core::SessionState& O = *Y.impl_->ss;   // the owner of F's layers
+        if (F == nullptr) continue;
+        const core::ModelGeometry& g = *X.impl_->g;
+        const int dx = X.impl_->device, dy = Y.impl_->device;
+        const core::OnDevice on(dx);
+        bool ok = true;
+        auto cp = [&](void* dst, const void* src, size_t bytes) {
+            if (ok && bytes > 0 && cudaMemcpyPeerAsync(dst, dx, src, dy, bytes, X.impl_->cs) != cudaSuccess) ok = false;
+        };
+        const uint64_t floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+        if (F->gdn_alloc > 0)
+            cp(F->gdn_state, O.gdn_state + (size_t) (F->gdn_ord0 - O.gdn_ord0) * floats, (size_t) (F->gdn_alloc * floats) * 4);
+        const strata::kernels::QsaShapes qs = strata::kernels::qsa_real_shapes();
+        const int64_t Di = g.idx_key_dim, blk = qs.idx_block;
+        for (int64_t q = F->qsa_ord0; q < F->qsa_ord0 + F->qsa_alloc; ++q) {
+            core::QsaState& f = F->qsa_states[q];
+            const core::QsaState& o = O.qsa_states[q];
+            const int64_t rows = std::min<int64_t>(f.idx_pooled_rows, pos0 / blk + 2);
+            cp(f.idx_pooled, o.idx_pooled, (size_t) (rows * Di) * 4);
+            cp(f.idx_tail, o.idx_tail, (size_t) ((blk - 1) * Di) * 4);
+            cp(f.idx_dead, o.idx_dead, (size_t) Di * 4);
+            cp(f.idx_block_pos, o.idx_block_pos, 4);
+        }
+        if (F->ple.ready() && O.ple.ready() && F->ple.hist != nullptr && O.ple.hist != nullptr)
+            cp(F->ple.hist, O.ple.hist, (size_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * 4);
+        if (!ok || cudaStreamSynchronize(X.impl_->cs) != cudaSuccess) {
+            err = std::string("prefill DP: syncing the foreign state: ") + cudaGetErrorString(cudaGetLastError());
+            for (int j = 0; j < 2; ++j) {   // undo the per-prompt settings
+                P[j]->impl_->host_res = sv[j].res; P[j]->stage_lb_ = sv[j].lb; P[j]->stage_le_ = sv[j].le;
+                P[j]->next_ = sv[j].next; P[j]->on_stage_chunk = std::move(sv[j].osc); P[j]->stop_at_chunk = std::move(sv[j].sac);
+                P[j]->force_chunk_ = 0; P[j]->dp_active_ = false;
+                P[j]->dpw_end();
+                if (P[j]->impl_->wt != nullptr) P[j]->impl_->wt->set_dp_fallback(nullptr);
+            }
+            return false;
+        }
+    }
+    const int32_t prev0[2] = {a.impl_->ss->ple_prev[0], a.impl_->ss->ple_prev[1]};
+    for (int i = 0; i < 2; ++i) {   // both paths' sessions start from the same two tokens before pos0
+        P[i]->impl_->ss->ple_prev[0] = prev0[0]; P[i]->impl_->ss->ple_prev[1] = prev0[1];
+        if (P[i]->dp_foreign_) { P[i]->dp_foreign_->ple_prev[0] = prev0[0]; P[i]->dp_foreign_->ple_prev[1] = prev0[1]; }
+    }
+    // [claude] STRATA_DP_MTP_ALL=1: a's chunks reach the drafter too (b's on_chunk, which only b's chunks reached), in
+    // prompt order: each path's chunk waits its turn, so the draft layer's cells are built as the layer pipeline builds
+    // them.  The rows of a's chunks are read from a's device (the two cards map each other's memory for DP).
+    static const bool dp_mtp_all = [] { const char* v = std::getenv("STRATA_DP_MTP_ALL"); return v != nullptr && v[0] == '1'; }();
+    std::function<bool(const float*, int64_t, int64_t, std::string&)> b_chunk_saved;
+    const bool mtp_all = dp_mtp_all && b.on_chunk && !a.on_chunk;
+    if (mtp_all) {
+        struct Order { std::mutex mu; std::condition_variable cv; int64_t next = 0; };
+        auto ord = std::make_shared<Order>();
+        ord->next = pos0;
+        b_chunk_saved = b.on_chunk;
+        auto orig = b.on_chunk;
+        std::shared_ptr<DpLink> link = a.dp_link_;
+        const int drafter_dev = b.impl_->device;
+        auto wrap = [ord, orig, link, drafter_dev](const float* R, int64_t T, int64_t p0, std::string& e) -> bool {
+            std::unique_lock<std::mutex> lk(ord->mu);
+            while (ord->next != p0) {
+                ord->cv.wait_for(lk, std::chrono::milliseconds(50));
+                bool ab;
+                { std::lock_guard<std::mutex> lk2(link->mu); ab = link->abort; }
+                if (ab) { e = "prefill DP: the other path stopped (the drafter's chunks)"; return false; }
+            }
+            const core::OnDevice on(drafter_dev);
+            const bool ok = orig(R, T, p0, e);
+            ord->next = p0 + T;
+            ord->cv.notify_all();
+            return ok;
+        };
+        a.on_chunk = wrap;
+        b.on_chunk = wrap;
+    }
+    if (dpw_timing_env()) for (Prefill* X : {&a, &b}) dp_wait_stats()[X] = DpWaitStat{};   // [claude] STRATA_DP_STAGE_TIMING
+    std::string err_a;
+    std::future<bool> fa = std::async(std::launch::async, [&] {
+        strata::aux_cpus::pin_current_thread();
+        const bool r = a.run_impl(tokens, n, pos0, err_a);
+        if (!r) { std::lock_guard<std::mutex> lk(a.dp_link_->mu); a.dp_link_->abort = true; }
+        a.dp_link_->cv.notify_all();
+        return r;
+    });
+    std::string err_b;
+    bool ok_b = b.run_impl(tokens, n, pos0, err_b);
+    if (!ok_b) {
+        { std::lock_guard<std::mutex> lk(a.dp_link_->mu); a.dp_link_->abort = true; }
+        a.dp_link_->cv.notify_all();
+    }
+    const bool ok_a = fa.get();
+    if (mtp_all) { a.on_chunk = nullptr; b.on_chunk = std::move(b_chunk_saved); }   // [claude] STRATA_DP_MTP_ALL
+    if (dpw_timing_env())   // [claude] STRATA_DP_STAGE_TIMING: what each path waited for the other one
+        for (Prefill* X : {&a, &b}) {
+            const core::OnDevice on(X->impl_->device);
+            (void) cudaStreamSynchronize(X->impl_->cs);
+            DpWaitStat& st = dp_wait_stats()[X];
+            double gms = 0, gmax = 0;
+            for (auto& e : st.gpu) { float x = 0; cudaEventElapsedTime(&x, e.first, e.second); gms += x; gmax = std::max<double>(gmax, x); cudaEventDestroy(e.first); cudaEventDestroy(e.second); }
+            std::fprintf(stderr, "strata prefill DP timing: CUDA%d dp_wait %lld times: the host waited %.0f ms for the other path's publish, "
+                                 "the compute stream %.0f ms on its events (longest %.1f ms)\n", X->impl_->device, (long long) st.n,
+                         st.host_ms, gms, gmax);
+            dp_wait_stats().erase(X);
+        }
+    for (int i = 0; i < 2; ++i) {   // both paths' streams: every hand-off has landed before decode reads the owners'
+        Prefill& X = *P[i];
+        const core::OnDevice on(X.impl_->device);
+        (void) cudaStreamSynchronize(X.impl_->cs);
+        X.impl_->host_res = sv[i].res;
+        X.stage_lb_ = sv[i].lb;
+        X.stage_le_ = sv[i].le;
+        X.next_ = sv[i].next;
+        X.on_stage_chunk = std::move(sv[i].osc);
+        X.stop_at_chunk = std::move(sv[i].sac);
+        X.dpw_end();   // [claude] STRATA_DP_STAGE_W
+        X.dp_active_ = false;
+        if (X.impl_->wt != nullptr) X.impl_->wt->set_dp_fallback(nullptr);
+    }
+    int32_t last[2] = {prev0[0], prev0[1]};
+    for (int64_t t = 0; t < n; ++t) { last[0] = last[1]; last[1] = (int32_t) tokens[t]; }
+    for (int i = 0; i < 2; ++i) {
+        P[i]->impl_->ss->ple_prev[0] = last[0]; P[i]->impl_->ss->ple_prev[1] = last[1];
+        if (P[i]->dp_foreign_) { P[i]->dp_foreign_->ple_prev[0] = last[0]; P[i]->dp_foreign_->ple_prev[1] = last[1]; }
+    }
+    if (!ok_a || !ok_b) {
+        err = !ok_b && !err_b.empty() && err_b.find("other GPU") == std::string::npos ? err_b : (!err_a.empty() ? err_a : err_b);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace strata::prefill

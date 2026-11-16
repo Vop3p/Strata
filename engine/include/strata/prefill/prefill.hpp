@@ -321,6 +321,33 @@ public:
     /// Is the share on and still balancing from measured times (armed by default, no variable, no fixed value)?
     static bool cpu_share_balancing();
 
+    /// DUAL DATA-PARALLEL prompt path (STRATA_DP_PREFILL; nicejunjie's design, nicejunjie/Strata-rdna3).  Two prompt paths on two
+    /// GPUs both run ALL layers, each on every other chunk of a long prompt; chunk k+1 at layer l waits (cross-device
+    /// event) for chunk k's state of layer l, which the GPU that ran chunk k copies into the other GPU's state buffers
+    /// (GDN state, indexer rows and tail, PLE history; the K/V go through the streamed layers' shared host copy).
+    /// `foreign`: this GPU's session for the layers it does not own in decode (the owned ones stay in init's `ss`);
+    /// `own_lb`/`own_le`: the layers whose experts this GPU's cache holds (the others are streamed).  Both paths must
+    /// have run `init` with chunk >= the DP chunk.  `index` 0 / 1.
+    struct DpLink;
+    void set_dp(Prefill* peer, core::SessionState* foreign, int64_t own_lb, int64_t own_le, std::shared_ptr<DpLink> link,
+                int index);
+    bool dp_ready() const { return dp_link_ != nullptr; }
+    /// [claude] STRATA_DP_LAZY=1: the foreign session lives in the prompt path's own layout (the slots it borrows), not in
+    /// a buffer of its own.  `set_dp_room` registers its bytes for the path whose session is `owner` (bytes_needed and
+    /// carve take them last); run_dp calls `prepare` with the room at the start of every DP read (the session is laid
+    /// out again there: what an earlier read left in it is never used).
+    static void set_dp_room(const core::SessionState* owner, uint64_t bytes);
+    bool dp_room_ready() const;   // [claude] STRATA_DP_LAZY: this layout holds the room (carve took it)
+    void set_dp_room_prepare(std::function<bool(void* room, std::string& err)> prepare) { dp_room_prepare_ = std::move(prepare); }
+    /// Read [pos0, pos0 + n) on `a` and `b` together in chunks of up to `chunk` tokens; the last chunk runs on `b` (the
+    /// drafter's GPU) and is at least `min_last` tokens when the prompt allows.  `b`'s on_chunk reports b's chunks.
+    static bool run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
+                       int64_t min_last, std::string& err);
+    static std::shared_ptr<DpLink> make_dp_link(int n_layers, int dev_a, int dev_b, std::string& err);
+    /// true when each card of the link maps the other's memory (peer access on both ways): a kernel on one card can then
+    /// read the other's expert slots (STRATA_DP_PEER_RES) and weights in place
+    static bool dp_link_mapped(const std::shared_ptr<DpLink>& link);
+
     /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): true while `on_chunk` reports a sub-chunk before the end of
     /// its super-chunk.  The session state is already at the super-chunk's end then, so no checkpoint may be taken.
     /// On a layer split it is the last stage's (the one that reports the rows), asked through the first.
@@ -370,6 +397,26 @@ private:
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    // DP: see set_dp
+    Prefill* dp_peer_ = nullptr;
+    core::SessionState* dp_foreign_ = nullptr;
+    std::function<bool(void*, std::string&)> dp_room_prepare_;   // [claude] STRATA_DP_LAZY (set_dp_room_prepare)
+    int64_t dp_own_lb_ = 0, dp_own_le_ = 0;
+    std::shared_ptr<DpLink> dp_link_;
+    int dp_index_ = 0;
+    struct DpChunk { int64_t c0, T, k; int who; };
+    std::vector<DpChunk> dp_plan_;      ///< set by run_dp for one prompt: every chunk, and who reads it
+    std::vector<int32_t> dp_res_;       ///< this GPU's residency view for one prompt (foreign layers -1)
+    bool dp_active_ = false;
+    bool dp_wait(int64_t l, int64_t k, std::string& err);
+    bool dp_publish(int64_t l, int64_t k, int64_t p0, int64_t T, std::string& err);
+    // [claude] STRATA_DP_STAGE_W=N (opt-in; a DP read beside a stage-trimmed peer): the peer's big dense rows of each
+    // foreign layer copied into N local VRAM slots a layer or two ahead, instead of read in place over the link
+    struct DpWStage;
+    std::shared_ptr<DpWStage> dpw_;
+    void dpw_begin();
+    bool dpw_layer(int64_t l, std::string& err);
+    void dpw_end();
     std::vector<int> tap_layers_;
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
     int64_t tap_first_ = 0, tap_cap_ = 0;

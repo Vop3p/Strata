@@ -292,6 +292,40 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
     std::printf("\n");
 }
 
+// ---- the dual data-parallel prompt path (STRATA_DP_PREFILL=1; nicejunjie's design, nicejunjie/Strata-rdna3)
+namespace {
+// STRATA_DP_MIN: the tokens from which a prompt segment is read on both GPUs (default 8000; a segment must also
+// split into balanced chunks whose last one has kDpMinLast tokens, see dp_takes)
+int64_t dp_min_tokens() {
+    static const int64_t v = [] { const char* e = std::getenv("STRATA_DP_MIN"); return e ? std::max<int64_t>(4096, std::atoll(e)) : (int64_t) 8000; }();
+    return v;
+}
+// the DP plan's chunk for a segment of n tokens (Prefill::run_dp: an even number of balanced chunks, multiples of 256)
+int64_t dp_step_for(int64_t n, int64_t cap) {
+    int64_t k = std::max<int64_t>(2, (n + cap - 1) / cap);
+    if (k & 1) ++k;
+    return ((n + k - 1) / k + 255) / 256 * 256;
+}
+// the shortest last chunk Prefill::run_dp takes (it runs on the drafter's GPU, the last stage): 4096 + 128 positions.
+// Only that GPU's chunks reach the drafter (its on_chunk), so after a DP read the draft layer's cells of the other
+// GPU's chunks are not written; the drafts are verified (the tokens are the target's), only their acceptance can
+// change where --mtp-window reaches back past the last chunk.
+constexpr int64_t kDpMinLast = 4224;
+// a segment the DP plan takes: two or more balanced chunks, the last of at least kDpMinLast tokens (the last chunk is
+// what remains after the full steps: 8441 tokens would plan 4352 + 4089 - refused, the layer pipeline reads it)
+bool dp_takes(int64_t n, int64_t cap) {
+    if (n < dp_min_tokens()) return false;
+    const int64_t step = dp_step_for(n, cap);
+    const int64_t full = (n + step - 1) / step;
+    return full >= 2 && n - (full - 1) * step >= kDpMinLast;
+}
+// the head read_part reads on the layer pipeline before DP: up to the next K/V block boundary from a0
+int64_t dp_head(int64_t a0) {
+    const int64_t blk = strata::kernels::qsa_real_shapes().idx_block;
+    return (blk - a0 % blk) % blk;
+}
+}  // namespace
+
 namespace {
 namespace nib = strata::core::nibble;
 // llama.cpp's MMQ prompt kernels are in this build (STRATA_PREFILL_MMQ, defined on strata_prefill only): the start-up lines that name them ask
@@ -7500,6 +7534,152 @@ int main(int argc, char** argv) {
                      last ? " and the head" : "", (double) fb / 1073741824.0);
     }
 
+    // The dual data-parallel prompt path (STRATA_DP_PREFILL=1; nicejunjie's design, nicejunjie/Strata-rdna3): two GPUs, each
+    // also holds the state of the layers it does not own in decode (a "foreign" session), so both can read every layer on
+    // alternating chunks.  The streamed QSA layers' K/V host copy is the owner's (shared): both paths' appends land in it,
+    // so a foreign session pins no copy of its own.  The foreign session of the stage holds layer 1, so it gets its own
+    // PLE run (the stage's copy of the weights, its own buffers).
+    strata::core::SessionState dp_ss[2];
+    // [claude] STRATA_DP_LAZY=1: the foreign sessions are laid out at every DP read in a room the prompt paths borrow
+    // with their own buffers (Prefill::set_dp_room), not held in VRAM of their own - the expert cache keeps those bytes
+    uint64_t dp_room_bytes[2] = {0, 0};
+    void* dp_buf[2] = {nullptr, nullptr};
+    static const bool dp_lazy = [] { const char* v = std::getenv("STRATA_DP_LAZY"); return v != nullptr && v[0] == '1'; }();
+    bool dp_on = false;
+    bool dp_needs_map = false;   // DP reads the other card's memory in place: on only where the link maps it both ways
+    {
+        const char* ev = std::getenv("STRATA_DP_PREFILL");
+        const char* kd = std::getenv("STRATA_KV_HOST_DMA");
+        const bool asked = ev != nullptr && ev[0] == '1';
+        // [claude] STRATA_DP_BATCH=1 (opt-in): with --batch slots too.  A slot's prompt is read by the single-request GEN
+        // path into the main sessions and then copied into the slot, and the read takes the DP path only while no slot
+        // decodes (run: `dp_on && !batch_on()`), so a long prompt that arrives alone is read on both GPUs.
+        const char* dpb = std::getenv("STRATA_DP_BATCH");
+        const bool dp_batch = dpb != nullptr && dpb[0] == '1';
+        bool ok = asked && multi_gpu && stages.size() == 1 && (o.batch == 0 || dp_batch) && o.peer_device < 0 &&
+                  kd != nullptr && kd[0] == '1' && g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1 &&
+                  stages[0]->ss.qsa_states[stages[0]->ss.qsa_primary()].kv_mode == 1;
+        if (asked && !ok)
+            std::fprintf(stderr, "strata generate: STRATA_DP_PREFILL is off (two GPUs in a layer split, no --batch / "
+                                 "--peer-device, streamed K/V and STRATA_KV_HOST_DMA=1)\n");
+        // A DP read needs every expert of the other GPU's layers.  The ones the other GPU caches are read from its slots
+        // in place over the peer link (STRATA_DP_PEER_RES, default on, where the two cards map each other's memory:
+        // Prefill::run_dp's residency view); the rest come from RAM as in the layer pipeline.  Otherwise they are
+        // streamed, and --mmap-experts / --resident-experts keep in RAM only what no GPU caches (a file-backed arena,
+        // STRATA_ARENA_MMAP=1, hands the GPU-held ones back), so there they would be read from the model file on every
+        // DP prompt (#4875: a 16K prompt read 82 GB from storage and was slower than the layer pipeline).  Without the
+        // mapping (checked when the server links the two paths) the layer pipeline reads every prompt there.
+        const char* peer_res_env = std::getenv("STRATA_DP_PEER_RES");
+        const bool peer_res = peer_res_env == nullptr || peer_res_env[0] != '0';
+        const char* arena_mmap = std::getenv("STRATA_ARENA_MMAP");
+        const char* arena_release = std::getenv("STRATA_ARENA_RELEASE");
+        const bool held_in_ram = !o.mmap_experts && !(arena_mmap != nullptr && arena_mmap[0] == '1' &&
+                                                      !(arena_release != nullptr && arena_release[0] == '0'));
+        // --draft dflash2: the drafter's prompt taps are kept per stage (Prefill::reserve_taps sizes each card's staging for
+        // the tap layers of its own stage), while a DP read runs every layer on one card for its chunks - the last chunk's
+        // taps would be written for every tap layer into a staging sized for half of them.  The layer pipeline reads there.
+        if (ok && o.draft == "dflash2") {
+            std::fprintf(stderr, "strata generate: STRATA_DP_PREFILL is off with --draft dflash2 (the drafter's prompt taps are "
+                                 "kept per card; a DP read runs every layer on one card)\n");
+            ok = false;
+        }
+        if (ok && !held_in_ram && peer_res) dp_needs_map = true;
+        // stage trim: each card holds only its own layers' dense weights, so a DP read takes the other card's rows of
+        // its foreign layers from that card in place (WeightTable::set_dp_fallback, set for the read)
+        if (ok && stage_trim) dp_needs_map = true;
+        if (ok && !held_in_ram && !peer_res) {
+            std::fprintf(stderr, "strata generate: STRATA_DP_PREFILL is off: with STRATA_DP_PEER_RES=0 a DP read streams the "
+                                 "experts the other GPU caches, and with --mmap-experts / --resident-experts (or a file-backed arena that hands "
+                                 "them back) they are not in RAM - the model file would be read on every long prompt\n");
+            ok = false;
+        }
+        for (int i = 0; ok && i < 2; ++i) {
+            GpuStage& st0 = *stages[0];
+            const int dev = i == 0 ? 0 : st0.dev;
+            const int64_t lo = i == 0 ? split_at[0] : 0, hi = i == 0 ? g.n_layers : split_at[0];
+            const strata::core::OnDevice on(dev);
+            void* buf = nullptr;
+            dp_room_bytes[i] = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            if (cudaMalloc(&buf, dp_room_bytes[i]) != cudaSuccess ||
+                strata::core::session_init(g, o.max_context, K, buf, dp_ss[i], lo, hi, /*kv_host=*/false) == 0) {
+                std::fprintf(stderr, "strata generate: DP prompt path: CUDA%d's session for layers [%lld, %lld) failed; "
+                                     "DP off\n", dev, (long long) lo, (long long) hi);
+                (void) cudaGetLastError();
+                ok = false;
+                break;
+            }
+            strata::core::SessionState& owner = i == 0 ? st0.ss : ss;
+            for (int64_t q = dp_ss[i].qsa_ord0; q < dp_ss[i].qsa_ord0 + dp_ss[i].qsa_alloc; ++q)
+                dp_ss[i].qsa_states[q].host = owner.qsa_states[q].host;
+            strata::core::session_zero(dp_ss[i], g, nullptr, i == 0 ? main_cs : st0.stream);
+            dp_buf[i] = buf;
+        }
+        if (ok && ss.ple.ready()) {   // the stage's foreign session holds layer 1: its own PLE run
+            GpuStage& st0 = *stages[0];
+            const strata::core::OnDevice on(st0.dev);
+            strata::core::PleRun& P = dp_ss[1].ple;
+            P = ss.ple;   // the table, constants and host fields; the device parts below are the stage's
+            auto fw = [&](const char* name) { return st0.wt.find(name); };
+            const strata::core::WeightRef *wk = fw("blk.1.ple_key.weight"), *wv = fw("blk.1.ple_value.weight"),
+                                          *wnk = fw("blk.1.ple_norm_key.weight"), *wnq = fw("blk.1.ple_norm_query.weight"),
+                                          *wnc = fw("blk.1.ple_norm_conv.weight"), *wc = fw("blk.1.ple_conv1d.weight");
+            float* emb = nullptr;
+            float* scr = nullptr;
+            if (!wk || !wv || !wnk || !wnq || !wnc || !wc ||
+                cudaMalloc((void**) &emb, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+                cudaMalloc((void**) &scr, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: DP prompt path: the stage's PLE run failed; DP off\n");
+                (void) cudaGetLastError();
+                ok = false;
+            } else {
+                P.w = strata::kernels::PleWeights{};
+                if (!wk->quantized()) P.w.key_bf16 = (const uint16_t*) wk->data;
+                else if (wk->data != nullptr) {
+                    P.w.key_codes = (const uint8_t*) wk->data;
+                    P.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
+                }
+                if (ss.ple.w.key_native_data != nullptr && wk->quantized() && wk->native_data != nullptr) {
+                    P.w.key_native_data = wk->native_data;
+                    P.w.key_native_type = wk->native_type;
+                    P.w.key_native_q8_1 = wk->native_q8_1;
+                }
+                P.w.value_bf16 = (const uint16_t*) wv->data;
+                P.w.norm_key = (const float*) wnk->data;
+                P.w.norm_query = (const float*) wnq->data;
+                P.w.norm_conv = (const float*) wnc->data;
+                P.w.conv1d_f16 = (const uint16_t*) wc->data;
+                P.hist = dp_ss[1].ple_hist;
+                P.emb_dev = emb;
+                P.scratch = scr;
+                if (!P.ready()) {
+                    std::fprintf(stderr, "strata generate: DP prompt path: the stage's PLE run is not ready; DP off\n");
+                    ok = false;
+                }
+            }
+        }
+        dp_on = ok;
+        if (dp_on && dp_lazy) {   // the startup layout set up the PLE run's fields; its buffers go back to the cache
+            for (int i = 0; i < 2; ++i) {
+                const strata::core::OnDevice on(i == 0 ? 0 : stages[0]->dev);
+                cudaDeviceSynchronize();
+                cudaFree(dp_buf[i]);
+                dp_buf[i] = nullptr;
+            }
+            // (the rooms are registered per read, by lend, for a read the DP path takes: the others borrow nothing more)
+            std::fprintf(stderr, "strata generate: STRATA_DP_LAZY=1: the DP foreign sessions (%.2f + %.2f GiB) are laid out "
+                                 "in the prompt paths' borrowed slots at each DP read (only a read the DP path takes borrows them), not held in VRAM\n",
+                         (double) dp_room_bytes[0] / 1073741824.0, (double) dp_room_bytes[1] / 1073741824.0);
+        }
+        if (dp_on && o.batch != 0)
+            std::fprintf(stderr, "strata generate: STRATA_DP_BATCH=1: the DP prompt path with %d --batch slots (a prompt "
+                                 "read while no slot decodes)\n", (int) o.batch);
+        if (dp_on)
+            std::fprintf(stderr, "strata generate: DP prompt path on: CUDA0 also holds layers [%lld, %lld), CUDA%d layers "
+                                 "[0, %lld) (prompts of STRATA_DP_MIN tokens and more read both GPUs on alternating chunks); "
+                                 "the K/V still in %.2f GiB of pinned RAM (the extra sessions share the owners' copies)\n",
+                         (long long) split_at[0], (long long) g.n_layers, stages[0]->dev, (long long) split_at[0],
+                         (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+    }
     // --batch: every stage carves o.batch more sessions like its own (same layer range and context), one per
     // slot of the batch windows.  Before the expert cache is sized, so `--expert-cache auto` leaves them room.
     // Recommend, never force: a count the engine cannot run is said and adjusted (or batching left off) - the
@@ -12571,6 +12751,50 @@ int main(int argc, char** argv) {
             if (batch_memory)   // (the chunk list has been tried by now, and a failed attempt leaves the pool full: no retry can follow)
                 std::fprintf(stderr, "strata: %d requests at once do not fit in this PC's memory: start with --batch %d\n", o.batch, o.batch - 1);
             return 1;
+        }
+        if (dp_on) {   // the DP prompt path's link (both paths run init above)
+            std::shared_ptr<strata::prefill::Prefill::DpLink> link =
+                strata::prefill::Prefill::make_dp_link((int) g.n_layers, 0, stages[0]->dev, err);
+            if (!link) {
+                std::fprintf(stderr, "strata serve: DP prompt path: %s - off\n", err.c_str());
+                dp_on = false;
+            } else if (dp_needs_map && !strata::prefill::Prefill::dp_link_mapped(link)) {
+                std::fprintf(stderr, "strata serve: DP prompt path off: the two cards do not map each other's memory, and "
+                                     "here (stage trim, or the experts not all in RAM) a DP read would take the other "
+                                     "card's weights or cached experts in place\n");
+                dp_on = false;
+            } else {
+                sp.set_dp(&stages[0]->sp, &dp_ss[0], 0, split_at[0], link, 0);
+                stages[0]->sp.set_dp(&sp, &dp_ss[1], split_at[0], g.n_layers, link, 1);
+                if (dp_lazy)   // [claude] STRATA_DP_LAZY: each read lays the foreign session out in its room again
+                    for (int i = 0; i < 2; ++i) {
+                        strata::prefill::Prefill& path = i == 0 ? sp : stages[0]->sp;
+                        path.set_dp_room_prepare([&, i](void* room, std::string& pe) -> bool {
+                            GpuStage& st0 = *stages[0];
+                            const int dev = i == 0 ? 0 : st0.dev;
+                            const int64_t lo = i == 0 ? split_at[0] : 0, hi = i == 0 ? g.n_layers : split_at[0];
+                            const strata::core::OnDevice on(dev);
+                            const strata::core::PleRun keep = dp_ss[i].ple;   // the stage's own PLE run (set up at start)
+                            if (strata::core::session_init(g, o.max_context, K, room, dp_ss[i], lo, hi, /*kv_host=*/false) == 0) {
+                                pe = "session_init failed";
+                                return false;
+                            }
+                            strata::core::SessionState& owner = i == 0 ? st0.ss : ss;
+                            for (int64_t q = dp_ss[i].qsa_ord0; q < dp_ss[i].qsa_ord0 + dp_ss[i].qsa_alloc; ++q)
+                                dp_ss[i].qsa_states[q].host = owner.qsa_states[q].host;
+                            if (keep.hist != nullptr) {
+                                dp_ss[i].ple = keep;
+                                dp_ss[i].ple.hist = dp_ss[i].ple_hist;
+                            }
+                            cudaStream_t zs = (cudaStream_t) (i == 0 ? main_cs : st0.stream);
+                            strata::core::session_zero(dp_ss[i], g, nullptr, zs);
+                            if (cudaStreamSynchronize(zs) != cudaSuccess) { pe = cudaGetErrorString(cudaGetLastError()); return false; }
+                            return true;
+                        });
+                    }
+                std::fprintf(stderr, "strata serve: DP prompt path linked (chunk up to %lld tokens)\n",
+                             (long long) o.prefill_chunk);
+            }
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
         // The peer's streaming and a split's helpers live INSIDE the layout (`set_peer` / `set_stage_helper` build
@@ -19649,6 +19873,14 @@ int main(int argc, char** argv) {
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+                // [claude] STRATA_DP_LAZY: a read the DP path will take borrows its foreign sessions' rooms with its buffers;
+                // every other read borrows what it did before
+                bool dp_room_want = false;
+                if (dp_on && dp_lazy) {
+                    dp_room_want = !batch_on() && dp_takes(tokens, o.prefill_chunk);
+                    strata::prefill::Prefill::set_dp_room(&ss, dp_room_want ? dp_room_bytes[0] : 0);
+                    strata::prefill::Prefill::set_dp_room(&stages[0]->ss, dp_room_want ? dp_room_bytes[1] : 0);
+                }
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing
@@ -19703,9 +19935,11 @@ int main(int argc, char** argv) {
                     if (p.first < 0) continue;
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
-                        // chunk needs when it is read in the loan's own chunks
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                         : want <= p.lent_chunk) continue;
+                        // chunk needs when it is read in the loan's own chunks; DP: and the DP room is laid out when a read wants it
+                        if ((tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                          : want <= p.lent_chunk) &&
+                            (!dp_room_want || p.sp->dp_room_ready()))
+                            continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -19950,6 +20184,26 @@ int main(int argc, char** argv) {
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
+                    // [claude] STRATA_DP_TRACE=1: why a read did or did not take the DP path
+                    static const bool dp_trace = [] { const char* v = std::getenv("STRATA_DP_TRACE"); return v != nullptr && v[0] == '1'; }();
+                    if (dp_on && dp_trace)
+                        std::fprintf(stderr, "strata serve: DP trace: read [%lld, %lld) head %lld batch_on %d dp_takes %d\n",
+                                     (long long) q, (long long) r, (long long) dp_head(q), (int) batch_on(),
+                                     (int) dp_takes(r - q - dp_head(q), o.prefill_chunk));
+                    if (dp_on && !batch_on() && dp_takes(r - q - dp_head(q), o.prefill_chunk)) {
+                        // DP prompt path: both GPUs on alternating chunks while no slot decodes; a head to the next K/V
+                        // block boundary first (the pipeline), and the pipeline for a prompt the plan cannot take.
+                        // (run_dp bypasses the layer-major walk and forces its own chunk, so the plan's force_chunk
+                        // is left for the pipeline path below.)
+                        const int64_t head = dp_head(q);
+                        if (head > 0 && !sp.run(ids.data() + q, head, q, e)) return false;
+                        std::string de;
+                        if (strata::prefill::Prefill::run_dp(sp, stages[0]->sp, ids.data() + q + head, r - q - head, q + head,
+                                                             o.prefill_chunk, kDpMinLast, de))
+                            return true;
+                        if (de.rfind("prefill DP: the p", 0) != 0) { e = de; return false; }
+                        std::fprintf(stderr, "strata serve: %s - the layer pipeline reads it\n", de.c_str());
+                    }
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
@@ -20126,7 +20380,10 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_PIPED_CONCURRENT_MIN");
                     return v != nullptr ? (int64_t) std::max(0LL, std::atoll(v)) : (int64_t) 0;
                 }();
-                if (piped && pr_conc && req_imgs.empty() && (b0 - a0) >= pr_conc_min) {   // (with no slot decoding it only watches for a BYIELD)
+                // [claude] STRATA_DP_BATCH: a read the DP prompt path takes (no slot decodes) goes to run(), which reads it
+                // on both GPUs; the concurrent read would call the prompt path directly and read it on the layer pipeline
+                const bool dp_read = dp_on && !batch_on() && dp_takes(b0 - a0 - dp_head(a0), o.prefill_chunk);
+                if (piped && pr_conc && req_imgs.empty() && (b0 - a0) >= pr_conc_min && !dp_read) {   // (with no slot decoding it only watches for a BYIELD)
                     // the drafter's prompt pass captures its graphs and grows its records at first use, and the
                     // prompt path's pinned upload slots grow at their first larger upload: done here, with nothing in
                     // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and

@@ -218,14 +218,24 @@ uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
     if (!a.ok) return 0;
-    const hipMemAllocationProp prop = alloc_prop(a.dev);
+    int dev = a.dev;   // [claude] E723: the current device, not the first caller's
+    if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); dev = a.dev; }
+    const hipMemAllocationProp prop = alloc_prop(dev);
     hipMemGenericAllocationHandle_t h = nullptr;
     if (const hipError_t e = hipMemCreate(&h, (size_t) a.gran, &prop, 0); e != hipSuccess) { fail("hipMemCreate", e); return 0; }
+#ifdef STRATA_VRAM_LEDGER
+    ::strata::vram::note_alloc((void*) h, dev, (size_t) a.gran, __FILE__, __LINE__);   // [claude] E723: VMM chunks in the ledger
+#endif
     return (VmmChunk) (uintptr_t) h;
 }
 
 void vmm_chunk_free(VmmChunk h) {
-    if (h != 0 && api().ok) (void) hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
+    if (h != 0 && api().ok) {
+#ifdef STRATA_VRAM_LEDGER
+        ::strata::vram::note_free((void*) (uintptr_t) h);
+#endif
+        (void) hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
+    }
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
@@ -234,6 +244,7 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (!a.ok || bytes == 0) return false;
     const uint64_t n = (bytes + a.gran - 1) / a.gran;
     void* p = nullptr;
+    if (hipGetDevice(&dev_) != hipSuccess) { (void) hipGetLastError(); dev_ = a.dev; }   // [claude] E723: this range's card
     if (const hipError_t e = hipMemAddressReserve(&p, (size_t) (n * a.gran), 0, nullptr, 0); e != hipSuccess) { fail("hipMemAddressReserve", e); return false; }
     base_ = (unsigned long long) (uintptr_t) p;
     h_.assign((size_t) n, 0);
@@ -272,7 +283,7 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     const Api& a = api();
     hipMemAccessDesc d{};
     d.location.type = hipMemLocationTypeDevice;
-    d.location.id = a.dev;
+    d.location.id = dev_;   // [claude] E723: the range's card (was the first caller's)
     d.flags = hipMemAccessFlagsProtReadWrite;
     const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
                                          &d, 1);

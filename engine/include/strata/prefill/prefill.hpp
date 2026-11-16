@@ -338,6 +338,11 @@ public:
     /// out again there: what an earlier read left in it is never used).
     static void set_dp_room(const core::SessionState* owner, uint64_t bytes);
     bool dp_room_ready() const;   // [claude] STRATA_DP_LAZY: this layout holds the room (carve took it)
+    /// [claude] E722: the DP weight staging ring (STRATA_DP_STAGE_W) as a second room after the session's, out of the same
+    /// borrowed cache slots, instead of a cudaMalloc at every DP read.  `dpw_stage_bytes` plans the ring (0: no staging);
+    /// `set_dpw_room` registers it for the path whose session is `owner`, like set_dp_room.
+    static void set_dpw_room(const core::SessionState* owner, uint64_t bytes);
+    uint64_t dpw_stage_bytes();
     void set_dp_room_prepare(std::function<bool(void* room, std::string& err)> prepare) { dp_room_prepare_ = std::move(prepare); }
     /// Read [pos0, pos0 + n) on `a` and `b` together in chunks of up to `chunk` tokens; the last chunk runs on `b` (the
     /// drafter's GPU) and is at least `min_last` tokens when the prompt allows.  `b`'s on_chunk reports b's chunks.
@@ -414,6 +419,7 @@ private:
     // foreign layer copied into N local VRAM slots a layer or two ahead, instead of read in place over the link
     struct DpWStage;
     std::shared_ptr<DpWStage> dpw_;
+    DpWStage* dpw_plan_();   // [claude] E722: the staging plan (once), or nullptr when nothing is staged
     void dpw_begin();
     bool dpw_layer(int64_t l, std::string& err);
     void dpw_end();

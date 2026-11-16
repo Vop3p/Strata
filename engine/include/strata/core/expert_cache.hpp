@@ -232,6 +232,14 @@ public:
     static void set_vmm(bool enabled);
     /// The arena's range (null: one cudaMalloc).
     VmmRange* vmm_range() { return vmm_.get(); }
+    /// [claude] E723: in VMM (set_vmm), map only the first `bytes` of the arena at open (rounded up to whole chunks; 0 = all,
+    /// as before) - full_slots() is every slot laid out, slots() the prefix backed by VRAM.  Set before open; close keeps it.
+    void set_vmm_map_bytes(int64_t bytes) { vmm_map_req_ = bytes > 0 ? bytes : 0; }
+    bool vmm_partial() const { return vmm_ != nullptr && vmm_map_req_ > 0; }
+    /// [claude] E723: maps the arena further, up to `want_bytes` (rounded DOWN to whole chunks, at most the arena), zeroes
+    /// what it maps and moves slots() up; the new slots are empty until the caller fills them.  Stops at the first chunk
+    /// the driver cannot back (false, `err`; what was mapped stays).  Every slot keeps its address.
+    bool vmm_grow(int64_t want_bytes, std::string& err);
     /// Byte offset of slot `s` in the arena (s == slots(): the end).
     uint64_t slot_offset(int64_t s) const { return off_.empty() ? (uint64_t) s * (uint64_t) blob_ : off_[(size_t) s]; }
     /// The arena bytes of slot `s` (its blob, any slack and the guard).
@@ -263,6 +271,7 @@ private:
     std::vector<int64_t> seg_size_;     ///< #533: each segment's size (the last one may be shorter)
     int64_t mapped_segs_ = 0;           ///< #533: segments [0, mapped_segs_) are backed
     std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (set_vmm)
+    int64_t vmm_map_req_ = 0;          ///< [claude] E723: set_vmm_map_bytes (0: map all at open)
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;
     int64_t n_layers_ = 0;

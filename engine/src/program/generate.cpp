@@ -3630,6 +3630,114 @@ namespace {
 // in_shared stop flag live below where the E-9 on_chunk lambda needs the flag, so a file-scope atomic carries it.
 std::atomic<bool> g_prompt_stop_req{false};
 }
+// [claude] E724: VRAM calibration (STRATA_VRAM_CALIB=1).  What a card allocates after its expert cache was sized - measured by
+// the VRAM ledger at the seal as (free when the cache was sized) - (free with everything loaded) - (the cache) - and what it
+// loses later (the windows' graphs captured on first use: the lowest free figure after any request) are kept in a file keyed
+// by the binary, every argument and every STRATA_* variable.  The next start keeps exactly need + grow + a margin
+// (STRATA_VRAM_CALIB_MARGIN_MIB, 192) free instead of --vram-reserve-mib / --vram-reserve-later-mib and the fixed late-
+// allocation terms.  No file (a new binary or config): the start sizes as before and writes one.
+namespace vcal {
+struct Card { int dev = -1; long long need = -1, grow = 0, seal_free = -1, low_free = -1; };
+struct State { bool on = false, loaded = false; std::string path; long long margin_mib = 192; std::vector<Card> prev, cur; };
+inline State& st() { static State s; return s; }
+inline void init(int argc, char** argv) {
+    const char* v = std::getenv("STRATA_VRAM_CALIB");
+    if (v == nullptr || v[0] != '1') return;
+    State& s = st();
+    s.on = true;
+    if (const char* m = std::getenv("STRATA_VRAM_CALIB_MARGIN_MIB")) s.margin_mib = std::max(0, std::atoi(m));
+    std::string key;
+    struct stat sb {};
+    if (stat("/proc/self/exe", &sb) == 0) key += std::to_string((long long) sb.st_size) + ":" + std::to_string((long long) sb.st_mtime) + ";";
+    for (int i = 1; i < argc; ++i) { key += argv[i]; key += '\x1f'; }
+    std::vector<std::string> env;
+    for (char** e = environ; e != nullptr && *e != nullptr; ++e)
+        if (std::strncmp(*e, "STRATA_", 7) == 0 && std::strncmp(*e, "STRATA_VRAM_", 12) != 0) env.emplace_back(*e);   // the ledger's own switches do not change the sizing
+    std::sort(env.begin(), env.end());
+    for (const auto& e : env) { key += e; key += '\x1e'; }
+    uint64_t h = 1469598103934665603ull;   // FNV-1a
+    for (const unsigned char c : key) { h ^= c; h *= 1099511628211ull; }
+    char hex[24];
+    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) h);
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    const char* home = std::getenv("HOME");
+    const std::string dir = std::string(xdg != nullptr && *xdg ? xdg : (std::string(home != nullptr ? home : "/tmp") + "/.cache").c_str()) + "/strata/vram-calib";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    s.path = dir + "/" + hex + ".txt";
+    if (FILE* f = std::fopen(s.path.c_str(), "r")) {
+        Card c;
+        while (std::fscanf(f, "%d %lld %lld", &c.dev, &c.need, &c.grow) == 3) s.prev.push_back(c);
+        std::fclose(f);
+    }
+    s.loaded = !s.prev.empty();
+    std::fprintf(stderr, "strata vram: STRATA_VRAM_CALIB=1: %s (%s)\n", s.loaded ? "calibration found, the caches keep what it measured free" :
+                 "no calibration for this binary and config yet: sized as before, measured at the seal", s.path.c_str());
+}
+/// MiB to keep free on `dev` after its cache (need + grow + margin), or -1 without a calibration for it
+inline long long reserve_mib(int dev) {
+    const State& s = st();
+    if (!s.on || !s.loaded) return -1;
+    for (const Card& c : s.prev)
+        if (c.dev == dev && c.need >= 0) return (c.need + std::max(0ll, c.grow) + (1ll << 20) - 1) / (1ll << 20) + s.margin_mib;
+    return -1;
+}
+inline void save() {
+    const State& s = st();
+    if (!s.on || s.path.empty() || s.cur.empty()) return;
+    const std::string tmp = s.path + ".tmp";
+    if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+        for (const Card& c : s.cur) std::fprintf(f, "%d %lld %lld\n", c.dev, c.need, c.grow);
+        std::fclose(f);
+        std::rename(tmp.c_str(), s.path.c_str());
+    }
+}
+inline long long free_on(int dev) {
+    int cur = 0; size_t fr = 0, tot = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) return -1;
+    long long r = -1;
+    if (cudaSetDevice(dev) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) r = (long long) fr;
+    (void) cudaSetDevice(cur);
+    return r;
+}
+/// at the seal: what `dev` allocated after its cache (`cache_bytes`) was sized
+inline void at_seal(int dev, long long cache_bytes) {
+    State& s = st();
+    if (!s.on) return;
+#ifdef STRATA_VRAM_LEDGER
+    const long long fm = strata::vram::free_at_mark(dev);
+#else
+    const long long fm = -1;
+#endif
+    const long long fn = free_on(dev);
+    if (fm < 0 || fn < 0) return;
+    Card c;
+    c.dev = dev; c.need = std::max(0ll, fm - fn - cache_bytes); c.seal_free = fn; c.low_free = fn;
+    for (const Card& p : s.prev) if (p.dev == dev) c.grow = std::max(0ll, p.grow);   // kept until this run shows its own
+    s.cur.push_back(c);
+    long long prev_need = -1;
+    for (const Card& p : s.prev) if (p.dev == dev) prev_need = p.need;
+    std::fprintf(stderr, "strata vram: CUDA%d calibration: %lld MiB allocated after the cache was sized (free %lld MiB then, "
+                         "%lld MiB now, cache %lld MiB); the next start keeps %lld MiB free after its cache%s\n", dev, c.need >> 20,
+                 fm >> 20, fn >> 20, cache_bytes >> 20, (c.need + c.grow + (1ll << 20) - 1) / (1ll << 20) + s.margin_mib,
+                 prev_need < 0 ? "" : c.need > prev_need + (16ll << 20) ? " - MORE than the calibration this start was sized from: the margin pays for it" : "");
+}
+/// after a request: the lowest free figure since the seal (the windows' graphs, captured on first use)
+inline void after_request() {
+    State& s = st();
+    if (!s.on || s.cur.empty()) return;
+    bool changed = false;
+    for (Card& c : s.cur) {
+        const long long fr = free_on(c.dev);
+        if (fr >= 0 && fr < c.low_free) {
+            c.low_free = fr;
+            const long long g = c.seal_free - c.low_free;
+            if (g > c.grow) { c.grow = g; changed = true; }
+        }
+    }
+    if (changed) save();
+}
+}  // namespace vcal
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
@@ -3647,6 +3755,7 @@ int main(int argc, char** argv) {
     if (const std::string numa = strata::platform::numa_balancing::keep_scanner_off(); !numa.empty())
         std::fprintf(stderr, "%s\n", numa.c_str());
 #endif
+    vcal::init(argc, argv);   // [claude] E724: STRATA_VRAM_CALIB
     strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
@@ -6781,6 +6890,10 @@ int main(int argc, char** argv) {
         if (const cudaError_t e = cudaMemGetInfo(&fb, &tb); e != cudaSuccess)
             std::fprintf(stderr, "strata generate: layer split: CUDA%d free memory: %s\n", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
+        if (later) {   // [claude] E724: STRATA_VRAM_CALIB: a later stage keeps exactly what was measured free after its cache
+            int dd = dev; if (dd < 0) (void) cudaGetDevice(&dd);
+            if (const long long r = vcal::reserve_mib(dd); r >= 0) return std::max<int64_t>((int64_t) fb - ((int64_t) r << 20), 0);
+        }
         const int64_t pf = search && split_own_auto && !place_with_reserve ? 0 : split_pf_mib;
         // what a later stage allocates after its cache and nothing prices (cuBLAS, the modules and the MMQ pool the prompt path warms up, ~250 MiB measured): the single card prices
         // it (kLateAllocMib, #4474); a stage did not, and two 16 GB cards ended a start with 131 MiB free and ran out of memory in the first long prompt.  Not under STRATA_DEFAULTS=026.
@@ -9117,7 +9230,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        // [claude] E724: STRATA_VRAM_CALIB: the measured need after the cache replaces the reserve and the late-allocation term
+        const long long vcal0 = vcal::reserve_mib(0);
+        const int64_t reserve = vcal0 >= 0 ? (int64_t) vcal0 << 20 : (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
         // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top
@@ -9128,7 +9243,7 @@ int main(int argc, char** argv) {
         // keep (459 MiB free at --vram-reserve-mib 700: under the 512 MiB line the serve check warns about, #2065).  The cache now leaves it too.
         // Not on a card that could not keep min_slots after it, and not under STRATA_DEFAULTS=026 (the v0.2.6 sizing).
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
-            (int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
+            (int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() || vcal0 >= 0 ? 0 : strata::core::kLateAllocMib);
         int64_t slots = auto_slots.slots;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
@@ -9183,7 +9298,7 @@ int main(int argc, char** argv) {
                              o.expert_cache, (long long) min_slots, (long long) kTightKeep);
                 min_slots = tight_min;
                 g_lend_keep = kTightKeep;
-                auto_slots = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
+                auto_slots = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() || vcal0 >= 0 ? 0 : strata::core::kLateAllocMib);
                 int64_t s3 = auto_slots.slots;
                 if (!profile.empty()) s3 = std::min<int64_t>(s3, (int64_t) profile.size());
                 o.expert_cache = (int) std::max<int64_t>(s3, 0);
@@ -9254,7 +9369,7 @@ int main(int argc, char** argv) {
             std::string herr;
             if (native_head.to_host(herr)) {
                 free_b = strata::core::device_free_bytes();
-                strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
+                strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() || vcal0 >= 0 ? 0 : strata::core::kLateAllocMib);
                 int64_t s4 = a2.slots;
                 if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
                 if (s4 < min_slots && o.vram_reserve_mib > kSmallReserveMib) {   // the reserve lowered for the smaller cache, as above
@@ -9348,6 +9463,9 @@ int main(int argc, char** argv) {
                          (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
         }
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
+#ifdef STRATA_VRAM_LEDGER
+        strata::vram::mark_cache(0);   // [claude] E724: what is allocated on CUDA0 from here on must fit the reserve
+#endif
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -9356,7 +9474,8 @@ int main(int argc, char** argv) {
         // held one slot fewer than asked (--expert-cache 1: none)
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
+        const long long vcal_k = vcal::reserve_mib(0);   // [claude] E724: STRATA_VRAM_CALIB
+        const size_t keep_free = vcal_k >= 0 ? (size_t) vcal_k << 20 : ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         for (const auto& pr : profile) {
@@ -9565,7 +9684,8 @@ int main(int argc, char** argv) {
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             free_b = strata::core::device_free_bytes(); (void) total_b;
-            const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
+            const long long vcal_w = vcal::reserve_mib(0);   // [claude] E724: STRATA_VRAM_CALIB
+            const int64_t want = vcal_w >= 0 ? (int64_t) vcal_w << 20 : ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
@@ -9759,6 +9879,9 @@ int main(int argc, char** argv) {
         // had no room left for them: "mtp: the draft head does not fit" on two 16 GB cards.  (Strata-DualGPU)
         const int64_t draft_head = (&st == last_st && !o.mtp.empty() && st.head.loaded() && !mtp_first)
                                        ? (int64_t) mtp.bind_bytes(st.head.row_bytes(), n_vocab) : 0;
+#ifdef STRATA_VRAM_LEDGER
+        strata::vram::mark_cache(st.dev);   // E724: what is allocated on this card from here on must fit its reserve
+#endif
         int64_t room = stage_room(st.dev, true, false) - draft_head;
         const strata::core::OnDevice on(st.dev);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -15858,6 +15981,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata trace: %s %lld %lld %.1f ms\n", what, a, b, ms);
             std::fflush(stderr);
         };
+#ifdef STRATA_VRAM_LEDGER
+        strata::vram::seal("everything loaded");   // [claude] E721: each card's VRAM ledger; later cudaMallocs are reported
+#endif
+        if (vcal::st().on) {   // [claude] E724: STRATA_VRAM_CALIB: measure what each card allocated after its cache
+            vcal::at_seal(0, (long long) xcache.bytes());
+            for (const auto& stp : stages) vcal::at_seal(stp->dev, (long long) stp->cache.bytes());
+            vcal::save();
+        }
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
             // and a page-in while the verify graph spins on a host flag stalls the request for good
@@ -20255,6 +20386,10 @@ int main(int argc, char** argv) {
                     dp_room_want = !batch_on() && dp_takes(tokens, o.prefill_chunk);
                     strata::prefill::Prefill::set_dp_room(&ss, dp_room_want ? dp_room_bytes[0] : 0);
                     strata::prefill::Prefill::set_dp_room(&stages[0]->ss, dp_room_want ? dp_room_bytes[1] : 0);
+                    // [claude] E722: each path's DP weight staging ring in the same loan (STRATA_DP_STAGE_W), not a cudaMalloc per read
+                    static const bool dpw_borrow = [] { const char* v = std::getenv("STRATA_DPW_BORROW"); return v == nullptr || v[0] != '0'; }();
+                    strata::prefill::Prefill::set_dpw_room(&ss, dp_room_want && dpw_borrow ? sp.dpw_stage_bytes() : 0);
+                    strata::prefill::Prefill::set_dpw_room(&stages[0]->ss, dp_room_want && dpw_borrow ? stages[0]->sp.dpw_stage_bytes() : 0);
                 }
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -23454,6 +23589,7 @@ int main(int argc, char** argv) {
                 std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
             else
                 std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
+            vcal::after_request();   // [claude] E724: STRATA_VRAM_CALIB: the lowest free figure since the seal
             std::fprintf(stderr, "strata serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "
                                  "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s\n",
                          (long long) n, (long long) resume, read_txt, prompt_ms,

@@ -1541,6 +1541,8 @@ struct PrefillWarmer {
 
 struct Prefill::Impl {
     void* dp_room = nullptr;   // [claude] STRATA_DP_LAZY: the DP foreign session's room in this layout (carve)
+    void* dpw_room = nullptr;  // [claude] E722: the DP weight staging ring's room in this layout (carve), after dp_room
+    uint64_t dpw_room_bytes = 0;
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
@@ -2723,7 +2725,13 @@ std::map<const core::SessionState*, uint64_t>& dp_rooms() { static std::map<cons
 uint64_t dp_room_of(const core::SessionState* ss) { const auto it = dp_rooms().find(ss); return it == dp_rooms().end() ? 0 : it->second; }
 }  // namespace
 void Prefill::set_dp_room(const core::SessionState* owner, uint64_t bytes) { dp_rooms()[owner] = bytes; }
-bool Prefill::dp_room_ready() const { return impl_ && impl_->dp_room != nullptr; }
+// [claude] E722: the staging ring's room, registered per path like the session's (0: none - dpw_begin then cudaMallocs)
+std::map<const core::SessionState*, uint64_t>& dpw_rooms() { static std::map<const core::SessionState*, uint64_t> m; return m; }
+uint64_t dpw_room_of(const core::SessionState* ss) { const auto it = dpw_rooms().find(ss); return it == dpw_rooms().end() ? 0 : it->second; }
+void Prefill::set_dpw_room(const core::SessionState* owner, uint64_t bytes) { dpw_rooms()[owner] = bytes; }
+bool Prefill::dp_room_ready() const {
+    return impl_ && impl_->dp_room != nullptr && (dpw_room_of(impl_->ss) == 0 || impl_->dpw_room_bytes >= dpw_room_of(impl_->ss));
+}
 
 bool Prefill::carve(size_t T, void* alloc) {
     Impl& m = *impl_;
@@ -2880,6 +2888,9 @@ bool Prefill::carve(size_t T, void* alloc) {
     {   // [claude] STRATA_DP_LAZY: the foreign session's room, last (bytes_needed_impl takes it last too)
         const uint64_t room = dp_room_of(&ss);
         m.dp_room = room > 0 ? (void*) o.take<uint8_t>((size_t) room, ok) : nullptr;
+        const uint64_t wroom = room > 0 ? dpw_room_of(&ss) : 0;   // [claude] E722: the staging ring's room right after it
+        m.dpw_room = wroom > 0 ? (void*) o.take<uint8_t>((size_t) wroom, ok) : nullptr;
+        m.dpw_room_bytes = m.dpw_room != nullptr ? wroom : 0;
     }
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
@@ -3763,7 +3774,10 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
-    if (const uint64_t room = dp_room_of(&ss)) o.take<uint8_t>((size_t) room, ok);   // [claude] STRATA_DP_LAZY (carve's last take)
+    if (const uint64_t room = dp_room_of(&ss)) {   // [claude] STRATA_DP_LAZY (carve's last take)
+        o.take<uint8_t>((size_t) room, ok);
+        if (const uint64_t wroom = dpw_room_of(&ss)) o.take<uint8_t>((size_t) wroom, ok);   // [claude] E722
+    }
     return o.used + (8u << 20);   // alignment slack
 }
 
@@ -9818,6 +9832,7 @@ struct Prefill::DpWStage {
     std::vector<Layer> L;
     std::vector<int64_t> order;   // the staged layers, in run order
     bool planned = false, active = false;
+    bool borrowed = false;        // [claude] E722: base is the prompt path's dpw room (not freed here)
     int n = 0, dev = 0, peer_dev = -1;
     uint64_t slot_bytes = 0;
     uint8_t* base = nullptr;
@@ -9845,14 +9860,18 @@ static int dpw_slots_env() {
     return v;
 }
 
-void Prefill::dpw_begin() {
+Prefill::DpWStage* Prefill::dpw_plan_() {   // [claude] E722: split out of dpw_begin (plan once)
     Impl& m = *impl_;
     const int ns = dpw_slots_env();
-    if (ns < 2 || m.wt == nullptr || m.wt->dp_fallback() == nullptr || m.g == nullptr || dp_peer_ == nullptr) return;
+    // [claude] E722: the peer's table from the DP pairing (set_dp), not only dp_fallback - run_dp sets that one for the read, and
+    // the prompt path's loan (dpw_stage_bytes) is sized before it; it is the same table (run_dp: P[1 - i]->impl_->wt)
+    const core::WeightTable* peer_wt = m.wt != nullptr && m.wt->dp_fallback() != nullptr ? m.wt->dp_fallback()
+                                     : dp_peer_ != nullptr && dp_peer_->impl_ != nullptr ? dp_peer_->impl_->wt : nullptr;
+    if (ns < 2 || m.wt == nullptr || peer_wt == nullptr || m.g == nullptr || dp_peer_ == nullptr) return nullptr;
     if (!dpw_) dpw_ = std::make_shared<DpWStage>();
     DpWStage& S = *dpw_;
     const core::WeightTable& own = *m.wt;
-    const core::WeightTable& peer = *own.dp_fallback();
+    const core::WeightTable& peer = *peer_wt;
     const int64_t nl = m.g->n_layers;
     if (!S.planned) {
         S.L.assign((size_t) nl, DpWStage::Layer{});
@@ -9909,13 +9928,30 @@ void Prefill::dpw_begin() {
                              "in %d local slots (STRATA_DP_STAGE_W)\n", m.device, S.order.size(), tot / 1048576.0,
                      S.slot_bytes / 1048576.0, ns);
     }
-    if (S.order.empty()) return;
+    return S.order.empty() ? nullptr : &S;
+}
+
+uint64_t Prefill::dpw_stage_bytes() {   // [claude] E722: the bytes dpw_begin's ring takes (0: nothing staged)
+    DpWStage* P = dpw_plan_();
+    if (P == nullptr) return 0;
+    return (uint64_t) std::min<int>(dpw_slots_env(), (int) P->order.size()) * P->slot_bytes;
+}
+
+void Prefill::dpw_begin() {
+    Impl& m = *impl_;
+    const int ns = dpw_slots_env();
+    if (dpw_plan_() == nullptr) return;
+    DpWStage& S = *dpw_;
     S.dev = m.device;
     S.peer_dev = dp_peer_->impl_->device;
     const core::OnDevice on(S.dev);
     S.n = std::min<int>(ns, (int) S.order.size());
     void* b = nullptr;
-    if (cudaMalloc(&b, (size_t) S.n * S.slot_bytes) != cudaSuccess) {
+    // [claude] E722: the ring in the room the prompt path borrowed for it (set_dpw_room), else its own cudaMalloc as before
+    S.borrowed = m.dpw_room != nullptr && m.dpw_room_bytes >= (uint64_t) S.n * S.slot_bytes;
+    if (S.borrowed) {
+        b = m.dpw_room;
+    } else if (cudaMalloc(&b, (size_t) S.n * S.slot_bytes) != cudaSuccess) {
         (void) cudaGetLastError();
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
@@ -9926,7 +9962,7 @@ void Prefill::dpw_begin() {
     S.base = (uint8_t*) b;
     if (S.cp == nullptr && cudaStreamCreateWithFlags(&S.cp, cudaStreamNonBlocking) != cudaSuccess) {
         (void) cudaGetLastError();
-        cudaFree(b);
+        if (!S.borrowed) cudaFree(b);
         S.base = nullptr;
         return;
     }
@@ -10024,7 +10060,7 @@ void Prefill::dpw_end() {
                      S.dev, S.tcopy.size(), cb / 1048576.0, cms, cms > 0 ? cb / (cms * 1e6) : 0.0, cmax, wms, S.twait.size(), wn, wmax);
         S.tcopy.clear(); S.twait.clear();
     }
-    cudaFree(S.base);
+    if (!S.borrowed) cudaFree(S.base);   // [claude] E722: a borrowed ring goes back with the prompt path's loan
     S.base = nullptr;
     S.active = false;
     S.prev_slot = -1;

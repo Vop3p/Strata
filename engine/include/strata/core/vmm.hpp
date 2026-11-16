@@ -17,7 +17,8 @@ using VmmChunk = unsigned long long;
 bool vmm_available();
 /// The chunk size (0 when not available).
 uint64_t vmm_granularity();
-/// A new physical chunk on the current device (0: out of memory), and its release.
+/// A new physical chunk on the current device (0: out of memory), and its release.  [claude] E723 (HIP): the device is read
+/// at every call - the first caller's device used to be kept, which put a layer split's second card's chunks on the first.
 VmmChunk vmm_chunk_new();
 void vmm_chunk_free(VmmChunk h);
 
@@ -33,6 +34,7 @@ public:
     /// Unmaps and frees every chunk, then the addresses.
     void release();
     uint8_t* base() const { return (uint8_t*) (uintptr_t) base_; }
+    int device() const { return dev_; }   ///< [claude] E723: the device the range was reserved on (its chunks live there)
     int64_t chunks() const { return (int64_t) h_.size(); }
     bool mapped(int64_t i) const { return i >= 0 && i < chunks() && h_[(std::size_t) i] != 0; }
     int64_t mapped_count() const;
@@ -49,6 +51,7 @@ private:
     /// chunk counts as mapped without access.
     bool commit_run(int64_t lo, int64_t hi);
     unsigned long long base_ = 0;
+    int dev_ = 0;               // [claude] E723: reserve's current device (a layer split has a range per card)
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 };
 

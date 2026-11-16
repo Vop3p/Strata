@@ -20203,6 +20203,13 @@ int main(int argc, char** argv) {
                             return true;
                         if (de.rfind("prefill DP: the p", 0) != 0) { e = de; return false; }
                         std::fprintf(stderr, "strata serve: %s - the layer pipeline reads it\n", de.c_str());
+                        if (head > 0) {
+                            // the head [q, q + head) is already read (its K/V written and the GDN state advanced
+                            // past it): read only the rest - from q again would run the head through the recurrence twice.
+                            // No plan: it was made for [q, r)'s grid.
+                            if (!conc_read) share_gate();
+                            return sp.run(ids.data() + q + head, r - q - head, q + head, e);
+                        }
                     }
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)

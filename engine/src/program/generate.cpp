@@ -119,6 +119,7 @@
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
+#include "strata/program/vram_calib.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -3645,7 +3646,7 @@ inline void init(int argc, char** argv) {
     if (v == nullptr || v[0] != '1') return;
     State& s = st();
     s.on = true;
-    if (const char* m = std::getenv("STRATA_VRAM_CALIB_MARGIN_MIB")) s.margin_mib = std::max(0, std::atoi(m));
+    s.margin_mib = strata::program::vram_calib::margin_mib(std::getenv("STRATA_VRAM_CALIB_MARGIN_MIB"));   // a number or tight / normal / safe
     std::string key;
     struct stat sb {};
     if (stat("/proc/self/exe", &sb) == 0) key += std::to_string((long long) sb.st_size) + ":" + std::to_string((long long) sb.st_mtime) + ";";
@@ -16583,7 +16584,7 @@ int main(int argc, char** argv) {
             // (Not the start reserve: the start sized the cache with the reserve AND what is allocated after it, so a grow to
             // "reserve free" left a later stage short of its start size - 5009 -> 4713 slots in E728.)
             // [claude] E730h debug: STRATA_VRAM_FLOOR_MIB overrides the floor (does a grow to a nearly full card corrupt slots?)
-            static const long long kVramFloorMib = [] { const char* v = std::getenv("STRATA_VRAM_FLOOR_MIB"); return v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : 192LL; }();
+            static const long long kVramFloorMib = [] { const char* v = std::getenv("STRATA_VRAM_FLOOR_MIB"); return v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : strata::program::vram_calib::margin_mib(std::getenv("STRATA_VRAM_CALIB_MARGIN_MIB")); }();   // sched step 1: one margin for the start and the grow-back
             auto start_reserve = [&](const VramTarget&) -> long long { return kVramFloorMib; };
             const auto t0 = Clock::now();
             std::vector<int64_t> before(targets.size());

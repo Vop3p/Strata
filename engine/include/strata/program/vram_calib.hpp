@@ -94,6 +94,17 @@ inline long long need_bytes(long long free_at_mark, long long free_now, long lon
     return std::max(0ll, free_at_mark - free_now - cache_bytes);
 }
 
+/// [claude] E771: what to do with a measured need (`raw` may be negative) given the calibration this start was sized from
+/// (`prev_need`, -1 without one): Take it; KeepPrev - it fell by more than half and by more than 64 MiB (E769: a card that
+/// received another card's chunks measured 0 MiB, and writing that left no room on the next starts); Skip - no earlier figure
+/// and under 32 MiB, too little to be real, so the card is not written.  A rise is always taken (the safe direction).
+enum class NeedVerdict { Take, KeepPrev, Skip };
+inline NeedVerdict judge_need(long long raw, long long prev_need) {
+    constexpr long long kMiB = 1ll << 20;
+    if (prev_need >= 0) return 2 * raw < prev_need && prev_need - raw > 64 * kMiB ? NeedVerdict::KeepPrev : NeedVerdict::Take;
+    return raw < 32 * kMiB ? NeedVerdict::Skip : NeedVerdict::Take;
+}
+
 /// After a request: the growth since everything was loaded, never smaller than what is already kept. True when it grew.
 inline bool update_grow(long long& grow, long long seal_free, long long& low_free, long long free_now) {
     if (free_now < 0 || free_now >= low_free) return false;

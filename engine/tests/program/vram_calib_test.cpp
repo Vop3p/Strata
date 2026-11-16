@@ -62,6 +62,16 @@ int main() {
     long long kept = 80 * MiB, low2 = 500 * MiB;
     check(!update_grow(kept, 500 * MiB, low2, 450 * MiB) && kept == 80 * MiB, "a growth kept from the file is not lowered");
 
+    // [claude] E771: a measured need far below the calibration is not taken; a rise always is; none and tiny is not written
+    check(judge_need(0, 465 * MiB) == NeedVerdict::KeepPrev, "E769 OFF_5: card 1 measured 0 against 465 MiB - kept");
+    check(judge_need(-300 * MiB, 465 * MiB) == NeedVerdict::KeepPrev, "a negative reading against a calibration - kept");
+    check(judge_need(440 * MiB, 465 * MiB) == NeedVerdict::Take, "a small fall is taken");
+    check(judge_need(200 * MiB, 465 * MiB) == NeedVerdict::KeepPrev, "a fall by more than half and 64 MiB - kept");
+    check(judge_need(40 * MiB, 100 * MiB) == NeedVerdict::Take, "more than half but under 64 MiB - taken");
+    check(judge_need(900 * MiB, 465 * MiB) == NeedVerdict::Take, "a rise is always taken");
+    check(judge_need(0, -1) == NeedVerdict::Skip && judge_need(31 * MiB, -1) == NeedVerdict::Skip, "no calibration, under 32 MiB - skipped");
+    check(judge_need(351 * MiB, -1) == NeedVerdict::Take, "no calibration, a real figure - taken");
+
     // the margin: a number or a tier, anything else the default
     check(margin_mib(nullptr) == 192 && margin_mib("") == 192, "unset or empty: the default 192");
     check(margin_mib("tight") == 96 && margin_mib("normal") == 192 && margin_mib("safe") == 384, "the three tiers");

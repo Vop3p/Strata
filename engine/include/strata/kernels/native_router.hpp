@@ -16,6 +16,10 @@ bool native_router_enabled();
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream);
 /// n_tok rows at once (logits [n,512], ids/weights [n,10]); each row exactly as the single call.
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
+/// [claude] E759 STRATA_ROUTE_BELL: native_router_top10_multi then doorbell_publish (x, ids, weights, ring) in one launch;
+/// 1..8 tokens; the same bytes as the two launches.
+void native_router_top10_multi_bell(const float* logits, int32_t* ids, float* weights, int n_tok, const float* x, int64_t n_x,
+                                    float* x_out, int32_t* ids_out, float* w_out, uint32_t* seq, void* stream);
 /// The same contract for a model family's (experts, top-k): 512 / 10 (Flash-Next: the two calls above, unchanged) and
 /// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);

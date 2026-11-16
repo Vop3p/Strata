@@ -9,6 +9,7 @@
 // `--off`: with STRATA_HC_PERSIST unset the persistent read must never run (the default path is untouched).
 // GPU, synthetic, no model.
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -59,6 +60,7 @@ int main(int argc, char** argv) {
     const bool off = argc > 1 && std::strcmp(argv[1], "--off") == 0;
     if (off) unsetenv("STRATA_HC_PERSIST");
     else setenv("STRATA_HC_PERSIST", "1", 1);
+    if (!off) setenv("STRATA_HCP_Q81", "1", 1);   // [claude] E760: read once, before the first persistent read
     k::fused_gr_check();
     k::fused_gr_persist_init();
 
@@ -144,7 +146,41 @@ int main(int argc, char** argv) {
         }
         const double rel = md / (mref > 0 ? mref : 1.0);
         const bool same = std::memcmp(out[1].data(), out[2].data(), out[1].size() * 4) == 0;
-        const bool ok = finite && rel < 1e-4 && same;
+        // [claude] E760 STRATA_HCP_Q81: the read also writes each token's q8_1 image; it must be byte for byte what
+        // native_quantize_q8_1 makes of the mixed row it stored, and the stored rows must not change
+        bool q8_ok = true;
+        {
+            const size_t qb = (size_t) (N / 32) * 36;
+            uint8_t* dq = dev<uint8_t>((size_t) TM * qb);
+            uint8_t* dr = dev<uint8_t>((size_t) TM * qb);
+            ck(cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice), "R");
+            ck(cudaMemset(dmix, 0xff, (size_t) TM * N * 4), "mix");
+            ck(cudaMemset(dq, 0x5a, (size_t) TM * qb), "q");
+            k::FusedGrArgs aq[TM];
+            for (int t = 0; t < T; ++t) { aq[t] = a[t]; aq[t].q8_mixed = dq + (size_t) t * qb; }
+            ck(cudaDeviceSynchronize(), "sync");
+            const bool used_q = k::fused_gr_read_persist(aq, T, nullptr);
+            ck(cudaDeviceSynchronize(), "read q8");
+            std::vector<float> mq((size_t) T * N);
+            ck(cudaMemcpy(mq.data(), dmix, mq.size() * 4, cudaMemcpyDeviceToHost), "d2h mix q8");
+            cudaStream_t qst = nullptr;
+            ck(cudaStreamCreate(&qst), "stream");
+            k::native_quantize_q8_1(dmix, dr, N, T, qst);
+            ck(cudaStreamSynchronize(qst), "quantize");
+            cudaStreamDestroy(qst);
+            std::vector<uint8_t> hq((size_t) T * qb), hr((size_t) T * qb);
+            ck(cudaMemcpy(hq.data(), dq, hq.size(), cudaMemcpyDeviceToHost), "d2h q");
+            ck(cudaMemcpy(hr.data(), dr, hr.size(), cudaMemcpyDeviceToHost), "d2h r");
+            size_t diff = 0;
+            for (size_t i = 0; i < hq.size(); ++i) diff += hq[i] != hr[i];
+            const bool mix_same = std::memcmp(mq.data(), out[1].data(), mq.size() * 4) == 0;
+            q8_ok = used_q && diff == 0 && mix_same;
+            std::printf("T=%d: STRATA_HCP_Q81 q8_1 images %s (%zu of %zu bytes differ), mixed %s  %s\n", T,
+                        used_q ? "written" : "NOT TAKEN", diff, hq.size(), mix_same ? "unchanged" : "CHANGED", q8_ok ? "ok" : "FAIL");
+            cudaFree(dq);
+            cudaFree(dr);
+        }
+        const bool ok = finite && rel < 1e-4 && same && q8_ok;
         std::printf("T=%d: max relative difference %.3g against the default read, %s, two runs %s  %s\n", T, rel,
                     finite ? "finite" : "NON-FINITE", same ? "bitwise equal" : "DIFFER", ok ? "ok" : "FAIL");
         if (!ok) ++bad;

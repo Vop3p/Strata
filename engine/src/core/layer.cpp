@@ -1191,7 +1191,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope, int64_t ring_cells,
                         const std::shared_ptr<SharedKvArena>& shared_arena,
                         std::shared_ptr<SharedKvBinding>* shared_binding,
-                        int32_t shared_layer_idx) {
+                        int32_t shared_layer_idx, bool kv_host) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -1410,7 +1410,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_cpu_base = nullptr;
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
-    if (p.mode != 0) {
+    if (p.mode != 0 && kv_host) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const bool lazy = p.mode == 1 && kv_host_lazy_env();
         const uint64_t pg = strata::core::kv_lazy_page_size();

@@ -153,6 +153,7 @@ restart. Defaults are off unless the table says otherwise.
 | `STRATA_SPLIT_CHUNK16K=1` | Keeps the 16384-token auto chunk on AMD gfx12 splits (default 8192); on NVIDIA it keeps the raised ceiling of 32768. | 2x RTX 5090 (PCIe 4.0 x2 + x8), UD-Q4_K_XL, 73% of the experts on the cards: 16K prompt 11.2 -> 8.7 s, 32K 20.0 -> 12.0 s, decode and 4K unchanged. A split that holds all its experts keeps the 8192 default. |
 | `STRATA_SPLIT_LINK_MIN=r` | The gap (fastest card's link / this card's) from which a slow link scales the auto split's miss cost (default 4). | A x8 beside a x2 slot is a gap of 3.9 and was left unscaled: auto put 24 layers on the x2 card. With `=3` the x2 card gets fewer layers. |
 | `STRATA_SPLIT_OVERLAP=1` | Overlapped hand-off between stages on different cards. | Helps AMD; no gain on NVIDIA. See [below](#overlapped-hand-off). |
+| `STRATA_DP_PREFILL=1` | Long prompts are read by both cards at once: each card runs every layer on alternating chunks. Needs exactly two cards in a layer split, `STRATA_KV_HOST_DMA=1`, no `--batch` or `--peer-device`, and every expert in RAM or peer access between the cards (also needed with stage trim). | Opt-in. On 2x RTX 3090 prompts of 12K-123K tokens read 16-67 % faster, shorter ones up to 4 % slower (a smaller expert cache). See [below](#data-parallel-prompt-path). |
 | `--split-device D1[,D2..]` | The later stages' devices (default: the next visible ones). `--layer-split K --split-device 0` runs both stages on one card; a bit-exact hand-off check, not a speed mode. | |
 
 **The resident RAM mode works on a split.** `--resident-experts` (the low-RAM mode) leaves out of the RAM copy the experts any
@@ -176,6 +177,81 @@ the hand-off a ready flag, so the next stage's graph is launched while the earli
 its GPU. It takes one stream sync and one graph launch per window off the critical path. Batch windows keep the serial order, and
 it is off beside `--pipeline-windows`. The wait is bounded by `STRATA_SPLIT_WAIT_MS` (default 30000, `0` = no bound); on timeout
 the window fails with an error naming the setting and the server restarts the engine.
+
+### Data-parallel prompt path
+
+By default a layer split reads a prompt through the layer pipeline: each card runs its own layers, and a chunk moves from the
+first card to the second. With `STRATA_DP_PREFILL=1` both cards run every layer, each on every other chunk of a long prompt
+(the design comes from [nicejunjie/Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3)):
+
+- Each card also keeps a session for the other card's layers. The streamed K/V stay in the owner's host copy, which both cards
+  append to, so this extra session pins no RAM of its own. Its VRAM comes out of the expert cache: about 0.76 GiB a card on
+  2x RTX 3090 at 512K context (308 cache slots each), so prompts too short for DP read a little slower (below).
+- A prompt segment of at least `STRATA_DP_MIN` tokens (default 8000) is cut into an even number of balanced chunks, multiples
+  of 256 tokens, of at most the prompt chunk. The cards take turns. Chunk k+1 waits at each layer for chunk k's state of that
+  layer, which the card that ran chunk k copies to the other card (peer copies where the platform allows them).
+- The last chunk runs on the drafter's card and has at least 4224 tokens. A segment the plan cannot split that way, and a
+  continuation that starts inside a K/V block, are read by the layer pipeline as before.
+- Each card needs the experts of the other card's layers. Those the other card caches are read from its slots in place over
+  the peer link (`STRATA_DP_PEER_RES`, on by default, where the two cards map each other's memory), and the rest come from
+  RAM as in the layer pipeline, so DP also runs with `--mmap-experts`, `--resident-experts` or `--resident-budget-gib`.
+  With `STRATA_DP_PEER_RES=0` they are streamed instead, so every expert must be in RAM: with those options or a
+  file-backed arena (`STRATA_ARENA_MMAP=1`) the engine says so and reads every prompt through the layer pipeline, as it
+  does when they are set and the cards have no peer access.
+
+- With stage trim (`STRATA_STAGE_TRIM=1` and an explicit `--layer-split K`) each card holds only its own layers' dense
+  weights, so a DP read takes the other card's rows of its foreign layers from that card in place. That needs peer access
+  between the cards; without it the layer pipeline reads every prompt.
+
+The engine logs `DP prompt path on` at startup and `DP prompt path linked` when the server starts. When it cannot run, it says
+why and the layer pipeline reads every prompt.
+
+Limits:
+
+- Only the drafter card's chunks reach the draft layer, so after a DP read the draft layer's cells for the other card's
+  chunks are not filled. The tokens are the target's either way, but drafts accept less where the answer draws on those
+  chunks (below).
+- A DP read keeps only the checkpoint at the end of the prompt (`run_dp` clears `on_stage_chunk`), so an edit, a
+  regenerate or a compaction cannot resume from the middle of a prompt that DP read: it reads from the start again.
+- `STRATA_KV_HOST_DMA=1` is one of DP's conditions. On CUDA it changes nothing else (the K/V append it selects, one DMA a
+  chunk to the host copy, is HIP-only), so it costs nothing where DP does not run.
+- Not with `--batch` slots yet, and off with `--draft dflash2`: the drafter's prompt taps are kept per card, while a DP
+  read runs every layer on one card.
+
+Measured on 2x RTX 3090 at 250 W (PCIe 4.0 x16, peer access on), Swift-1.5 Flash-Next IQ4_XS, 512K context, int8 K/V,
+`--kv-resident 32768`, `STRATA_KV_HOST_DMA=1 STRATA_PREFILL_AUTO_MAX=16384`; prompt tokens per second from the engine's
+own timing, medians of three alternating rounds:
+
+| Prompt | Layer pipeline | `STRATA_DP_PREFILL=1` |
+| --- | --- | --- |
+| 1,471 | 863 | 831 (-3.7 %, not read by DP) |
+| 3,844 | 1,948 | 1,891 (-3.0 %, not read by DP) |
+| 7,901 | 2,244 | 2,240 (-0.2 %, not read by DP) |
+| 11,996 | 2,315 | 3,248 (+40 %) |
+| 19,206 | 2,312 | 3,860 (+67 %) |
+| 43,036 | 3,422 | 4,453 (+30 %) |
+| 88,907 | 4,005 | 4,793 (+20 %) |
+| 122,507 | 4,082 | 4,724 (+16 %) |
+
+On a low-RAM box: 2x RTX 2080 Ti 22 GB (NVLink, PCIe 3.0 x8 each), i7-6700, 56 GB RAM, Unsloth Flash-Next UD-IQ4_XS,
+384K context, int8 K/V, `--layer-split 24 --resident-budget-gib 29` (29 GiB of the 55 GiB of experts in RAM, the rest in the
+two caches), `STRATA_KV_HOST_DMA=1`; one fresh engine per arm, prompt seconds from the engine's own timing, nothing reused:
+
+| Prompt | Layer pipeline | `STRATA_DP_PREFILL=1` (peer slots) |
+| --- | --- | --- |
+| 16,384 (15,872 read) | 16.4 s | 14.0 s (-15 %) |
+| 65,536 | 41.0 s | 37.6 s (-8 %) |
+
+With stage trim on the same box (`STRATA_STAGE_TRIM=1`, which here gives the expert caches 7,504 / 6,983 slots against
+6,562 / 6,019): 16,384 tokens 15.6 -> 13.6 s (-12 %), 65,536 tokens 36.7 -> 34.0 s (-7 %).
+
+Without the peer slots the same box read 82 GB from the model file for a 16K prompt, 22 s against the pipeline's 16 s (now
+refused at startup). On x8 links the gain shrinks with length: each card streams the experts no card holds for all 48
+layers, on half the chunks, so each link carries about what it carries in the layer pipeline.
+
+The drafter gap, on a ~48K-token prompt of C++ source and an answer that copies 30 of its lines (greedy, six requests each):
+lines from the drafter card's last chunk decoded at 197 tok/s with 98.0 % of drafts accepted on the layer pipeline and
+195 tok/s / 97.1 % after a DP read; lines from the other card's chunk at 176 tok/s / 97.0 % and 165 tok/s / 91.6 %.
 
 ## Pipeline windows
 

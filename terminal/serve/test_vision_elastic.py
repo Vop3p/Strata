@@ -393,3 +393,52 @@ class OnDemandByDefault(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SplitVramEngine(VramEngine):
+    """[claude] E732: a layer split's engine: VRAM takes a card (None: every card) and records (reserve, gpu)."""
+    def vram(self, reserve_mib, gpu=None, timeout=120.0):
+        out = super().vram(reserve_mib, timeout)
+        self.calls[-1] = (reserve_mib, gpu)
+        return out
+
+
+class SplitElastic(unittest.TestCase):
+    """[claude] E732: on a layer split only the encoder's card makes room, and only that card takes it back."""
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.tok = ByteTokenizer()
+        self.engine = SplitVramEngine(self.tok)
+        self.engine.loaded = True
+        self.vision = ElasticVision(d)
+        self.vision.engine_gpu = 0                          # the encoder on the engine's CUDA0
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=self.vision)
+        self.svc.free_vram_mib = lambda: None
+        self.addCleanup(lambda: getattr(getattr(self.svc, "embeddings", None), "path", None) and
+                        self.svc.embeddings.path.unlink(missing_ok=True))
+
+    def picture(self):
+        self.svc.prepare([{"role": "user", "content": [{"type": "text", "text": "what is it"}, IMAGE]}], None, {})
+
+    def test_only_the_encoders_card_makes_room_and_takes_it_back(self):
+        self.picture()
+        self.assertEqual(self.engine.calls, [(2048, 0)])
+        self.svc.last_image_at = 0
+        self.assertEqual(self.svc._vision_idle_down(), "down")
+        self.assertEqual(self.engine.calls, [(2048, 0), (0, 0)])
+
+    def test_a_reserve_for_every_card_while_the_encoder_runs(self):
+        self.picture()
+        self.svc.vram(1000)                                 # every card keeps 1000, the encoder's card its share on top
+        self.assertEqual(self.engine.calls[-2:], [(1000, None), (3048, 0)])
+        self.svc.vram(500, 1)                               # the other card alone: no encoder share there
+        self.assertEqual(self.engine.calls[-1], (500, 1))
+        self.svc.vram(500, 0)                               # the encoder's card alone: with its share
+        self.assertEqual(self.engine.calls[-1], (2548, 0))
+
+    def test_an_encoder_on_a_card_the_engine_does_not_use_shrinks_nothing(self):
+        self.vision.engine_gpu = -1
+        self.picture()
+        self.assertEqual(self.engine.calls, [])
+        self.assertEqual(self.vision.starts, 1)             # it still starts
+        self.assertFalse(self.svc.vision_held)

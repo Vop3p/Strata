@@ -1,5 +1,8 @@
 #include "strata/core/vmm.hpp"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 // [claude] E730: vmm_set_access_all (shared by every backend below)
@@ -8,6 +11,26 @@ namespace {
 bool g_access_all = false;
 }  // namespace
 void vmm_set_access_all(bool on) { g_access_all = on; }
+// [claude] E771: the placement verdict (any backend that reads the cards' free VRAM).  Misplaced = the range's card fell short
+// of `bytes` by a real amount AND the other cards together lost at least half of that shortfall: a drop elsewhere is required
+// so that another process freeing VRAM on this card at the same time (the elastic picture reader) is not taken for one.
+bool vmm_misplaced(int dev, const long long* before, const long long* after, int n, long long bytes, bool quiet) {
+    if (dev < 0 || dev >= n || bytes <= 0) return false;
+    const long long own = before[dev] - after[dev];
+    long long other = 0;
+    for (int k = 0; k < n; ++k)
+        if (k != dev) other += before[k] - after[k];
+    // the shortfall on this card must be real (a whole range: over 64 MiB and 1/16 of it; one chunk: half of it), and at least
+    // half of it must show up on the other cards
+    const long long deficit = bytes - own;
+    const long long need_deficit = bytes >= (128ll << 20) ? std::max(64ll << 20, bytes / 16) : bytes / 2;
+    const bool bad = deficit >= need_deficit && 2 * other >= deficit;
+    if (bad && !quiet)
+        std::fprintf(stderr, "strata: VMM placement: CUDA%d mapped %lld MiB of new chunks but its free VRAM fell by %lld MiB while "
+                             "the other card(s) fell by %lld MiB - the chunks went to another card (E771); making them again\n",
+                     dev, bytes >> 20, own >> 20, other >> 20);
+    return bad;
+}
 }  // namespace strata::core
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -80,6 +103,7 @@ const Api& api() {
 
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
+bool vmm_free_all(long long*, int* n) { *n = 0; return false; }   // [claude] E771: CUDA honours location.id - no check
 
 VmmChunk vmm_chunk_new(int dev) {
     const Api& a = api();
@@ -178,6 +202,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #include <hip/hip_version.h>
 
 #include <cstdio>
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 #endif
@@ -232,6 +257,26 @@ const Api& api() {
 
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
+// [claude] E771: every card's free VRAM (hipMemGetInfo on each, the current device restored), for the placement check in
+// VmmRange::map_range.  STRATA_VMM_PLACE_CHECK=0 turns the check off.
+bool vmm_free_all(long long* out, int* n) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_VMM_PLACE_CHECK"); return !(v != nullptr && v[0] == '0'); }();
+    *n = 0;
+    if (!on || !api().ok) return false;
+    int nd = 0, cur = 0;
+    if (hipGetDeviceCount(&nd) != hipSuccess || nd < 2 || hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); return false; }
+    nd = nd > 16 ? 16 : nd;
+    bool ok = true;
+    for (int k = 0; k < nd && ok; ++k) {
+        size_t fr = 0, tot = 0;
+        ok = hipSetDevice(k) == hipSuccess && hipMemGetInfo(&fr, &tot) == hipSuccess;
+        out[k] = (long long) fr;
+    }
+    (void) hipSetDevice(cur);
+    if (!ok) { (void) hipGetLastError(); return false; }
+    *n = nd;
+    return true;
+}
 
 VmmChunk vmm_chunk_new(int dev) {
     const Api& a = api();
@@ -242,10 +287,17 @@ VmmChunk vmm_chunk_new(int dev) {
     // handle still reports the asked device), so the asked device is made current for the call
     int cur = dev;
     if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = dev; }
-    if (cur != dev && hipSetDevice(dev) != hipSuccess) { fail("hipSetDevice", hipGetLastError()); return 0; }
+    int place = dev;   // [claude] E771: STRATA_VMM_MISPLACE_TEST=N (test only): card 0's first N chunks are made on card 1
+    {
+        static const long long n_bad = [] { const char* v = std::getenv("STRATA_VMM_MISPLACE_TEST"); return v != nullptr ? std::atoll(v) : 0ll; }();
+        static std::atomic<long long> made{0};
+        int nd = 0;
+        if (n_bad > 0 && dev == 0 && hipGetDeviceCount(&nd) == hipSuccess && nd > 1 && made.fetch_add(1) < n_bad) place = 1;
+    }
+    if (cur != place && hipSetDevice(place) != hipSuccess) { fail("hipSetDevice", hipGetLastError()); return 0; }
     hipMemGenericAllocationHandle_t h = nullptr;
     const hipError_t ce = hipMemCreate(&h, (size_t) a.gran, &prop, 0);
-    if (cur != dev) (void) hipSetDevice(cur);
+    if (cur != place) (void) hipSetDevice(cur);
     if (ce != hipSuccess) { fail("hipMemCreate", ce); return 0; }
 #ifdef STRATA_VRAM_LEDGER
     ::strata::vram::note_alloc((void*) h, dev, (size_t) a.gran, __FILE__, __LINE__);   // [claude] E723: VMM chunks in the ledger
@@ -343,6 +395,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
 namespace strata::core {
 bool vmm_available() { return false; }
 uint64_t vmm_granularity() { return 0; }
+bool vmm_free_all(long long*, int* n) { *n = 0; return false; }   // [claude] E771
 VmmChunk vmm_chunk_new(int) { return 0; }
 void vmm_chunk_free(VmmChunk) {}
 bool VmmRange::reserve(uint64_t) { return false; }

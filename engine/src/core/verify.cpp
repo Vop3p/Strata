@@ -466,9 +466,11 @@ bool device_is_sm75() {
 
 bool fuse_wait_on() {
 #if defined(STRATA_USE_HIP)
+    // [claude] E763 B1: as the CUDA build, 2 = the plan's wait only (one block; E758: the rows' version, every row block polling
+    // mapped memory, was 0.7 % slower here), 1 = both, 0 = neither
     static const int env = [] {
         const char* v = std::getenv("STRATA_FUSE_WAIT");
-        return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+        return v != nullptr ? std::atoi(v) : -1;
     }();
     if (env >= 0) return env != 0;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
@@ -488,10 +490,11 @@ bool fuse_wait_on() {
     return device_is_sm75();
 #endif
 }
-// 143-amdk's rows version of the folded wait (copy_rows_from_mapped_after): HIP with fuse_wait_on, CUDA STRATA_FUSE_WAIT=1
+// 143-amdk's rows version of the folded wait (copy_rows_from_mapped_after): HIP with fuse_wait_on (not =2, E763), CUDA STRATA_FUSE_WAIT=1
 bool fuse_rows_on() {
 #if defined(STRATA_USE_HIP)
-    return fuse_wait_on();
+    static const bool plan_only = [] { const char* v = std::getenv("STRATA_FUSE_WAIT"); return v != nullptr && std::atoi(v) == 2; }();
+    return fuse_wait_on() && !plan_only;
 #else
     static const bool on = [] { const char* v = std::getenv("STRATA_FUSE_WAIT"); return v != nullptr && std::atoi(v) == 1; }();
     return on;
@@ -1235,6 +1238,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
+        rb_ptr_ = b.take<unsigned long long>((uint64_t) kStagingBlobs);   // [claude] E763 B5
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
@@ -1525,7 +1529,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
     // a batch window's rows each read their own slot's indexer: in line there
     const bool sidem = side_mixer && !batch_rec_;
+    // [claude] E756 measurement only: STRATA_DUMMY_AT=<stamp index> adds STRATA_DUMMY_AT_N (default 8) empty kernel nodes at
+    // that stamp of every layer (group 0, the main stream) - whether that point is on the window's critical path
+    static const int dummy_at = [] { const char* e = std::getenv("STRATA_DUMMY_AT"); return e != nullptr ? std::atoi(e) : -1; }();
+    static const int dummy_at_n = [] { const char* e = std::getenv("STRATA_DUMMY_AT_N"); return e != nullptr ? std::atoi(e) : 8; }();
     auto stamp = [&](int64_t l, int i, int grp) {
+        if (i == dummy_at && grp == 0) for (int d = 0; d < dummy_at_n; ++d) gpu_noop(cs);
         if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
     };
@@ -1799,6 +1808,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             pending = false;
         }
+        static const bool hcp_q81_env = [] { const char* v = std::getenv("STRATA_HCP_Q81"); return v != nullptr && v[0] == '1'; }();
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
             FusedGrArgs fa[kFusedGrWideT];
@@ -1818,9 +1828,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
+                } else if (hcp_q81_env) {   // [claude] E760 STRATA_HCP_Q81: the persistent read writes them (same places)
+                    if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
+                    else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
                 }
             }
-            if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
+            // STRATA_HC_PERSIST=1: q8_mixed set there only under E760 STRATA_HCP_Q81 (the read then wrote the images)
+            if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return qcnt_ == nullptr && hcp_q81_env && fa[0].q8_mixed != nullptr;
+            if (qcnt_ == nullptr && hcp_q81_env)   // E760: the default read would need the QFUSE counters it does not have
+                for (int t = tb; t < te; ++t) fa[t - tb].q8_mixed = nullptr;
             if (fa[0].q8_key != nullptr) {   // [claude] STRATA_HC_I8ONLY: the default read would read BF16 that is not there
                 std::fprintf(stderr, "strata verify: STRATA_HC_I8ONLY: a %d-token hyper-connection read the persistent kernel does "
                                      "not take (STRATA_QFUSE or more tokens than its check covered); no BF16 copy to read\n", n);
@@ -1969,6 +1985,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
+                bool gdn_wrote_q8 = false;   // [claude] E765: the output norm wrote the out-projection's q8_1
                 if (batch_rec_ && g_batch_gdn_groups && te - tb <= 8) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
@@ -1995,13 +2012,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
                                             (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
                     }
-                } else
+                } else {
+                // [claude] E765 STRATA_GDN_Q81=1 (opt-in): only STRATA_QFUSE's GDN half - the output norm writes the
+                // out-projection's q8_1 image (gdn_q8_1_store, native_quantize_q8_1_kernel's bytes) - without the rest of it
+                static const bool gdn_q81 = [] { const char* v = std::getenv("STRATA_GDN_Q81"); return v != nullptr && v[0] == '1'; }();
+                void* yq = g_qfuse() || (gdn_q81 && !self_commit) ? (void*) xq_ : nullptr;   // (QFUSE turns self-commit off; E765 keeps it and quantizes then)
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, yq);
+                gdn_wrote_q8 = yq != nullptr;
+                }
                 stamp(l, 6, grp);
-                // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
-                // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                // STRATA_QFUSE / E765: done above by gdn_step_norm_multi - but a batch's per-slot recurrence (and the groups'
+                // path) pass it no q8_1 destination (#1139: the out-projection read stale bytes), so those quantize here
+                if (!gdn_wrote_q8) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
             } else {
@@ -2413,6 +2436,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 16, grp);
         const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
+        bool route_belled = false;   // [claude] E759: the router's launch also published the doorbell
         // with CPU experts in the window the shared expert forks off once the doorbell is published (it no longer
         // competes with it for the GPU's first microseconds); STRATA_SH_FORK_LATE=0 forks at the top as before
         static const bool sh_fork_late_env = [] {
@@ -2443,6 +2467,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
+                // [claude] E759 STRATA_ROUTE_BELL=1 (opt-in): the doorbell below folded into the router's launch, only where
+                // nothing runs between them (no route prior / route-resident / route stats / device plan / stored ring) and
+                // the publish is the plain one with weights (always_publish_ or remote_opt_)
+                static const bool route_bell_env = [] { const char* v = std::getenv("STRATA_ROUTE_BELL"); return v != nullptr && v[0] == '1'; }();
+                route_belled = route_bell_env && n >= 1 && n <= 8 && NE == 512 && K == 10 && g_route_prior() <= 0.0f &&
+                               route_resident_cfg().margin <= 0.0f && !(rs_on_ && G == 1 && n <= 8 && T <= 8) && !ar_on() &&
+                               !device_plan_ && (remote_opt_ || always_publish_)
+#if defined(STRATA_USE_HIP)
+                               && !g_doorbell_store
+#endif
+                               ;
+                if (route_belled)
+                    native_router_top10_multi_bell(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, xm, (int64_t) n * N,
+                                                   m_x_ + tb * N, m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+                else
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
@@ -2497,7 +2536,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
-            if (remote_opt_ || always_publish_)
+            if (route_belled) {
+                // [claude] E759: published by the router's launch
+            } else if (remote_opt_ || always_publish_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {
@@ -2530,6 +2571,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // native_quantize_q8_1 write the same bytes)
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            // [claude] E769 STRATA_SH_Q81=1 (opt-in): the persistent hc read already wrote xm's q8_1 image into nat_xq_
+            // (E760 STRATA_HCP_Q81, q8_ffn) - the shared expert reads it instead of quantizing again on its stream.  Safe
+            // where: the stream forks late (after the doorbell: the hc read has finished writing nat_xq_ before the fork
+            // event), and the layer is not Hadamard-folded (a folded layer rewrites nat_xq_ on cs right below, which a
+            // forked shared expert could still be reading).  nat_xq_ is next written by the next layer's hc read, after cs
+            // has joined ev_join_.
+            static const bool sh_q81 = [] { const char* v = std::getenv("STRATA_SH_Q81"); return v != nullptr && v[0] == '1'; }();
+            const bool sh_from_hcp = sh_q81 && q8_ffn && !qdedup && strata::kernels::cpu::expert_layout().native &&
+                                     !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu && (!sh_fork || sh_fork_late);
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
@@ -2537,7 +2587,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                    qdedup || sh_from_hcp ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
                                     (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
@@ -2640,21 +2690,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
+            // [claude] E769 STRATA_SKIP_WAITB=1 (opt-in): with pcie_mode != 0 (auto = 2: the share is read from mapped host
+            // memory by a kernel) the pool calls fetch with no blobs (expert_source.cpp: P.fetch(..., pcie_mode != 0 ? 0 : n)),
+            // so fetch_dma raises flag B at once, right after publish_plan raised flag A, on the same thread - and the share's
+            // pointers are in the plan, written before flag A (a seq_cst fence).  Past wait A nothing is left for flag B to
+            // guard.  pcie_mode 0 (the copy engine fills staging) keeps the wait.
+            static const bool skip_waitb = [] { const char* v = std::getenv("STRATA_SKIP_WAITB"); return v != nullptr && v[0] == '1'; }();
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
-            else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+            else if (skip_waitb && sink_.pcie_mode != 0) {
+                // E769: no wait (see above)
+            } else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+            const unsigned long long* p_share = p_ptr2;   // [claude] E763 B5: where the share's kernels read its pointers
             if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                // E763 B5 STRATA_FETCH_REBASE=1 (opt-in): the copy and the pointers in one launch, the pointers in rb_ptr_ (the
+                // copy's blocks still read p_ptr2's).  Not with STRATA_ADAPT_FETCH: the fused kernel has no second target.
+                static const bool fetch_rebase = [] { const char* v = std::getenv("STRATA_FETCH_REBASE"); return v != nullptr && v[0] == '1'; }();
+                static const bool adapt_fetch = [] { const char* v = std::getenv("STRATA_ADAPT_FETCH"); return v != nullptr && std::atoi(v) > 0; }();
+                if (fetch_rebase && !adapt_fetch && rb_ptr_ != nullptr) {
+                    fetch_blobs_rebase(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, rb_ptr_ + grp * per, cs);
+                    p_share = rb_ptr_ + grp * per;
+                } else {
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                }
             }
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            grouped(p_share, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
             stamp(l, 22, grp);
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -5708,6 +5776,13 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             }
             if (now - fl_since_ms_ > 20000.0) {   // #267: no spin kernel may outlive the engine
                 trace_ev("TIMEOUT", fl_k_, l, 0);
+                if (g_trace) {   // [claude] E781i: as run() does - the words and breadcrumbs before and after the release
+                    diag(stderr);
+                    const bool drained = release_gpu_waits(5000);
+                    trace_dump(stderr);
+                    err = "verify: timed out at layer " + std::to_string(l) + released_note(drained);
+                    return -1;
+                }
                 err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
                 return -1;
             }

@@ -634,15 +634,19 @@ bool pin_blobs_on() {
 // AND SDMA together (any one off avoids it; the barrier packet that never passes is a ROCm-side problem, #884).  This keeps
 // the swaps off SDMA without turning SDMA off for the prompt read (HSA_ENABLE_SDMA=0 costs 10-24% of it).  Needs the source to
 // be mapped, 16-byte aligned memory (the registered arena); anything else takes the normal cudaMemcpyAsync.
+bool adapt_kernel_copy() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_HIP_ADAPT_KERNEL_COPY");
+        const bool v = e != nullptr && e[0] == '1';
+        if (v) std::fprintf(stderr, "strata: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps and the residency table uploads "
+                                    "they cause copy with a kernel, not SDMA (#884)\n");
+        return v;
+    }();
+    return on;
+}
 cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
-    static const bool kernel = [] {
-        const char* e = std::getenv("STRATA_HIP_ADAPT_KERNEL_COPY");
-        const bool on = e != nullptr && e[0] == '1';
-        if (on) std::fprintf(stderr, "strata: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
-        return on;
-    }();
-    if (kernel && bytes % 16 == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
+    if (adapt_kernel_copy() && bytes % 16 == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
         void* dsrc = nullptr;
         if (cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src), 0) == cudaSuccess && dsrc != nullptr) {
             strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) (bytes / 4), (void*) st);
@@ -652,6 +656,66 @@ cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_
     }
 #endif
     return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
+}
+// #884, the same switch: every adaptive round ends with a whole residency table uploaded to each card (res_put, a
+// synchronous cudaMemcpy from pageable memory, so a copy-engine job through the driver's staging buffer) - in decode the
+// only host-to-device copy left on SDMA once the swaps themselves copy with a kernel (2x RX 6900 XT: 98,304 bytes, about
+// 7 per second per card).  With the switch the table goes through one mapped, page-locked buffer and copy_from_mapped on
+// the same legacy stream, then the same synchronize; anything that does not fit (no HIP, a length not a multiple of 4
+// entries, the allocation failing) takes the plain copy.  The buffer is reused: every call has synchronized before the
+// next one writes it.
+cudaError_t res_table_put(int32_t* dst, const int32_t* src, size_t n) {
+#if defined(STRATA_USE_HIP)
+    if (adapt_kernel_copy() && n % 4 == 0 && ((uintptr_t) dst & 15) == 0) {
+        static std::mutex mu;
+        static int32_t* mirror = nullptr;
+        static size_t cap = 0;
+        std::lock_guard<std::mutex> lock(mu);
+        if (cap < n) {
+            if (mirror != nullptr) cudaFreeHost(mirror);
+            mirror = nullptr;
+            cap = 0;
+            if (cudaHostAlloc((void**) &mirror, n * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess)
+                cap = n;
+            else {
+                mirror = nullptr;
+                (void) cudaGetLastError();
+            }
+        }
+        void* dsrc = nullptr;
+        if (mirror != nullptr && cudaHostGetDevicePointer(&dsrc, mirror, 0) == cudaSuccess && dsrc != nullptr) {
+            std::memcpy(mirror, src, n * sizeof(int32_t));
+            strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) n, nullptr);
+            const cudaError_t e = cudaGetLastError();
+            return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+        }
+        (void) cudaGetLastError();
+    }
+#endif
+    const cudaError_t e = cudaMemcpy(dst, src, n * sizeof(int32_t), cudaMemcpyHostToDevice);
+    return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+}
+// [claude] E783b (#884, the same switch): a lent slot's refill after a prompt read is a queued copy on the legacy stream
+// (ExpertCache::fill_slot_queued, cudaMemcpyAsync on stream 0, so SDMA) - on 2x RX 6900 XT about 16,700 copies of 3-4 MB
+// over 18 picture requests.  With the switch it is copy_from_mapped on the same stream 0, so the caller's sync_queued
+// still waits for it; a source that is not mapped or not 16-byte sized and aligned takes fill_slot_queued.
+bool refill_queued(strata::core::ExpertCache& c, int32_t slot, const uint8_t* b, std::string& err, int64_t nb) {
+#if defined(STRATA_USE_HIP)
+    uint8_t* dst = c.device_slot(slot);
+    if (adapt_kernel_copy() && dst != nullptr && b != nullptr && nb > 0 && nb % 16 == 0 && ((uintptr_t) b & 15) == 0 &&
+        ((uintptr_t) dst & 15) == 0) {
+        void* dsrc = nullptr;
+        if (cudaHostGetDevicePointer(&dsrc, const_cast<uint8_t*>(b), 0) == cudaSuccess && dsrc != nullptr) {
+            strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, nb / 4, nullptr);
+            const cudaError_t e = cudaGetLastError();
+            if (e == cudaSuccess) return true;
+            err = std::string("refill kernel copy: ") + cudaGetErrorString(e);
+            return false;
+        }
+        (void) cudaGetLastError();   // not registered / not mapped: the ordinary copy
+    }
+#endif
+    return c.fill_slot_queued(slot, b, err, nb);
 }
 int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
     int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
@@ -3638,8 +3702,18 @@ std::atomic<bool> g_prompt_stop_req{false};
 // (STRATA_VRAM_CALIB_MARGIN_MIB, 192) free instead of --vram-reserve-mib / --vram-reserve-later-mib and the fixed late-
 // allocation terms.  No file (a new binary or config): the start sizes as before and writes one.
 namespace vcal {
+// [claude] E762: switches that only measure or report (no VRAM of their own beyond noise) - a run that differs only in them
+// keeps the same calibration (an A/B arm with STRATA_TRACE or a dummy-node probe is not a new configuration)
+inline bool measure_only(const char* kv) {
+    static const char* const names[] = {"STRATA_TRACE=", "STRATA_DECODE_TIMING=", "STRATA_PREFILL_TIMING=", "STRATA_DISPATCH_REPORT=",
+                                        "STRATA_VERIFY_NODES=", "STRATA_DP_TRACE=", "STRATA_DUMMY_AT=", "STRATA_DUMMY_AT_N=",
+                                        "STRATA_DUMMY_NODES="};
+    for (const char* n : names)
+        if (std::strncmp(kv, n, std::strlen(n)) == 0) return true;
+    return false;
+}
 struct Card { int dev = -1; long long need = -1, grow = 0, seal_free = -1, low_free = -1; };
-struct State { bool on = false, loaded = false; std::string path; long long margin_mib = 192; std::vector<Card> prev, cur; };
+struct State { bool on = false, loaded = false, from_hint = false; std::string path, hint_path; long long margin_mib = 192; std::vector<Card> prev, cur, hint; };
 inline State& st() { static State s; return s; }
 inline void init(int argc, char** argv) {
     const char* v = std::getenv("STRATA_VRAM_CALIB");
@@ -3650,10 +3724,12 @@ inline void init(int argc, char** argv) {
     std::string key;
     struct stat sb {};
     if (stat("/proc/self/exe", &sb) == 0) key += std::to_string((long long) sb.st_size) + ":" + std::to_string((long long) sb.st_mtime) + ";";
+    const std::string exe_id = key;   // [claude] E762: the binary alone (the grow hint below)
     for (int i = 1; i < argc; ++i) { key += argv[i]; key += '\x1f'; }
     std::vector<std::string> env;
     for (char** e = environ; e != nullptr && *e != nullptr; ++e)
-        if (std::strncmp(*e, "STRATA_", 7) == 0 && std::strncmp(*e, "STRATA_VRAM_", 12) != 0) env.emplace_back(*e);   // the ledger's own switches do not change the sizing
+        if (std::strncmp(*e, "STRATA_", 7) == 0 && std::strncmp(*e, "STRATA_VRAM_", 12) != 0 && !measure_only(*e))
+            env.emplace_back(*e);   // the ledger's own switches and (E762) the measurement-only ones do not change the sizing
     std::sort(env.begin(), env.end());
     for (const auto& e : env) { key += e; key += '\x1e'; }
     uint64_t h = 1469598103934665603ull;   // FNV-1a
@@ -3671,7 +3747,47 @@ inline void init(int argc, char** argv) {
         while (std::fscanf(f, "%d %lld %lld", &c.dev, &c.need, &c.grow) == 3) s.prev.push_back(c);
         std::fclose(f);
     }
+    {   // [claude] E771: a card whose written need is too little to be real (an older binary could write E769's 0 MiB) counts as
+        // not calibrated - it is sized with the fixed terms - instead of keeping no room on that card
+        std::vector<Card> kept;
+        for (const Card& c : s.prev) {
+            if (strata::program::vram_calib::judge_need(c.need, -1) == strata::program::vram_calib::NeedVerdict::Skip)
+                std::fprintf(stderr, "strata vram: CUDA%d calibration: WARNING: the file says %lld MiB allocated after the cache - too "
+                                     "little to be real, not used; this card is sized with the fixed terms (E771)\n", c.dev, c.need >> 20);
+            else kept.push_back(c);
+        }
+        s.prev.swap(kept);
+    }
     s.loaded = !s.prev.empty();
+    // [claude] E771: the calibration is held aside (".inuse") from here until this start's seal writes it again: a start that
+    // fails before its seal (E769: a calibration that sized the cache too large left no room for the draft head, and every
+    // later start failed the same way without ever reaching a seal) leaves no file, and the next start falls back to the
+    // binary's hint below or the fixed terms.
+    if (s.loaded) std::rename(s.path.c_str(), (s.path + ".inuse").c_str());
+    {   // [claude] E762: the last growth measured with this binary (any config), for a first start of a new config
+        uint64_t hh = 1469598103934665603ull;
+        for (const unsigned char c : exe_id) { hh ^= c; hh *= 1099511628211ull; }
+        char hx[24];
+        std::snprintf(hx, sizeof hx, "%016llx", (unsigned long long) hh);
+        s.hint_path = dir + "/grow-" + hx + ".txt";
+        if (FILE* f = std::fopen(s.hint_path.c_str(), "r")) {
+            Card c;
+            while (std::fscanf(f, "%d %lld %lld", &c.dev, &c.need, &c.grow) == 3)
+                if (strata::program::vram_calib::judge_need(c.need, -1) != strata::program::vram_calib::NeedVerdict::Skip)
+                    s.hint.push_back(c);   // [claude] E771: the same check as the config's own file
+            std::fclose(f);
+        }
+    }
+    // [claude] E762: no calibration for this config, but one for this binary: start from it (the need after the cache and the
+    // growth were the same across this binary's configs, E762) - a first start then sizes its caches as a calibrated start
+    // does instead of with the fixed terms, and writes this config's own measurement for the next one.  A config that does
+    // need more is reported at the seal ("MORE than the calibration") and the margin pays for it until then.
+    s.from_hint = !s.loaded && !s.hint.empty();
+    if (s.from_hint) { s.prev = s.hint; s.loaded = true; }
+    if (s.from_hint)
+        std::fprintf(stderr, "strata vram: STRATA_VRAM_CALIB=1: no calibration for this config yet: sized from this binary's last "
+                             "one (%s), measured at the seal (%s)\n", s.hint_path.c_str(), s.path.c_str());
+    else
     std::fprintf(stderr, "strata vram: STRATA_VRAM_CALIB=1: %s (%s)\n", s.loaded ? "calibration found, the caches keep what it measured free" :
                  "no calibration for this binary and config yet: sized as before, measured at the seal", s.path.c_str());
 }
@@ -3691,6 +3807,17 @@ inline void save() {
         for (const Card& c : s.cur) std::fprintf(f, "%d %lld %lld\n", c.dev, c.need, c.grow);
         std::fclose(f);
         std::rename(tmp.c_str(), s.path.c_str());
+        std::remove((s.path + ".inuse").c_str());   // [claude] E771: written again, the held-aside copy goes
+    }
+    bool any_grow = false;   // [claude] E762: the binary's growth hint, once a request has shown it
+    for (const Card& c : s.cur) any_grow = any_grow || c.grow > 0;
+    if (any_grow && !s.hint_path.empty()) {
+        const std::string ht = s.hint_path + ".tmp";
+        if (FILE* f = std::fopen(ht.c_str(), "w")) {
+            for (const Card& c : s.cur) std::fprintf(f, "%d %lld %lld\n", c.dev, c.need, c.grow);
+            std::fclose(f);
+            std::rename(ht.c_str(), s.hint_path.c_str());
+        }
     }
 }
 inline long long free_on(int dev) {
@@ -3715,9 +3842,27 @@ inline void at_seal(int dev, long long cache_bytes) {
     Card c;
     c.dev = dev; c.need = std::max(0ll, fm - fn - cache_bytes); c.seal_free = fn; c.low_free = fn;
     for (const Card& p : s.prev) if (p.dev == dev) c.grow = std::max(0ll, p.grow);   // kept until this run shows its own
-    s.cur.push_back(c);
     long long prev_need = -1;
     for (const Card& p : s.prev) if (p.dev == dev) prev_need = p.need;
+    // [claude] E771: a measurement far below the last one is not taken.  E769 OFF_5: ~10 GiB of card 0's cache chunks were made
+    // on card 1 (see vmm.hpp), card 1 measured "0 MiB allocated after the cache", that went into the file, and every later
+    // start kept 0 MiB free on card 1 - its cache grew past the draft head's room.  A need that rises is always taken (that is
+    // the safe direction); one that falls by more than half and by more than 64 MiB keeps the earlier figure.  Without an
+    // earlier figure, a need under 32 MiB is not written for the card (the next start sizes it with the fixed terms).
+    const long long raw = fm - fn - cache_bytes;
+    constexpr long long kMiB = 1ll << 20;
+    const auto verdict = strata::program::vram_calib::judge_need(raw, prev_need);
+    if (verdict == strata::program::vram_calib::NeedVerdict::KeepPrev) {
+        std::fprintf(stderr, "strata vram: CUDA%d calibration: WARNING: measured %lld MiB allocated after the cache, the calibration "
+                             "said %lld MiB - not taken (another card's allocation on this one, or a reading during a free); the "
+                             "earlier figure stays (E771)\n", dev, raw / kMiB, prev_need / kMiB);
+        c.need = prev_need;
+    } else if (verdict == strata::program::vram_calib::NeedVerdict::Skip) {
+        std::fprintf(stderr, "strata vram: CUDA%d calibration: WARNING: measured %lld MiB allocated after the cache - too little to be "
+                             "real, not written; the next start sizes this card with the fixed terms (E771)\n", dev, raw / kMiB);
+        return;
+    }
+    s.cur.push_back(c);
     std::fprintf(stderr, "strata vram: CUDA%d calibration: %lld MiB allocated after the cache was sized (free %lld MiB then, "
                          "%lld MiB now, cache %lld MiB); the next start keeps %lld MiB free after its cache%s\n", dev, c.need >> 20,
                  fm >> 20, fn >> 20, cache_bytes >> 20, (c.need + c.grow + (1ll << 20) - 1) / (1ll << 20) + s.margin_mib,
@@ -10957,8 +11102,7 @@ int main(int argc, char** argv) {
     // cudaMemcpy runs on, and a pageable copy can return before its DMA has landed: each upload waits for its own copy
     // (the current device's legacy stream, stream 0 - nothing else; HIP has no cudaStreamLegacy name, #550).
     auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
-        const cudaError_t e = cudaMemcpy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-        return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+        return res_table_put(dst, host_res.data(), host_res.size());   // #884: a kernel copy with STRATA_HIP_ADAPT_KERNEL_COPY=1
     };
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
@@ -12285,6 +12429,14 @@ int main(int argc, char** argv) {
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
             int64_t keep_head = 0;         // [claude] STRATA_SLOT_LAZY: the head slots a loan must leave (the slot sessions' region)
+            // [claude] E751 STRATA_REFILL_ASYNC: the loan's refill still in flight on this card's own non-blocking stream,
+            // in batches; a batch's rows are published (host_res, then the device tables) once its event has completed
+            // E751e: batches are queued on the host and only kRfInflight of them are on the stream at a time - a copy engine
+            // runs copies in order, so the decode's own small copies would otherwise wait behind the whole refill
+            struct RfCopy { const uint8_t* src; uint8_t* dst; size_t nb; };
+            struct RfBatch { cudaEvent_t ev = nullptr; bool issued = false; std::vector<std::pair<int32_t, int32_t>> rows; std::vector<RfCopy> cp; };
+            std::vector<RfBatch> rf;
+            cudaStream_t rf_stream = nullptr;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -13669,7 +13821,7 @@ int main(int argc, char** argv) {
                 for (const auto& [i, slot] : held[k]) {   // the same experts back into the same slots
                     const uint8_t* bl = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                     const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
-                    if (bl == nullptr || !xc.fill_slot_queued(slot, bl, e, nb)) {
+                    if (bl == nullptr || !refill_queued(xc, slot, bl, e, nb)) {
                         std::fprintf(stderr, "strata serve: STRATA_SLOT_LAZY: refill failed: %s\n", e.c_str());
                         return 1;
                     }
@@ -15125,8 +15277,115 @@ int main(int argc, char** argv) {
             }
             return r;
         };
+        // [claude] E751 STRATA_REFILL_ASYNC: publish the background refill's batches whose copies have landed (all of them
+        // with `wait`).  Until then those experts stay non-resident, so a window computes them on the CPU, as during the
+        // prompt.  An expert the adaptive tier has placed elsewhere meanwhile keeps that place; its refilled slot stays
+        // unowned until the next loan takes it.
+        Clock::time_point rf_t0{};   // [claude] E751: when the background refill was issued (the publish trace)
+        static const bool rf_trace = std::getenv("STRATA_TRACE") != nullptr;
+        int64_t rf_polls = 0, rf_polls_idle = 0, rf_topups = 0, rf_issued = 0;   // [claude] E751 diagnosis: polls since the issue / ones that found nothing ready
+        double rf_first_poll_ms = -1.0;
+        bool rf_res_dirty = false;   // [claude] E751e: rows published while a pipelined window was in flight; the device tables follow at the next idle poll
+        // [claude] E751e: the asynchronous tier's rules for the pipelined windows (see the comment above AHome): while any window
+        // is in flight, no CUDA call reaches a card whose window may wait on this thread (issue #31) and the device tables
+        // are not uploaded (a synchronous copy) - so then only `only_dev`'s own batches move, and only while neither of its
+        // verifiers has a window in flight; with nothing in flight every card moves and the tables follow
+        auto refill_async_poll = [&](bool wait, bool top_up = true, int only_dev = -1) -> int64_t {
+            int64_t published = 0;
+            bool any = false;
+            bool pl_busy = false;
+            if (pipe)
+                for (int st = 0; st < n_stages; ++st)
+                    for (int par = 0; par < 2; ++par) pl_busy = pl_busy || stage_ver_p(st, par).in_flight();
+            auto card_idle = [&](int dev) {
+                if (!pipe) return true;
+                for (int st = 0; st < n_stages; ++st)
+                    for (int par = 0; par < 2; ++par) {
+                        const strata::core::Verifier& v = stage_ver_p(st, par);
+                        if (v.device() == dev && v.in_flight()) return false;
+                    }
+                return true;
+            };
+            if (!pl_busy && rf_res_dirty && res_upload() == cudaSuccess) {
+                rf_res_dirty = false;
+                drive.d.res_dirty = false;
+                drive.d.res_dirty_idx.clear();
+            }
+            bool queued = false;
+            for (const PfPart& p : pf_parts) queued = queued || !p.rf.empty();
+            if (queued && rf_trace) {
+                ++rf_polls;
+                if (rf_first_poll_ms < 0) rf_first_poll_ms = std::chrono::duration<double, std::milli>(Clock::now() - rf_t0).count();
+            }
+            static const size_t kRfInflight = [] { const char* v = std::getenv("STRATA_REFILL_INFLIGHT"); return v != nullptr && std::atoi(v) > 0 ? (size_t) std::atoi(v) : (size_t) 2; }();
+            auto rf_top_up = [&](PfPart& p) {   // keep up to kRfInflight batches on the stream
+                const strata::core::OnDevice on(p.dev);
+                size_t live = 0;
+                for (PfPart::RfBatch& b : p.rf) {
+                    if (b.issued) { ++live; continue; }
+                    if (live >= kRfInflight) break;
+                    bool ok = true;
+                    for (const PfPart::RfCopy& c : b.cp) {
+                        if (cudaMemcpyAsync(c.dst, c.src, c.nb, cudaMemcpyHostToDevice, p.rf_stream) != cudaSuccess) { ok = false; break; }
+                        srcp->note_async_read(c.src, (void*) p.rf_stream);   // #1237
+                    }
+                    if (!ok || cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming) != cudaSuccess ||
+                        cudaEventRecord(b.ev, p.rf_stream) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        (void) cudaStreamSynchronize(p.rf_stream);   // fall back: what was queued has landed
+                        if (b.ev == nullptr) (void) cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming);
+                        if (b.ev != nullptr) (void) cudaEventRecord(b.ev, p.rf_stream);
+                        if (!ok) for (const PfPart::RfCopy& c : b.cp) (void) cudaMemcpy(c.dst, c.src, c.nb, cudaMemcpyHostToDevice);
+                    }
+                    b.issued = true;
+                    ++rf_issued;
+                    b.cp.clear();
+                    b.cp.shrink_to_fit();
+                    ++live;
+                }
+            };
+            for (PfPart& p : pf_parts) {
+                if (pl_busy && (wait || only_dev < 0 || p.dev != only_dev || !card_idle(p.dev))) continue;
+                size_t k = 0;
+                for (; k < p.rf.size(); ++k) {
+                    const strata::core::OnDevice on(p.dev);
+                    if (!p.rf[k].issued) {
+                        if (!wait) break;
+                        if (k > 0) { p.rf.erase(p.rf.begin(), p.rf.begin() + (std::ptrdiff_t) k); k = 0; }
+                        rf_top_up(p);
+                    }
+                    if (wait) (void) cudaEventSynchronize(p.rf[k].ev);
+                    else if (cudaEventQuery(p.rf[k].ev) != cudaSuccess) break;
+                    for (const auto& [i, slot] : p.rf[k].rows)
+                        if (host_res[(size_t) i] == strata::core::kNotResident) { host_res[(size_t) i] = slot; ++published; }
+                    (void) cudaEventDestroy(p.rf[k].ev);
+                    any = true;
+                }
+                if (k > 0) p.rf.erase(p.rf.begin(), p.rf.begin() + (std::ptrdiff_t) k);
+                if (!p.rf.empty() && top_up) { ++rf_topups; rf_top_up(p); }
+            }
+            (void) cudaGetLastError();   // a not-ready query is not an error
+            if (queued && !any && rf_trace) ++rf_polls_idle;
+            if (any && rf_trace) {
+                std::fprintf(stderr, "strata trace: refill polls so far %lld (%lld found nothing ready, %lld top-ups, %lld batches issued), first poll %.1f ms after issue\n",
+                             (long long) rf_polls, (long long) rf_polls_idle, (long long) rf_topups, (long long) rf_issued, rf_first_poll_ms);
+                size_t left = 0;
+                for (const PfPart& p : pf_parts) left += p.rf.size();
+                std::fprintf(stderr, "strata trace: background refill published %lld slots%s, %zu batches left, %.1f ms after issue\n",
+                             (long long) published, wait ? " (waited)" : "", left,
+                             std::chrono::duration<double, std::milli>(Clock::now() - rf_t0).count());
+                std::fflush(stderr);
+            }
+            if (any && pl_busy) rf_res_dirty = true;
+            else if (any && res_upload() == cudaSuccess) {   // the whole table, as apply_pending
+                drive.d.res_dirty = false;
+                drive.d.res_dirty_idx.clear();
+            }
+            return published;
+        };
         auto apply_pending = [&](bool wait) {
             if (peer.valid()) peer.apply_pending(wait);
+            refill_async_poll(false);   // E751: never a wait here (the plain decode calls this with wait each window)
             if (pending.empty()) {
                 // a round where only the peer swapped: its copies have landed (or, without the wait, are still in
                 // flight), and the gate closes with them
@@ -16573,6 +16832,7 @@ int main(int argc, char** argv) {
                 return false;
             }
             if (peer.valid()) { e = "VRAM: not with --peer-device"; return false; }
+            refill_async_poll(true);   // [claude] E751: a background refill lands before the cache shrinks or grows
             for (const PfPart& p : pf_parts)
                 if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
             if (!ver.wait_commit(e)) return false;
@@ -16925,6 +17185,7 @@ int main(int argc, char** argv) {
         // of ITS layer outside the region when it is hotter (a slot keeps its layer's blob size), else leaves the GPU: the
         // cache then holds what a cache without the region would.  Then the residency goes up and the sessions are reset.
         auto slot_borrow = [&](std::string& e) -> bool {
+            refill_async_poll(true);   // [claude] E751: no copy may still land in a slot the region takes
             if (!slot_lazy || slot_borrowed) return true;
             const auto t0 = Clock::now();
             adapt_quiesce();
@@ -17040,7 +17301,7 @@ int main(int argc, char** argv) {
                     w.pop_back();
                     const uint8_t* bl = srcp->blob_stable(l, i % g.n_expert);
                     if (bl == nullptr) continue;
-                    if (!xc.fill_slot_queued((int32_t) sl, bl, e, (int64_t) lay.blob_bytes(l))) return false;
+                    if (!refill_queued(xc, (int32_t) sl, bl, e, (int64_t) lay.blob_bytes(l))) return false;
                     filled.emplace_back(i, (int32_t) sl);
                 }
                 if (!xc.sync_queued(e)) return false;
@@ -20550,6 +20811,7 @@ int main(int argc, char** argv) {
                     if (drive.d.failed) return fail(drive.d.fail ? drive.d.fail : "the expert pool failed");
                 }
                 pl_drain();   // nothing in flight: both stages' commits and the drafter's rows have landed
+                refill_async_poll(false);   // [claude] E751e: the deferred table upload, and the next batches
                 pl_mtp_live[0] = pl_mtp_live[1] = false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
@@ -20656,7 +20918,7 @@ int main(int argc, char** argv) {
                     const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                     const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                     if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
-                                                            : p.cache->fill_slot_queued(slot, b, e, nb)))
+                                                            : refill_queued(*p.cache, slot, b, e, nb)))
                         return false;
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                     host_res[(size_t) i] = slot;
@@ -20683,8 +20945,72 @@ int main(int argc, char** argv) {
             // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = std::getenv("STRATA_REFILL_SERIAL") != nullptr;
-            auto refill = [&](std::string& e) -> bool {
+            // [claude] E751 STRATA_REFILL_ASYNC=1 (opt-in): the prompt's final refill is only issued - hottest experts first
+            // (the adaptive tier's routing counts), on each card's own non-blocking stream, in batches of 256 slots - and the
+            // decode starts at once; refill_async_poll publishes each batch at a window gap once it has landed.  Not with
+            // STRATA_REFILL_PARTS / STRATA_REFILL_BLOCKING (those keep the waited refill).
+            static const bool refill_async = [] { const char* v = std::getenv("STRATA_REFILL_ASYNC"); return v != nullptr && v[0] == '1'; }();
+            auto refill_async_issue = [&](PfPart& p, std::string& e) -> bool {
+                const strata::core::OnDevice on(p.dev);
+                if (p.rf_stream == nullptr && cudaStreamCreateWithFlags(&p.rf_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                    e = "STRATA_REFILL_ASYNC: cannot create the refill stream";
+                    return false;
+                }
+                std::vector<std::pair<float, size_t>> order;
+                order.reserve(p.lent.size());
+                for (size_t k = 0; k < p.lent.size(); ++k) {
+                    const int32_t i = p.lent[k].first;
+                    order.emplace_back(drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i], k);
+                }
+                std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                constexpr size_t kBatch = 256;
+                PfPart::RfBatch cur;
+                auto flush = [&]() -> bool {
+                    if (cur.rows.empty()) return true;
+                    p.rf.push_back(std::move(cur));
+                    cur = PfPart::RfBatch{};
+                    return true;
+                };
+                for (const auto& ok : order) {
+                    const int32_t i = p.lent[ok.second].first, slot = p.lent[ok.second].second;
+                    const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                    uint8_t* dst = p.cache->device_slot(slot);
+                    if (b == nullptr || dst == nullptr) {
+                        e = "STRATA_REFILL_ASYNC: a refill copy has no source or slot";
+                        return false;
+                    }
+                    cur.cp.push_back({b, dst, (size_t) nb});
+                    cur.rows.emplace_back(i, slot);
+                    if (cur.rows.size() >= kBatch && !flush()) return false;
+                }
+                if (!flush()) return false;
+                p.lent.clear();
+                p.lent_chunk = 0;
+                return true;
+            };
+            auto refill = [&](std::string& e, bool may_async = false) -> bool {
                 const auto t_rf = Clock::now();
+                if (may_async && refill_async && !refill_parts && !refill_blocking()) {
+                    rf_t0 = Clock::now();
+                    rf_polls = rf_polls_idle = rf_topups = rf_issued = 0;
+                    rf_first_poll_ms = -1.0;
+                    int64_t n_lent = 0, n_parts = 0;
+                    for (PfPart& p : pf_parts) {
+                        if (p.lent.empty()) continue;
+                        n_lent += (int64_t) p.lent.size();
+                        ++n_parts;
+                        if (!refill_async_issue(p, e)) return false;
+                    }
+                    refill_async_poll(false);   // E751e: puts the first kRfInflight batches on each card's stream
+                    if (trace && n_parts > 0) {
+                        std::fprintf(stderr, "strata trace: refill of %lld slots on %lld stage(s) issued in the background in %.1f ms\n",
+                                     (long long) n_lent, (long long) n_parts,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
+                        std::fflush(stderr);
+                    }
+                    return true;
+                }
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
@@ -20711,6 +21037,7 @@ int main(int argc, char** argv) {
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+                refill_async_poll(true);   // [claude] E751: the previous prompt's background refill lands before slots are lent again
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 // [claude] STRATA_DP_LAZY: a read the DP path will take borrows its foreign sessions' rooms with its buffers;
@@ -21833,7 +22160,7 @@ int main(int argc, char** argv) {
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
-                if (win && !refill(err)) {
+                if (win && !refill(err, true)) {   // [claude] E751: the windows may run with the loan's experts still landing (on the CPU, as the batched path's interleaved windows do); a later batched part lends again only after they land
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
@@ -21903,7 +22230,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
-            if (!refill(err)) {
+            if (!refill(err, true)) {   // [claude] E751: STRATA_REFILL_ASYNC may leave it in flight
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
@@ -22831,6 +23158,7 @@ int main(int argc, char** argv) {
                     }
                     // --adapt-async: the verdict's tick, once the drafter's chain is launched (off its critical path)
                     if (!last && ajob && !adapt_tick(false)) return die("an adaptive refill failed");
+                    for (int st = 0; st < n_stages; ++st) refill_async_poll(false, true, stage_ver_p(st, 0).device());   // [claude] E751e
                     if (last) ending = true;
                 }
                 pl_drain();   // nothing in flight: both stages' commits and the drafter have landed
@@ -22842,6 +23170,7 @@ int main(int argc, char** argv) {
                 // unfenced (the INVARIANT at pl_drain: a checkpoint, a park, the serial loop and the next request find
                 // nothing pipelined in flight) at the next tick, the next request's drain
                 a_pl_settle();
+                refill_async_poll(false);   // [claude] E751e: nothing in flight - the deferred table upload, and the next batches
                 for (cudaEvent_t ev : fence_ev) if (ev) cudaEventDestroy(ev);
                 for (cudaEvent_t ev : exch_ev) if (ev) cudaEventDestroy(ev);
                 if (pl_trace_path != nullptr && !pl_trace.empty()) {
@@ -23092,6 +23421,7 @@ int main(int argc, char** argv) {
                 // #463: the previous adapt round's copies land first - with a non-blocking query, whether a swapped-in
                 // expert ran on the GPU or the CPU (they round differently) depended on the copy's timing
                 // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
+                refill_async_poll(false);   // [claude] E751e: a window gap - publish what landed, queue the next refill batches
                 const Clock::time_point taw0 = Clock::now();
                 const bool asw_skip = first_window || merged;   // the session's tier choice counts steady decode windows only
                 double asw_wait_ms = 0;

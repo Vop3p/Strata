@@ -661,6 +661,20 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
     }
 }
 
+// [claude] E763 B5: fetch_blobs_kernel's copy, and block 0 writes the staged pointers rebase_ptrs_kernel writes - into `out`
+__global__ void fetch_rebase_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+                                    uint4* __restrict__ dst, long long per, unsigned long long* __restrict__ out, int cap) {
+    const int cnt = *n;
+    if (blockIdx.x == 0 && (int) threadIdx.x < cnt && (int) threadIdx.x < cap)
+        out[threadIdx.x] = (unsigned long long) dst + (unsigned long long) threadIdx.x * (unsigned long long) per * 16ull;
+    const long long total = (long long) cnt * per;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long k = i / per, off = i - k * per;
+        dst[i] = ((const uint4*) src[k])[off];
+    }
+}
+
 __global__ void res_patch_kernel(int32_t* __restrict__ table, const volatile int32_t* pairs, int n) {
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[pairs[2 * k]] = pairs[2 * k + 1];
 }
@@ -782,6 +796,15 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 }
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
     rebase_ptrs(ptr, n, base, blob_bytes, stream, nullptr);
+}
+
+void fetch_blobs_rebase(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
+                        unsigned long long* out, void* stream) {
+    if (cap <= 0) return;
+    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs_rebase: blob size must be a multiple of 16\n"); std::exit(1); }
+    if (cap > 256) { std::fprintf(stderr, "fetch_blobs_rebase: at most 256 staged blobs\n"); std::exit(1); }
+    fetch_rebase_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), out, cap);
+    check("fetch_blobs_rebase");
 }
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {

@@ -96,13 +96,9 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < 10) weights[lane] = selected * inverse_selected_sum;
 }
-__launch_bounds__(256, 1)
-__global__ void route_multi(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                            float* __restrict__ weights, int n_tok) {
-    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
-    if (tk >= n_tok) return;
-    logits += (size_t) tk * 512; ids += (size_t) tk * 10; weights += (size_t) tk * 10;
-    const int lane = threadIdx.x;
+// one token's softmax + top-10 + renormalise, one warp (lane = threadIdx.x); route_multi and route_multi_bell share it
+__device__ __forceinline__ void route_one_top10(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                                float* __restrict__ weights, const int lane) {
     float values[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) values[i] = logits[lane + i * 32];
@@ -148,6 +144,41 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < 10) weights[lane] = selected * inverse_selected_sum;
 }
+__launch_bounds__(256, 1)
+__global__ void route_multi(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                            float* __restrict__ weights, int n_tok) {
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    route_one_top10(logits + (size_t) tk * 512, ids + (size_t) tk * 10, weights + (size_t) tk * 10, (int) threadIdx.x);
+}
+// [claude] E759 STRATA_ROUTE_BELL (opt-in): the router and the doorbell that follows it in one launch, for n_tok <= 8
+// (one block).  After the top-10 the block publishes exactly as doorbell_publish_kernel does - x, ids, weights to the
+// mapped buffers, a system fence, the block barrier, then the ring incremented (and fenced again on HIP, #697) - so the
+// host sees the same bytes in the same order, one graph node earlier.
+__launch_bounds__(256, 1)
+__global__ void route_multi_bell(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                 int n_tok, const float* __restrict__ x, int n_x, float* x_out, int32_t* ids_out,
+                                 float* w_out, uint32_t* seq) {
+    const int tk = (int) threadIdx.y;
+    if (tk < n_tok)
+        route_one_top10(logits + (size_t) tk * 512, ids + (size_t) tk * 10, weights + (size_t) tk * 10, (int) threadIdx.x);
+    __syncthreads();
+    const int tid = (int) threadIdx.y * 32 + (int) threadIdx.x;
+    for (int i = tid; i < n_x; i += 256) x_out[i] = x[i];
+    if (tid < n_tok * 10) {
+        ids_out[tid] = ids[tid];
+        if (w_out != nullptr) w_out[tid] = weights[tid];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+#if defined(__HIPCC__)
+        __threadfence_system();
+#endif
+    }
+}
+
 // The same contract for other (experts, top-k) shapes - Qwen3.6-35B-A3B's 256 / 8 - one warp per token, n_tok tokens
 // (8 per block).  The 512 / 10 path keeps its own kernels above (the Flash-Next bits), this template is only used
 // for the other shapes.
@@ -230,6 +261,16 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
     route_multi<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_router_top10_multi_bell(const float* logits, int32_t* ids, float* weights, int n_tok, const float* x, int64_t n_x,
+                                    float* x_out, int32_t* ids_out, float* w_out, uint32_t* seq, void* stream) {
+    if (!stream || n_tok < 1 || n_tok > 8 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
+        !valid(weights, (size_t) n_tok * 10 * 4) || x == nullptr || x_out == nullptr || ids_out == nullptr || seq == nullptr)
+        throw std::invalid_argument("native router + doorbell needs a stream, 1..8 tokens and the publish buffers");
+    route_multi_bell<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok, x, (int) n_x, x_out,
+                                                                              ids_out, w_out, seq);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

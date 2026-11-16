@@ -5387,6 +5387,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // pinned (the fetch below checks), else it stays a CPU miss exactly as before.  Read once.
         static const bool pcie_min1 = [] { const char* v = std::getenv("STRATA_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
+        // [claude] E802a STRATA_ROUTE_DUMP=1 (measurement only, off by default; the upstream switch of the same name writes a
+        // file): one stderr line per layer-window, "RD layer n_tok distinct misses pcie_share", interleaved with the request's
+        // decode timing line, so the window cost can be split into a per-layer-with-CPU-work part and a per-miss part
+        static const bool route_dump_e802 = [] { const char* v = std::getenv("STRATA_ROUTE_DUMP"); return v != nullptr && v[0] == '1'; }();
+        if (route_dump_e802)
+            std::fprintf(stderr, "RD %lld %lld %d %d %d\n", (long long) d.layers, (long long) n_tok, nd, nmiss, m);
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
@@ -6913,8 +6919,10 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
         if (bytes == 0) continue;
         const OnDevice on(devices[c]);
         cudaStream_t s = nullptr;
+        static const bool reuse = [] { const char* v = std::getenv("STRATA_FS_STREAM_REUSE"); return v != nullptr && v[0] == '1'; }();
+        borrowed_streams = reuse;   // [claude] E805: the engine hands a stream later (set_card_stream)
         if (cudaMalloc(&card_mem[c], bytes) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            (!reuse && cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess)) {
             cudaGetLastError();
             err = "cannot allocate " + std::to_string(bytes >> 20) + " MiB on CUDA" + std::to_string(devices[c]) +
                   " (raise --vram-reserve-mib by about that much)";
@@ -6956,7 +6964,7 @@ ForesightSwap::~ForesightSwap() {
         const OnDevice on(card_dev[c]);
         if (card_stream[c]) cudaStreamSynchronize((cudaStream_t) card_stream[c]);
         if (card_mem[c]) cudaFree(card_mem[c]);
-        if (card_stream[c]) cudaStreamDestroy((cudaStream_t) card_stream[c]);
+        if (card_stream[c] && !borrowed_streams) cudaStreamDestroy((cudaStream_t) card_stream[c]);   // [claude] E805
     }
     if (slot)
         for (int64_t i = 0; i < n_layers * slots; ++i)
@@ -6987,7 +6995,29 @@ void ForesightSwap::fill_loop() {
             continue;   // never marked issued: the slot is never used
         }
         sl.issued.store(true, std::memory_order_release);
+        // [claude] E804: wait here, on the filler thread, for the copy (and verify it here) - the dispatch thread then
+        // reads `landed` and makes no CUDA call of its own (foresight_swap.hpp)
+        int ok = 1;
+        if (cudaEventSynchronize((cudaEvent_t) sl.ev) != cudaSuccess) {
+            cudaGetLastError();
+            ok = 2;
+        } else if (verify) {   // test mode: the bytes the GPU will read must be the expert's own
+            std::vector<uint8_t> back((size_t) sl.bytes);
+            const bool same = cudaMemcpy(back.data(), (const void*) sl.dptr, (size_t) sl.bytes, cudaMemcpyDeviceToHost) ==
+                                  cudaSuccess && std::memcmp(back.data(), sl.src, (size_t) sl.bytes) == 0;
+            if (!same) cudaGetLastError();
+            ok = same ? 1 : 2;
+            std::lock_guard<std::mutex> smu_lk(smu_);   // (no CUDA call under it)
+            if (same) ++verify_ok;
+            else ++verify_bad;
+        }
+        sl.landed.store(ok, std::memory_order_release);
     }
+}
+
+void ForesightSwap::set_card_stream(size_t card, void* stream) {   // [claude] E805 (STRATA_FS_STREAM_REUSE)
+    std::lock_guard<std::mutex> smu_lk(smu_);
+    if (card < card_stream.size() && borrowed_streams) card_stream[card] = stream;
 }
 
 bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr) {
@@ -6996,30 +7026,19 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
     if (s < 0) return false;
     Slot& sl = slot[(size_t) (layer * slots + s)];
     if (!sl.ready) {
+        // [claude] E804: no CUDA call on this (dispatch) thread - the filler sets `landed` once the copy is done and checked
         if (!sl.loading || !sl.issued.load(std::memory_order_acquire)) { ++pending; return false; }
-        const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
-        if (q != cudaSuccess) {
-            if (q != cudaErrorNotReady) cudaGetLastError();
-            ++pending;
+        const int ld = sl.landed.load(std::memory_order_acquire);
+        if (ld == 0) { ++pending; return false; }
+        if (ld == 2) {   // the copy failed or verified BAD: never serve it
+            sl.ready = false;
+            sl.loading = false;
+            where[(size_t) (layer * n_expert + expert)] = -1;
+            sl.expert = -1;
             return false;
         }
         sl.ready = true;
         sl.loading = false;
-        if (verify) {   // test mode: the bytes the GPU will read must be the expert's own
-            std::vector<uint8_t> back((size_t) sl.bytes);
-            const OnDevice on(layer_dev[(size_t) layer]);
-            const bool same = cudaMemcpy(back.data(), (const void*) sl.dptr, (size_t) sl.bytes, cudaMemcpyDeviceToHost) ==
-                                  cudaSuccess && std::memcmp(back.data(), sl.src, (size_t) sl.bytes) == 0;
-            if (same) ++verify_ok;
-            else {
-                cudaGetLastError();
-                ++verify_bad;
-                sl.ready = false;                           // never serve it
-                where[(size_t) (layer * n_expert + expert)] = -1;
-                sl.expert = -1;
-                return false;
-            }
-        }
     }
     sl.last_ref = completed.load(std::memory_order_acquire);
     ptr = sl.dptr;
@@ -7070,6 +7089,7 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
         if (miss_cnt[key] < admit) return;
     }
     const int c = layer_card[(size_t) layer];
+    if (card_stream[(size_t) c] == nullptr) return;   // [claude] E805: a borrowed stream not handed over yet - no copy
     if (card_round[(size_t) c] != now) { card_round[(size_t) c] = now; card_used[(size_t) c] = 0; }
     if (card_used[(size_t) c] >= budget) { ++over_budget; return; }
     if (src == nullptr || !src->pinned(layer, expert)) return;   // async copies need the pinned arena
@@ -7081,9 +7101,16 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
         Slot& sl = slot[(size_t) (layer * slots + s)];
         if (sl.loading) {   // copied in but never asked for since: landed long ago -> an ordinary candidate
             if (sl.last_ref + (uint64_t) depth > now || !sl.issued.load(std::memory_order_acquire)) continue;
-            const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
-            if (q != cudaSuccess) { if (q != cudaErrorNotReady) cudaGetLastError(); continue; }
+            const int ld = sl.landed.load(std::memory_order_acquire);   // [claude] E804: no CUDA call here either
+            if (ld == 0) continue;
             sl.loading = false;
+            if (ld == 2) {   // a failed or BAD copy: its slot is free again
+                if (sl.expert >= 0) where[(size_t) (layer * n_expert + sl.expert)] = -1;
+                sl.expert = -1;
+                sl.ready = false;
+                best = s;
+                break;
+            }
             sl.ready = true;
         }
         if (sl.expert == -1) { best = s; break; }      // never used (a dropped slot, kDropped, waits like a used one)
@@ -7097,6 +7124,7 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     sl.ready = false;
     sl.loading = true;
     sl.issued.store(false, std::memory_order_relaxed);
+    sl.landed.store(0, std::memory_order_relaxed);   // [claude] E804
     sl.src = b;
     sl.last_ref = now;
     where[key] = (int16_t) best;

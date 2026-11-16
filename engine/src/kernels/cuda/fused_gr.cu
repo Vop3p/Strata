@@ -3493,6 +3493,23 @@ __device__ __forceinline__ double dot8d(const uint4 w, const float* x) {
     }
     return acc;
 }
+// [claude] E760 STRATA_HCP_Q81: the q8_1 image of a 32-column group, written by the warp that holds it (UPC == 32: block b's
+// columns 32b..32b+31 of token k are warp k's lanes) with native_quantize_q8_1_kernel's quantizer - the same XOR-tree max
+// and sum, d = amax / 127, roundf(x / d), ds = (d, sum) - on the value the read stores to `mixed` (the separate quantizer
+// reads that float back)
+__device__ __forceinline__ void hcp_q81_store(uint8_t* q8, int c, float xi) {
+#pragma clang fp contract(off)
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float d = q8_1_finite(q81_div(amax, 127.0f));
+    const int8_t q = q8_1_quant(xi, d, amax);
+    GrQ81* y = reinterpret_cast<GrQ81*>(q8) + c / 32;
+    y->qs[c % 32] = q;
+    if (c % 32 == 0) y->ds = q8_1_ds(d, sum);
+}
 template <int T, bool DP = false, int Q8 = 0>   // Q8: 0 bf16, 1 int8 (E693 scales), 2 int8 on Q8_0's grid (E708)
 __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     static_assert(!(DP && Q8), "the double reference reads the bf16 weights");
@@ -3706,7 +3723,10 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += g[k][c][col];
-        f.a[k].mixed[b * UPC + col] = s / (float) HC;
+        const float mv = s / (float) HC;
+        f.a[k].mixed[b * UPC + col] = mv;
+        if constexpr (UPC == 32)
+            if (f.a[0].q8_mixed != nullptr) hcp_q81_store(f.a[k].q8_mixed, b * UPC + col, mv);   // E760 (warp-uniform)
     }
 }
 struct DevState {
@@ -4014,8 +4034,12 @@ bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
     if (n_tok > st.max_t) return false;
     if (a[0].q8_down != nullptr || a[0].q8_up != nullptr) return false;    // STRATA_HC_Q8: the default read
     if (a[0].s_down != nullptr || a[0].s_up != nullptr) return false;      // #5560 STRATA_HC_REQ8: int8 rows + scales, the default read (it knows them)
-    for (int t = 0; t < n_tok; ++t)
-        if (a[t].q8_mixed != nullptr) return false;                         // STRATA_QFUSE: the default read
+    // [claude] E760 STRATA_HCP_Q81=1: the read writes every token's q8_1 image itself (UPC == 32), all tokens or none;
+    // otherwise q8_mixed means STRATA_QFUSE: the default read
+    static const bool q81_env = [] { const char* v = std::getenv("STRATA_HCP_Q81"); return v != nullptr && v[0] == '1'; }();
+    int n_q8 = 0;
+    for (int t = 0; t < n_tok; ++t) n_q8 += a[t].q8_mixed != nullptr;
+    if (n_q8 != 0 && (!q81_env || hcp::UPC != 32 || n_q8 != n_tok)) return false;
     const hcp::Q8Set* q8 = nullptr;
     if (a[0].q8_key != nullptr) {   // [claude] STRATA_HC_I8ONLY: no BF16 to fall back on
         auto it = st.q8_ok ? hcp::g_q8[dev].find(a[0].q8_key) : hcp::g_q8[dev].end();

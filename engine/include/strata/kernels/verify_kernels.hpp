@@ -179,6 +179,10 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 /// The same, or dst2[k] where `dst2` (may be null) is not 0 (fetch_blobs' second target).
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
                  const unsigned long long* dst2);
+/// E763 B5 (STRATA_FETCH_REBASE=1): fetch_blobs then rebase_ptrs in one launch.  The staged pointers go to `out`
+/// (not back into `src`: the other blocks still read it), cap entries; `out` is what the PCIe share's kernels read then.
+void fetch_blobs_rebase(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
+                        unsigned long long* out, void* stream);
 
 // ---- the MTP draft layer (src/core/mtp.cpp)
 /// R[t][c][:] = h[t][c][:] + e[t][:]  (the embedding branch added to every stream).

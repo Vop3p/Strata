@@ -39,6 +39,11 @@ struct ForesightSwap {
         bool ready = false;                  ///< the copy has landed (dispatch thread only)
         bool loading = false;                ///< a copy is assigned and not yet seen landed (dispatch thread only)
         std::atomic<bool> issued{false};     ///< the filler has queued the copy and recorded `ev`
+        /// [claude] E804: the filler thread waits for the copy itself (and, with STRATA_FS_VERIFY, reads it back) and
+        /// then sets this: 1 landed (and verified), 2 verified BAD.  The dispatch thread only loads it - it makes no
+        /// CUDA call, because on HIP with --pipeline-windows a CUDA call there while a window spins on a host flag can
+        /// deadlock (issue #31; seen on 2x RX 6900 XT, E803: "no progress for 60 s ... CPU experts of layer 27")
+        std::atomic<int> landed{0};
         uint64_t last_ref = 0;               ///< finished-window count when a plan last pointed here
         unsigned long long dptr = 0;         ///< the slot's device address
         const uint8_t* src = nullptr;        ///< the host blob being copied in
@@ -73,6 +78,12 @@ struct ForesightSwap {
               const std::vector<int>& devices, std::string& err);
     ~ForesightSwap();
 
+    /// [claude] E805 STRATA_FS_STREAM_REUSE=1: init() creates no stream of its own; the engine hands each card an existing
+    /// stream (its refill / adapt stream) once that exists, and no copy is issued before.  A new stream per card changes how
+    /// HIP spreads the engine's own streams over its hardware queues (on 2x RX 6900 XT that coincided with a pipelined
+    /// window that never finished, E804).  Borrowed streams are not destroyed.
+    bool borrowed_streams = false;
+    void set_card_stream(size_t card, void* stream);
     /// The pool, for a routed expert that is not in the cache: true and its device address when a landed slot holds it.
     bool take(int64_t layer, int32_t expert, unsigned long long& ptr);
     /// The pool, for an expert the CPU computes now: maybe copy it into a slot of its layer for the next windows.

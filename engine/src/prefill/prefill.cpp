@@ -3590,6 +3590,17 @@ int64_t ratio_tokens(double ratio) { return ratio > 0.0 ? (int64_t) std::llround
 int64_t Prefill::pipe_key(double value) { return !(value > 0.0) ? -1 : value <= 1.0 ? 0 : ratio_tokens(value); }
 // In whole tokens (r rounded): integer sums and a 97/100 test, so a near-tie cannot fall one way in one build and the
 // other way in another (the same chunks as the double version for every whole r: an exact 97% is not better).
+namespace {
+// the smallest chunk the rule picks (STRATA_PREFILL_PIPE_FLOOR, on the 256-token grid, 256..4096; default 512)
+int64_t pipe_floor() {
+    static const int64_t f = [] {
+        const char* v = std::getenv("STRATA_PREFILL_PIPE_FLOOR");
+        const int64_t x = v != nullptr && v[0] != '\0' ? std::atoll(v) : 512;
+        return std::clamp<int64_t>((x + 255) / 256 * 256, 256, 4096);
+    }();
+    return f;
+}
+}  // namespace
 int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio) {
     if (stages < 2 || n <= 0 || cap <= 0) return cap;
     const int64_t r = ratio_tokens(ratio), S1 = stages - 1;

@@ -334,6 +334,9 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// [claude] STRATA_SLOT_LAZY: rewrite the page table / stream map exactly as `qsa_state_init` left it (identity, empty
+/// stream map, or ring), for a state whose device memory held something else in between.  Synchronous.
+void qsa_state_reset_tables(const QsaState& st, const ModelGeometry& g);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

@@ -978,6 +978,21 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return c.used;
 }
 
+void qsa_state_reset_tables(const QsaState& st, const ModelGeometry& g) {   // [claude] STRATA_SLOT_LAZY
+    (void) g;
+    if (st.page_table == nullptr || st.n_pages <= 0) return;
+    if (st.kv_mode == 0) {
+        std::vector<int32_t> tab((size_t) st.n_pages);
+        for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) i;
+        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+    } else if (st.kv_mode == 1) {
+        strata::kernels::kv_stream_reset(st.map, nullptr);
+    } else {
+        strata::kernels::kv_ring_table(st.page_table, st.n_pages, st.n_slots, nullptr);
+    }
+    cudaDeviceSynchronize();
+}
+
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;

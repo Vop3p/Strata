@@ -96,12 +96,19 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool rope_shared = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 /// `kv_host` false: a streamed QSA layer pins no host copy of its K/V; the caller points `qsa_states[q].host` at
 /// another session's before the session is used (the DP prompt path's foreign sessions share their owner's).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1, bool kv_host = true);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, bool kv_host = true,
+                      const QsaState* rope_from = nullptr);
+/// [claude] STRATA_SLOT_LAZY: `rope_from` (with `session_bytes(..., rope_shared = true)`) makes the session's primary QSA
+/// state borrow another session's RoPE table (same device, same max_cells) instead of carving its own, so nothing
+/// constant lives in the session's memory.  `session_reset_tables` rewrites what `session_init` wrote into that memory
+/// besides the table (each QSA layer's page table / stream map): with `session_zero`, a session whose memory held
+/// something else in between (a cache region lent to it again) is as `session_init` left it.
+void session_reset_tables(SessionState& s, const ModelGeometry& g);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
+#include "vram_ledger.h"
 // Do not let HIP's legacy macro corrupt libstdc++ attribute names.
 #ifdef __noinline__
 #undef __noinline__
@@ -52,7 +53,8 @@
 #endif
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEvent_t hipEvent_t
-#define cudaFree hipFree
+// [claude] E721: cudaMalloc / cudaFree keep the VRAM ledger (vram_ledger.h); same hipMalloc / hipFree underneath
+#define cudaFree(p) (::strata::vram::tracked_free((void*) (p)))
 #if HIP_VERSION_MAJOR < 7
 #define cudaFreeHost hipHostFree
 #else
@@ -95,7 +97,7 @@
 #define cudaHostRegisterReadOnly hipHostRegisterReadOnly
 #define cudaHostUnregister hipHostUnregister
 #define cudaLaunchHostFunc hipLaunchHostFunc
-#define cudaMalloc hipMalloc
+#define cudaMalloc(p, n) (::strata::vram::tracked_malloc((void**) (p), (size_t) (n), __FILE__, __LINE__))
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
 #define cudaMallocHost(...) (::strata::hip_compat::malloc_host(__VA_ARGS__))
 #if defined(_WIN32)

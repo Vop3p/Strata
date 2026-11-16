@@ -486,6 +486,12 @@ void ExpertCache::release_segmented() {
 }
 
 int64_t ExpertCache::mapped_bytes() const {
+    if (vmm_partial()) {   // [claude] E723: the leading chunks backed by VRAM
+        const int64_t g = (int64_t) vmm_granularity();
+        int64_t n = 0;
+        while (n < vmm_->chunks() && vmm_->mapped(n)) ++n;
+        return std::min<int64_t>(full_bytes(), n * g);
+    }
     if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
     int64_t b = 0;
     for (int64_t i = 0; i < mapped_segs_; ++i) b += seg_size_[(size_t) i];
@@ -580,6 +586,25 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 #endif
 }
 
+bool ExpertCache::vmm_grow(int64_t want_bytes, std::string& err) {   // [claude] E723
+    if (!vmm_partial()) { err = "ExpertCache: vmm_grow needs a VMM arena opened in part (set_vmm_map_bytes)"; return false; }
+    const int64_t g = (int64_t) vmm_granularity();
+    const int64_t before = mapped_bytes();
+    const int64_t hi = std::min<int64_t>(vmm_->chunks(), std::max<int64_t>(0, want_bytes) / g);
+    int64_t lo = 0;
+    while (lo < vmm_->chunks() && vmm_->mapped(lo)) ++lo;
+    bool ok = true;
+    if (hi > lo) ok = vmm_->map_range(lo, hi, [] { return (VmmChunk) 0; });
+    const int64_t after = mapped_bytes();
+    if (after > before && cudaMemset(base_ + before, 0, (size_t) (after - before)) != cudaSuccess) {
+        err = "ExpertCache: zeroing the newly mapped part failed";
+        ok = false;
+    }
+    live_slots_ = slots_within(after);
+    if (!ok && err.empty()) err = "ExpertCache: the driver has no VRAM for another chunk";
+    return ok;
+}
+
 #if defined(STRATA_USE_HIP)
 bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
     if (bytes <= blocking_staging_bytes_) return true;
@@ -615,6 +640,11 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
 
     const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
+    // [claude] E723: a VMM arena mapped only in part (set_vmm_map_bytes): the free-VRAM check and the zeroing are about that part
+    const bool vmm_path = seg_req_ == 0 && g_cache_vmm && vmm_available();
+    const uint64_t gran = vmm_path ? vmm_granularity() : 0;
+    const uint64_t map_want = vmm_path && vmm_map_req_ > 0 && (uint64_t) vmm_map_req_ < want
+                                  ? std::min<uint64_t>(want, ((uint64_t) vmm_map_req_ + gran - 1) / gran * gran) : want;
 
     // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
     //
@@ -625,7 +655,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
-        if ((uint64_t) free_b < want) {
+        if ((uint64_t) free_b < map_want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
                           "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
@@ -650,7 +680,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     } else if (g_cache_vmm && vmm_available()) {
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
-        if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+        const int64_t map_chunks = map_want >= want ? -1 : (int64_t) (map_want / gran);   // [claude] E723 (-1: all)
+        if (!r->reserve(want) || !r->map_range(0, map_chunks < 0 ? r->chunks() : map_chunks, [] { return (VmmChunk) 0; })) {
             char buf[256];
             std::snprintf(buf, sizeof buf, "ExpertCache: mapping %.2f GiB of VRAM failed: out of memory",
                           (double) want / 1073741824.0);
@@ -669,7 +700,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
+    if (cudaMemset(base_, 0, (size_t) std::min<uint64_t>(want, map_want)) != cudaSuccess) {   // [claude] E723: the mapped part
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
         return false;
@@ -718,6 +749,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     live_slots_ = slots_;
     blob_ = mx;
     off_ = std::move(off);
+    if (vmm_partial()) live_slots_ = slots_within(mapped_bytes());   // [claude] E723: the slots wholly in the mapped part
     guard_ = guard_req_;
 #if defined(STRATA_USE_HIP)
     if (!ensure_blocking_staging((std::size_t) blob_, err)) {

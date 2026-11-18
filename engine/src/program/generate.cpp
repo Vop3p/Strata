@@ -10053,7 +10053,10 @@ int main(int argc, char** argv) {
         // logits: the drafter allocates them when it binds, after this, as on one GPU (#199), so on the last stage
         // they come out of the cache here.  Out of the reserve instead, a later card without a display (300 MiB)
         // had no room left for them: "mtp: the draft head does not fit" on two 16 GB cards.  (Strata-DualGPU)
-        const int64_t draft_head = (&st == last_st && !o.mtp.empty() && st.head.loaded() && !mtp_first)
+        // [claude] E873: not under STRATA_VRAM_CALIB with a calibration for this card - its measured need is what was allocated
+        // after the cache, the draft head included (mtp.cpp bind, 212.9 MiB), so taking it here too kept ~220 MiB free for nothing
+        // (CUDA1 5707 slots and 598 MiB free at the end vs 0211fz's 5814 and 380, E870c)
+        const int64_t draft_head = (&st == last_st && !o.mtp.empty() && st.head.loaded() && !mtp_first && vcal::reserve_mib(st.dev) < 0)
                                        ? (int64_t) mtp.bind_bytes(st.head.row_bytes(), n_vocab) : 0;
 #ifdef STRATA_VRAM_LEDGER
         strata::vram::mark_cache(st.dev);   // E724: what is allocated on this card from here on must fit its reserve

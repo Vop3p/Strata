@@ -26,7 +26,7 @@ namespace strata::core {
 
 class PinnedRing {
 public:
-    static constexpr int kSlots = 64;
+    static constexpr int kSlots = 4;   // [claude] E886: back to upstream 4 - on 0.2.16 the int8 group record no longer goes through this ring (5480e2bad), and 64 slots measured 1.7% slower at 4K, equal at 16K/32K
 
     PinnedRing() = default;
     PinnedRing(const PinnedRing&) = delete;

@@ -100,7 +100,7 @@ int own_reader_run(const OwnReaderOptions& o) {
         return cpu->encode(prep, threads, rows, nx, ny, e);
     };
 #ifdef STRATA_VIT_GPU
-    if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
+    if (gpu && o.warmup) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
         ImageU8 gray;
         gray.w = gray.h = 2048;
@@ -116,6 +116,10 @@ int own_reader_run(const OwnReaderOptions& o) {
         else
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
     }
+#endif
+#ifdef STRATA_VIT_GPU
+    if (gpu && !o.warmup)   // --no-warmup (an on-demand reader that starts in the room the engine made for it): the first picture takes the buffers
+        std::fprintf(stderr, "strata-vision: no warm-up (--no-warmup): the GPU work buffers are taken at the first picture\n");
 #endif
     std::printf("READY %d own\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
     std::fflush(stdout);

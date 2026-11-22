@@ -31,6 +31,7 @@
 #define FB_HIP 1
 #endif
 #include "strata/kernels/iq_kernels.hpp"
+#include <map>
 #include "strata/prefill/fewrows.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
@@ -419,6 +420,9 @@ struct GrpPath {
 };
 
 static void set_i8_tm(int tm) {   // research: STRATA_I8_TM for the next native_expert_i8 calls (0 = unset: the call's own choice)
+    // E891: 0 puts back what the process was started with (a STRATA_I8_TM given from outside stays in force for the plain columns)
+    static const std::string outer = [] { const char* v = std::getenv("STRATA_I8_TM"); return std::string(v ? v : ""); }();
+    if (tm == 0 && !outer.empty()) tm = std::atoi(outer.c_str());
 #if defined(_WIN32)
     _putenv_s("STRATA_I8_TM", tm > 0 ? std::to_string(tm).c_str() : "");
 #else
@@ -429,6 +433,47 @@ static void set_i8_tm(int tm) {   // research: STRATA_I8_TM for the next native_
 // I8: the same layer through native_expert_i8 (our own int8 dot-product tile kernels, src/kernels/cuda/i8_expert.cuh); the same tables and activations as GRP
 struct I8Path : GrpPath {
     using GrpPath::GrpPath;
+    // E891: --i8-group=N - the layer's experts launched N at a time, the way the engine's prompt path does it (i8_group.hpp: groups of kGroupMax = 16
+    // consecutive experts of the order, bounds relative to the group's first row, tokens / identity from there, H in the group's own scratch)
+    struct Chunk { int64_t a = 0, ne = 0, r0 = 0, nr = 0; size_t scr_off = 0; Dev rec; };
+    std::map<int, std::vector<Chunk>> chunks;
+    Dev ident, scr8;
+    std::vector<Chunk>& chunks_for(int G) {
+        auto it = chunks.find(G);
+        if (it != chunks.end()) return it->second;
+        std::vector<int32_t> hs((size_t) n + 1);
+        ck(cudaMemcpy(hs.data(), start.p, hs.size() * 4, cudaMemcpyDeviceToHost), "i8g start");
+        if (!ident.p) {
+            ident = Dev((size_t) rows * 4);
+            std::vector<int32_t> id((size_t) rows);
+            for (int64_t i = 0; i < rows; ++i) id[(size_t) i] = (int32_t) i;
+            ck(cudaMemcpy(ident.p, id.data(), id.size() * 4, cudaMemcpyHostToDevice), "i8g ident");
+        }
+        std::vector<Chunk> v;
+        size_t tot = 0;
+        for (int64_t a = 0; a < n; a += G) {
+            Chunk c;
+            c.a = a; c.ne = std::min<int64_t>(G, n - a); c.r0 = hs[(size_t) a]; c.nr = hs[(size_t) (a + c.ne)] - c.r0;
+            std::vector<int32_t> rel((size_t) c.ne + 2);
+            for (int64_t i = 0; i <= c.ne; ++i) rel[(size_t) i] = hs[(size_t) (a + i)] - (int32_t) c.r0;
+            rel[(size_t) c.ne + 1] = (int32_t) c.ne;   // the count, after the bounds
+            c.rec = Dev(rel.size() * 4);
+            ck(cudaMemcpy(c.rec.p, rel.data(), rel.size() * 4, cudaMemcpyHostToDevice), "i8g rec");
+            c.scr_off = tot;
+            tot += (kern::native_expert_i8_scratch_bytes(std::max<int64_t>(c.nr, 1), c.ne, s.FF) + 255) & ~(size_t) 255;
+            v.push_back(std::move(c));
+        }
+        if (scr8.n < tot) scr8 = Dev(tot);
+        return chunks.emplace(G, std::move(v)).first->second;
+    }
+    void run_i8_groups(const float* x_dev, cudaStream_t st, int G) {
+        kern::native_expert_i8_quantize(x_dev, T, s.N, xq.p, st);
+        for (Chunk& c : chunks_for(G)) {
+            if (c.nr <= 0) continue;
+            kern::native_expert_i8(L, ptr.as<unsigned long long>() + c.a, c.rec.as<int32_t>(), c.rec.as<int32_t>() + c.ne + 1, ident.as<int32_t>(),
+                                   tok.as<int32_t>() + c.r0, c.ne, c.nr, xq.p, (uint8_t*) scr8.p + c.scr_off, dm.as<float>() + c.r0 * s.N, st);
+        }
+    }
     void run_i8(const float* x_dev, cudaStream_t st) {
         kern::native_expert_i8_quantize(x_dev, T, s.N, xq.p, st);
         kern::native_expert_i8(L, ptr.as<unsigned long long>(), start.as<int32_t>(), ngroups.as<int32_t>(), dst.as<int32_t>(), tok.as<int32_t>(), n, rows, xq.p, scr.p,
@@ -590,6 +635,7 @@ struct Opts {
     std::vector<int> tokens = {2048, 4096, 8192, 20000};
     std::vector<std::string> only;
     std::vector<int> i8_tms;   // --i8-tm=2,3,4: one extra I8 column per tile-row count (STRATA_I8_TM set around each run)
+    std::vector<int> i8_groups;   // E891 --i8-group=16,64: one extra I8 column per launch size (N experts per native_expert_i8 call, as the engine's groups)
     bool dense = false, tokens_set = false, all = false, list = false, grouped = false, i8 = false, no_grp = false, no_mmq = false, no_fused = false, no_fp16 = false, no_ref = false, quick = false;
     int repeats = 7, sample = 96, experts = 0;
     float warm_ms = 1000.0f;
@@ -775,6 +821,13 @@ void run_cell(const Pair& p, const Shape& s, int T, const Opts& o, const Card& c
         for (size_t k = 0; k < o.i8_tms.size() && k < 8; ++k) {
             const int tm = o.i8_tms[k];
             paths.push_back({tm_names[std::min(std::max(tm, 1), 8) - 1], [&, tm] { set_i8_tm(tm); ip->run_i8(x_dev.as<float>(), st); }, pair_rows, {}, {}, {}, 0});
+        }
+    }
+    if (ip) {
+        static const char* const g_names[] = {"I8g8", "I8g16", "I8g32", "I8g64", "I8g128", "I8g256"};
+        for (int G : o.i8_groups) {
+            const int k = G <= 8 ? 0 : G <= 16 ? 1 : G <= 32 ? 2 : G <= 64 ? 3 : G <= 128 ? 4 : 5;
+            paths.push_back({g_names[k], [&, G] { set_i8_tm(0); ip->run_i8_groups(x_dev.as<float>(), st, G); }, pair_rows, {}, {}, {}, 0});
         }
     }
     if (fu) paths.push_back({"FUSED", [&] { fu->run(x_dev.as<float>(), st); },
@@ -1223,6 +1276,10 @@ int main(int argc, char** argv) {
             else if (std::string v10 = arg_after(a, "--i8-tm="); !v10.empty()) {
                 o.i8 = true;
                 for (size_t q = 0; q < v10.size();) { o.i8_tms.push_back(std::atoi(v10.c_str() + q)); q = v10.find(',', q) == std::string::npos ? v10.size() : v10.find(',', q) + 1; }
+            }
+            else if (std::string vg = arg_after(a, "--i8-group="); !vg.empty()) {
+                o.i8 = true;
+                for (size_t q = 0; q < vg.size();) { o.i8_groups.push_back(std::atoi(vg.c_str() + q)); q = vg.find(',', q) == std::string::npos ? vg.size() : vg.find(',', q) + 1; }
             }
             else if (!std::strcmp(a, "--i8")) o.i8 = true;
             else if (!std::strcmp(a, "--no-grp")) o.no_grp = true;

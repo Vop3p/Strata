@@ -852,11 +852,16 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
 // other tiles in the same order (so the output is bit-identical); the stage is 64 values (two sub-blocks) because 128 rows x 128 values would not fit.
 // Per stage: thread (row tid / 2, sub-block tid % 2) decodes one sub-block, thread (entry tid / 2, q8_1 block tid % 2) stages one activation block.
 constexpr int I8B_BM = 128, I8B_LD = 20, I8B_KS = 64;
-template <int T>
+// E891 research variants of tile 8 (STRATA_I8B_VAR bits, the default 0 is the code as it was): 1 = the activations read by each wave straight from global
+// memory with a wave-uniform address (s_load into SGPRs, the y-scalar idea of our MMQ; no activation stage in shared memory), 2 = 64 weight rows a block
+// instead of 128 (two rows a lane; twice the blocks), 4 = the blk loop unrolled.  Every (row, entry) sums the same terms in the same order: bit-identical.
+constexpr bool i8b_var_type(int t) { return t == 18 || t == 21 || t == 22 || t == 23 || t == 20 || t == 42; }
+template <int T, int V = 0>
 struct I8BSmem {
     static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
-    static constexpr int SZ_W = 128 * I8B_LD, SZ_A = 128 * I8B_LD, SZ_R = 2 * 128 * 4, SZ_D = 2 * 128;
+    static constexpr int ROWS = (V & 2) ? 64 : 128;
+    static constexpr int SZ_W = ROWS * I8B_LD, SZ_A = (V & 1) ? 0 : 128 * I8B_LD, SZ_R = 2 * ROWS * 4, SZ_D = (V & 1) ? 0 : 2 * 128;
     static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_src = o_d + 2 * SZ_D,
                          total = (o_src + I8B_BM + 3) / 4 * 4;
     static constexpr size_t bytes = (size_t) total * 4;
@@ -893,12 +898,14 @@ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>
     }
 }
 
-template <int T, bool GU>
+template <int T, bool GU, int V = 0>
 __global__ void __launch_bounds__(I8_NT)
 i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
-    using SM = I8BSmem<T>;
+    using SM = I8BSmem<T, V>;
+    constexpr bool YS = (V & 1) != 0;
+    constexpr int ROWS = SM::ROWS, NRW = ROWS / 32;   // weight rows of the block, rows of a lane
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;
     uint32_t* const s_grid = smem;
@@ -953,10 +960,12 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     __syncthreads();
 
     // weights: thread = (tile row wr, sub-block wp of the stage's two); the tile's rows 0..63 are gate features, 64..127 up features (GU), or 128 down rows
+    // (E891 V & 2: 64 rows - 0..31 gate, 32..63 up, or 64 down rows - and only the first 128 threads stage weights)
     const int wr = tid >> 1, wp = tid & 1;
+    const bool w_thr = wr < ROWS;
     size_t row_off;
-    if constexpr (GU) row_off = (wr >= 64 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 64 + (wr & 63)) * wrb;
-    else row_off = L.down_off + (size_t) (blockIdx.y * 128 + wr) * wrb;
+    if constexpr (GU) row_off = (wr >= ROWS / 2 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * (ROWS / 2) + (wr & (ROWS / 2 - 1))) * wrb;
+    else row_off = L.down_off + (size_t) (blockIdx.y * ROWS + (wr & (ROWS - 1))) * wrb;
     I8P const wrowb = blob + row_off;
     // activations: thread = (entry ea, q8_1 block ba of the stage's two)
     const int ea = tid >> 1, ba = tid & 1;
@@ -968,6 +977,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     }
 
     auto load_w = [&](int st, uint32_t (&r)[I8NR<T>]) {
+        if (!w_thr) return;
         const int sb = 2 * st + wp;
         int bi, ib;
         if constexpr (i8_block_vals(T) == 256) { bi = sb >> 3; ib = sb & 7; }
@@ -976,6 +986,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         i8_load_bp<T>(wrowb + (size_t) bi * i8_block_bytes(T), ib, r);
     };
     auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
+        if (!w_thr) return;
         uint32_t q[8], w[I8NW<T>];
         int m0, m1;
         float base;
@@ -984,25 +995,27 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8B_LD + wp * 8);
         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
-        *(uint4*) (s_r + b * SM::SZ_R + (wp * 128 + wr) * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), 0u);
+        *(uint4*) (s_r + b * SM::SZ_R + (wp * ROWS + wr) * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), 0u);
     };
     auto load_a = [&](int st, uint32_t (&ar)[9]) {
+        if constexpr (YS) return;
         I8P p = abase + (size_t) st * 72 + a_vo;
 #pragma unroll
         for (int k = 0; k < 9; ++k) ar[k] = i8_ldw(p + 4 * k);
     };
     auto store_a = [&](int b, const uint32_t (&ar)[9]) {
+        if constexpr (YS) return;
         uint4* d = (uint4*) (s_a + b * SM::SZ_A + ea * I8B_LD + ba * 8);
         d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
         d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
         s_ad[b * SM::SZ_D + ba * 128 + ea] = __uint_as_float(ar[0]);
     };
 
-    float acc[16][4];
+    float acc[16][NRW];
 #pragma unroll
     for (int j = 0; j < 16; ++j)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
+        for (int i = 0; i < NRW; ++i) acc[j][i] = 0.0f;
 
     uint32_t wraw[I8NR<T>], ar[9];
     load_w(0, wraw);
@@ -1011,6 +1024,16 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     store_a(0, ar);
     __syncthreads();
     const int ebase = 16 * wave;
+    // E891 V & 1: the byte offset of each of the wave's 16 entries' activation row, made wave-uniform (SGPRs): the loads below take a uniform address
+    uint32_t ys_off[16];
+    if constexpr (YS) {
+        const uint32_t rowb = (uint32_t) ((K / 32) * 36);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int src = (ebase + j < nv) ? s_src[ebase + j] : 0;
+            ys_off[j] = __builtin_amdgcn_readfirstlane((uint32_t) (src >= 0 ? src : 0) * rowb);
+        }
+    }
     for (int st = 0; st < ns; ++st) {
         const int b = st & 1;
         if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
@@ -1018,13 +1041,12 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         const uint32_t* const Ab = s_a + b * SM::SZ_A;
         const uint32_t* const Rb = s_r + b * SM::SZ_R;
         const float* const Db = s_ad + b * SM::SZ_D;
-#pragma unroll 1
-        for (int blk = 0; blk < 2; ++blk) {
-            uint4 rc[4], wv[4][2];
+        auto blk_body = [&](int blk) __attribute__((always_inline)) {
+            uint4 rc[NRW], wv[NRW][2];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < NRW; ++i) {
                 const int row = lane + 32 * i;
-                rc[i] = *(const uint4*) (Rb + blk * 512 + row * 4);
+                rc[i] = *(const uint4*) (Rb + blk * (ROWS * 4) + row * 4);
                 wv[i][0] = *(const uint4*) (W + row * I8B_LD + blk * 8);
                 wv[i][1] = *(const uint4*) (W + row * I8B_LD + blk * 8 + 4);
             }
@@ -1032,11 +1054,20 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
             for (int j = 0; j < 16; ++j) {
                 if (ebase + j < nv) {   // uniform per wave: no entry of this tile from here on otherwise
                 const int e = ebase + j;
-                const float ax = Db[blk * 128 + e];
-                const uint4 a0 = *(const uint4*) (Ab + e * I8B_LD + blk * 8);
-                const uint4 a1 = *(const uint4*) (Ab + e * I8B_LD + blk * 8 + 4);
+                float ax;
+                uint4 a0, a1;
+                if constexpr (YS) {   // q8_1 block (2 st + blk) of the entry's row: the d word, then 8 words of codes
+                    const uint32_t* ap = (const uint32_t*) (abase + ys_off[j] + (uint32_t) st * 72u + (uint32_t) blk * 36u);
+                    ax = __uint_as_float(ap[0]);
+                    a0 = make_uint4(ap[1], ap[2], ap[3], ap[4]);
+                    a1 = make_uint4(ap[5], ap[6], ap[7], ap[8]);
+                } else {
+                    ax = Db[blk * 128 + e];
+                    a0 = *(const uint4*) (Ab + e * I8B_LD + blk * 8);
+                    a1 = *(const uint4*) (Ab + e * I8B_LD + blk * 8 + 4);
+                }
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
+                for (int i = 0; i < NRW; ++i) {
                     int s0 = i8_dot0((int) wv[i][0].x, (int) a0.x);
                     s0 = ggml_cuda_dp4a((int) wv[i][0].y, (int) a0.y, s0);
                     s0 = ggml_cuda_dp4a((int) wv[i][0].z, (int) a0.z, s0);
@@ -1060,6 +1091,13 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                     acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
                 }
             }}
+        };
+        if constexpr ((V & 4) != 0) {   // E891 V & 4: the two blk passes unrolled
+            blk_body(0);
+            blk_body(1);
+        } else {
+#pragma unroll 1
+            for (int blk = 0; blk < 2; ++blk) blk_body(blk);
         }
         if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
         __syncthreads();
@@ -1067,20 +1105,22 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 
     if constexpr (GU) {
         // lane = feature; thread rows i = 0, 1: gate features lane, lane + 32; i = 2, 3: up features of the same; the 32 lanes of a wave are one q8_1 block of H
+        // (V & 2: row 0 gate feature lane, row 1 its up feature; one q8_1 block of H a block column)
+        constexpr int NH = NRW / 2;
         const int nb = (int) (L.n_ff / 32);
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
             if (ebase + j < nv) {   // uniform
             const int e = e_lo + ebase + j;
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const float g0 = acc[j][half], u0 = acc[j][2 + half];
+            for (int half = 0; half < NH; ++half) {
+                const float g0 = acc[j][half], u0 = acc[j][NH + half];
                 const float h0 = (g0 / (1.0f + __expf(-g0))) * u0;
                 float amax = fabsf(h0);
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
                 const float d_inv = 127.0f / amax;
-                block_q8_1* hb = hq + (size_t) e * nb + 2 * blockIdx.y + half;
+                block_q8_1* hb = hq + (size_t) e * nb + NH * blockIdx.y + half;
                 hb->qs[lane] = i8_code(h0, d_inv, amax);
                 if (lane == 0) i8_put_scale(hb, amax, d_inv);
             }
@@ -1090,9 +1130,9 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         for (int j = 0; j < 16; ++j) {
             if (ebase + j < nv) {
             const int e = e_lo + ebase + j;
-            float* o = out + (size_t) ent_idx[e] * L.n_embd + (size_t) blockIdx.y * 128 + lane;
+            float* o = out + (size_t) ent_idx[e] * L.n_embd + (size_t) blockIdx.y * ROWS + lane;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) o[32 * i] = acc[j][i];
+            for (int i = 0; i < NRW; ++i) o[32 * i] = acc[j][i];
         }}
     }
 }
@@ -1159,18 +1199,37 @@ void i8_launch_tm(const I8Args& a, cudaStream_t s) {
     }
     i8_launch_tm_g<T, GU, TM, false>(a, s);
 }
+template <int T, bool GU, int V>
+void i8b_launch_v(const I8Args& a, cudaStream_t s) {
+    constexpr size_t smem = I8BSmem<T, V>::bytes;
+#if !defined(__HIPCC__)
+    if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU, V>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+#endif
+    constexpr int ROWS = I8BSmem<T, V>::ROWS;
+    const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / (ROWS / 2) : a.L.n_embd / ROWS));
+    if constexpr (GU)
+        i8b_kernel<T, true, V><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
+    else
+        i8b_kernel<T, false, V><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
+    i8_note_launch(GU, 8, smem);
+}
+int i8_env_int(const char* name, int dflt);
 template <int T, bool GU>
 void i8b_launch(const I8Args& a, cudaStream_t s) {
-    constexpr size_t smem = I8BSmem<T>::bytes;
-#if !defined(__HIPCC__)
-    if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-#endif
-    const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 64 : a.L.n_embd / 128));
-    if constexpr (GU)
-        i8b_kernel<T, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
-    else
-        i8b_kernel<T, false><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
-    i8_note_launch(GU, 8, smem);
+    if constexpr (i8b_var_type(T)) {   // E891: STRATA_I8B_VAR (research; read once)
+        static const int var = i8_env_int("STRATA_I8B_VAR", 0) & 7;
+        switch (var) {
+            case 1: i8b_launch_v<T, GU, 1>(a, s); return;
+            case 2: i8b_launch_v<T, GU, 2>(a, s); return;
+            case 3: i8b_launch_v<T, GU, 3>(a, s); return;
+            case 4: i8b_launch_v<T, GU, 4>(a, s); return;
+            case 5: i8b_launch_v<T, GU, 5>(a, s); return;
+            case 6: i8b_launch_v<T, GU, 6>(a, s); return;
+            case 7: i8b_launch_v<T, GU, 7>(a, s); return;
+            default: break;
+        }
+    }
+    i8b_launch_v<T, GU, 0>(a, s);
 }
 // shared memory of the instances of a gate/up and a down type for tile code tm (2, 3, 4: rows of 16 entries; 8: variant B), and the device's limit per block
 template <int T>

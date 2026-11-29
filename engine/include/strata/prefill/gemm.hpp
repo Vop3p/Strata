@@ -68,6 +68,11 @@ public:
     /// row's halves at its start, 2 * ldy halves a row) instead of widening it; take_kept_f16 says whether it did and
     /// clears the request (a sliced product widens as before)
     void keep_f16_once(int64_t n_full) { keep_n_ = n_full; kept_f16_ = false; }
+    /// E957 (STRATA_DENSE_I8_UPMIX=1): the next product, when it runs whole as int8 with N == 4 n_embd, writes gr_mix_r's
+    /// outputs (mixed / mixed16 / mixed_h from R, rs, w) instead of Y; take_upmixed says whether it did and clears the request
+    struct Upmix { const float* R; const float* rs; const float* w; float* mixed; uint16_t* mixed16; uint16_t* mixed_h; int64_t n_embd; };
+    void upmix_once(const Upmix& u) { upmix_ = u; upmix_set_ = true; upmixed_ = false; }
+    bool take_upmixed() { const bool u = upmixed_; upmix_set_ = false; upmixed_ = false; return u; }
     bool take_kept_f16() { const bool k = kept_f16_; keep_n_ = 0; kept_f16_ = false; return k; }
     /// STRATA_F16_NOWIDEN: the next native()/bf16() product with N == n_full leaves EVERY row slice's
     /// FP16 output unwidened (slice r0's halves at row t from half t * 2 * ldy + 2 * r0); take_kept_rows gives the slice
@@ -125,6 +130,8 @@ private:
     bool f16_io_ = false;
     int64_t keep_n_ = 0;      // keep_f16_once's column count (0 = widen)
     bool kept_f16_ = false;
+    Upmix upmix_{};
+    bool upmix_set_ = false, upmixed_ = false;
     int64_t keep_all_n_ = 0, kept_rows_ = 0;
     bool skip_widen_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
@@ -155,7 +162,11 @@ private:
     void* mmq_buf_ = nullptr;
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
-    void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+    /// w_scratch (E947): W is the scratch this call's weight was just written into - STRATA_DENSE_I8 may overwrite it.
+    void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                     bool w_scratch = false);
+    bool w_scratch_once_ = false;   // E947: native() sets it right before f16() on its scratch; f16() clears it
+    void* i8_buf_ = nullptr;        // E947: StrataDenseI8Buf (dense_i8.h)
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's

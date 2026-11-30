@@ -13247,10 +13247,29 @@ int main(int argc, char** argv) {
                                         same_dev.qsa_states[same_dev.qsa_primary()].cos_tab != nullptr
                                     ? &same_dev.qsa_states[same_dev.qsa_primary()]
                                     : nullptr;
+                            // [claude] E967c (same switch): session_init news the QsaState array and pins two staging buffers per
+                            // QSA layer at every call; the previous read's are dropped, not freed (~24 pinned pages a DP read).
+                            // That read is synchronized (run_dp_ex syncs both streams before it returns), so nothing holds them.
+                            strata::core::QsaState* const old_q = rope_share ? dp_ss[i].qsa_states : nullptr;
+                            const int64_t old_q0 = dp_ss[i].qsa_ord0, old_qn = dp_ss[i].qsa_alloc;
                             if (strata::core::session_init(g, o.max_context, K, room, dp_ss[i], lo, hi, /*kv_host=*/false,
                                                            rope_from) == 0) {
                                 pe = "session_init failed";
                                 return false;
+                            }
+                            if (old_q != nullptr && old_q != dp_ss[i].qsa_states) {
+                                int freed = 0;
+                                for (int64_t q = old_q0; q < old_q0 + old_qn; ++q) {
+                                    strata::core::QsaState& oq = old_q[q];
+                                    if (oq.owns_rope) strata::kernels::rope_table_release(oq.cos_tab);   // a table in the old room
+                                    if (oq.host_step != nullptr) { (void) cudaFreeHost(oq.host_step); ++freed; }
+                                    if (oq.host_pos != nullptr) { (void) cudaFreeHost(oq.host_pos); ++freed; }
+                                }
+                                delete[] old_q;
+                                static std::atomic<int> said_free{2};
+                                if (said_free.fetch_sub(1) > 0)
+                                    std::fprintf(stderr, "strata serve: STRATA_DP_ROOM_ROPE_SHARE: CUDA%d freed the previous DP read's %d pinned "
+                                                         "staging buffers and its QSA state array\n", dev, freed);
                             }
                             strata::core::SessionState& owner = i == 0 ? st0.ss : ss;
                             for (int64_t q = dp_ss[i].qsa_ord0; q < dp_ss[i].qsa_ord0 + dp_ss[i].qsa_alloc; ++q)

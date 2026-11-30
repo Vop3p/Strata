@@ -10233,8 +10233,44 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
     if (step > C) { err = "prefill DP: the plan does not fit the chunk"; return false; }
     if (step_out != nullptr) *step_out = step;
     std::vector<DpChunk> plan;
-    for (int64_t c0 = 0; c0 < n; c0 += step) plan.push_back({c0, std::min(step, n - c0), (int64_t) plan.size(), 0});
-    for (size_t i = 0; i < plan.size(); ++i) plan[i].who = ((plan.size() - 1 - i) % 2 == 0) ? 1 : 0;
+    // [claude] E968 STRATA_DP_B_SHARE=x (opt-in, 0.30 <= x < 0.50): b's chunks take x of each a+b pair.  b is the drafter's
+    // GPU, and with STRATA_DP_MTP_ALL it also runs the draft layer of a's chunks, so with balanced chunks b finishes last and
+    // a waits (E966: b's GPU time +335 / +776 / +2,086 ms at 16K / 32K / 128K).  The plan: kk chunks a, b, a, b, ..., a, last
+    // (b), the pair a+b in multiples of 256, a <= C, the last chunk (what is left) in [min_last, C]; kk = the balanced count,
+    // else +2 or +4 when a would not fit C.  Not taken (the balanced plan below) for a read going on (force_step) or when no
+    // kk fits.  The chunk boundaries move, so the bits do too (the same as any other chunking).
+    int64_t fc = step;   // run_impl's C for this run: the largest chunk of the plan
+    static const double b_share = [] {
+        const char* v = std::getenv("STRATA_DP_B_SHARE");
+        const double x = v != nullptr ? std::atof(v) : 0.0;
+        const double r = x >= 0.30 && x < 0.50 ? x : 0.0;
+        if (r > 0) std::fprintf(stderr, "strata prefill DP: STRATA_DP_B_SHARE=%.3f: b's chunks take %.1f%% of each pair\n", r, 100.0 * r);
+        return r;
+    }();
+    if (b_share > 0 && !(force_step > 0)) {
+        for (int64_t kk = k; kk <= k && plan.empty(); kk += 2) {   // the balanced count only: more, smaller chunks cost more than they save (E899: 8192 -6% at 64K)
+            const int64_t pair = ((2 * n + kk - 1) / kk + 255) / 256 * 256;
+            const int64_t B = std::max<int64_t>(256, (int64_t) std::llround((double) pair * b_share / 256.0) * 256);
+            const int64_t A = pair - B;
+            const int64_t last = n - (kk / 2) * A - (kk / 2 - 1) * B;
+            if (A > C || A <= B || last < min_last || last > C) continue;
+            int64_t c0 = 0;
+            for (int64_t i = 0; i < kk; ++i) {
+                const int64_t T = i == kk - 1 ? last : (i % 2 == 0 ? A : B);
+                plan.push_back({c0, T, i, (int) (i % 2)});
+                c0 += T;
+            }
+            fc = std::max(A, last);
+            static std::atomic<int> said{4};
+            if (said.fetch_sub(1) > 0)
+                std::fprintf(stderr, "strata prefill DP: %lld tokens in %lld chunks of %lld (a) / %lld (b), the last %lld (balanced: %lld)\n",
+                             (long long) n, (long long) kk, (long long) A, (long long) B, (long long) last, (long long) step);
+        }
+    }
+    if (plan.empty()) {
+        for (int64_t c0 = 0; c0 < n; c0 += step) plan.push_back({c0, std::min(step, n - c0), (int64_t) plan.size(), 0});
+        for (size_t i = 0; i < plan.size(); ++i) plan[i].who = ((plan.size() - 1 - i) % 2 == 0) ? 1 : 0;
+    }
     if (plan.size() < 2 || plan.back().T < min_last) { err = "prefill DP: the prompt is too short for the plan"; return false; }
     // per prompt: the plan, each path's residency view (the experts of the layers it does not own are streamed), the
     // layer range, no stage chaining or per-stage checkpoint parts
@@ -10266,7 +10302,7 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
         X.hand_in_ = nullptr;   // a pipeline run leaves the previous stage's hand-off buffer here: DP embeds its tokens
         X.on_stage_chunk = nullptr;
         X.stop_at_chunk = nullptr;
-        X.force_chunk_ = step;   // run_impl's C for this run = the plan's step (its last chunk is shorter: step_at)
+        X.force_chunk_ = fc;   // run_impl's C for this run = the plan's largest chunk (step, or E968's a / last; each chunk: step_at)
         X.force_single_ = false;
         X.force_planned_ = false;
         X.dp_plan_ = plan;

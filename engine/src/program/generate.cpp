@@ -13230,7 +13230,25 @@ int main(int argc, char** argv) {
                             const int64_t lo = i == 0 ? split_at[0] : 0, hi = i == 0 ? g.n_layers : split_at[0];
                             const strata::core::OnDevice on(dev);
                             const strata::core::PleRun keep = dp_ss[i].ple;   // the stage's own PLE run (set up at start)
-                            if (strata::core::session_init(g, o.max_context, K, room, dp_ss[i], lo, hi, /*kv_host=*/false) == 0) {
+                            // [claude] E966 STRATA_DP_ROOM_ROPE_SHARE=1: the foreign session borrows the RoPE table of this card's
+                            // own main session (as STRATA_SLOT_LAZY's slot sessions do) instead of building one more on the host:
+                            // the same function with the same arguments (max_context, scaling), so the same bytes.  Without it
+                            // every DP read builds two 262K-position tables in float64 on the main thread (~215 ms each, E966d).
+                            static const bool rope_share = [] {
+                                const char* v = std::getenv("STRATA_DP_ROOM_ROPE_SHARE");
+                                const bool on = v != nullptr && v[0] == '1';
+                                if (on) std::fprintf(stderr, "strata serve: STRATA_DP_ROOM_ROPE_SHARE=1: each DP read's foreign session "
+                                                             "shares its card's RoPE table (no host rebuild per read)\n");
+                                return on;
+                            }();
+                            strata::core::SessionState& same_dev = i == 0 ? ss : st0.ss;   // dp_ss[i] lives on `dev`, as this one
+                            const strata::core::QsaState* rope_from =
+                                rope_share && same_dev.qsa_states != nullptr && same_dev.qsa_alloc > 0 &&
+                                        same_dev.qsa_states[same_dev.qsa_primary()].cos_tab != nullptr
+                                    ? &same_dev.qsa_states[same_dev.qsa_primary()]
+                                    : nullptr;
+                            if (strata::core::session_init(g, o.max_context, K, room, dp_ss[i], lo, hi, /*kv_host=*/false,
+                                                           rope_from) == 0) {
                                 pe = "session_init failed";
                                 return false;
                             }

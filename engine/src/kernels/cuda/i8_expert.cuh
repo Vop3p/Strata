@@ -855,14 +855,19 @@ constexpr int I8B_BM = 128, I8B_LD = 20, I8B_KS = 64;
 // E891 research variants of tile 8 (STRATA_I8B_VAR bits, the default 0 is the code as it was): 1 = the activations read by each wave straight from global
 // memory with a wave-uniform address (s_load into SGPRs, the y-scalar idea of our MMQ; no activation stage in shared memory), 2 = 64 weight rows a block
 // instead of 128 (two rows a lane; twice the blocks), 4 = the blk loop unrolled.  Every (row, entry) sums the same terms in the same order: bit-identical.
+// S6-C (STRATA_I8_RDNA2_SINGLE=1, on top of STRATA_I8B_VAR=5 only; the idea of unixyo/strata-rdna2-gfx1030-recipe v3, MIT): V & 8 = ONE weight/record buffer in
+// shared memory instead of two.  The next stage's raw pieces are still loaded into registers before the dot loop (as in the double-buffer form, so the global
+// latency stays hidden and the register set is the same); after the dot loop a barrier (every wave has read the stage) precedes the decode + store into the one
+// buffer, and the stage's closing barrier publishes it.  The words a dot reads are the same: bit-identical.
 constexpr bool i8b_var_type(int t) { return t == 18 || t == 21 || t == 22 || t == 23 || t == 20 || t == 42; }
 template <int T, int V = 0>
 struct I8BSmem {
     static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
     static constexpr int ROWS = (V & 2) ? 64 : 128;
+    static constexpr int NB = (V & 8) ? 1 : 2;   // stage buffers (S6-C V & 8: one)
     static constexpr int SZ_W = ROWS * I8B_LD, SZ_A = (V & 1) ? 0 : 128 * I8B_LD, SZ_R = 2 * ROWS * 4, SZ_D = (V & 1) ? 0 : 2 * 128;
-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_src = o_d + 2 * SZ_D,
+    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + NB * SZ_W, o_r = o_a + NB * SZ_A, o_d = o_r + NB * SZ_R, o_src = o_d + NB * SZ_D,
                          total = (o_src + I8B_BM + 3) / 4 * 4;
     static constexpr size_t bytes = (size_t) total * 4;
 };
@@ -905,6 +910,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
     using SM = I8BSmem<T, V>;
     constexpr bool YS = (V & 1) != 0;
+    constexpr bool SB = (V & 8) != 0;   // S6-C: one stage buffer
     constexpr int ROWS = SM::ROWS, NRW = ROWS / 32;   // weight rows of the block, rows of a lane
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;
@@ -1035,7 +1041,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         }
     }
     for (int st = 0; st < ns; ++st) {
-        const int b = st & 1;
+        const int b = SB ? 0 : st & 1;
         if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
         const uint32_t* const W = s_w + b * SM::SZ_W;
         const uint32_t* const Ab = s_a + b * SM::SZ_A;
@@ -1099,7 +1105,13 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 #pragma unroll 1
             for (int blk = 0; blk < 2; ++blk) blk_body(blk);
         }
-        if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
+        if constexpr (SB) {
+            // one buffer: every wave must have finished reading stage st before it is overwritten (ns is block-uniform: the barrier is not divergent);
+            // the closing barrier below then publishes stage st + 1
+            if (st + 1 < ns) { __syncthreads(); store_w(0, st + 1, wraw); store_a(0, ar); }
+        } else {
+            if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
+        }
         __syncthreads();
     }
 
@@ -1214,10 +1226,30 @@ void i8b_launch_v(const I8Args& a, cudaStream_t s) {
     i8_note_launch(GU, 8, smem);
 }
 int i8_env_int(const char* name, int dflt);
+// S6-C: STRATA_I8_RDNA2_SINGLE=1 (read once) turns STRATA_I8B_VAR=5 into V 13 = 5 | 8 (one stage buffer); any other VAR keeps its kernel.  One line per kernel
+// instance on first use: the dynamic shared memory and the blocks per 128 KiB WGP that it alone allows (the VGPR limit is not counted: kernel_resources.sh).
+template <int T, bool GU>
+void i8b_single_note(int var, bool taken) {
+    static bool said = false;
+    if (said) return;
+    said = true;
+    if (!taken) {
+        std::fprintf(stderr, "native_expert_i8: STRATA_I8_RDNA2_SINGLE=1 ignored for type %d (%s): needs STRATA_I8B_VAR=5, have %d\n", T, GU ? "gate/up" : "down", var);
+        return;
+    }
+    constexpr size_t b1 = I8BSmem<T, 13>::bytes, b2 = I8BSmem<T, 5>::bytes;
+    std::fprintf(stderr, "native_expert_i8: int8 tile 8: single weight buffer (STRATA_I8_RDNA2_SINGLE=1) type %d (%s), V5: LDS %zu B a block (double %zu B), "
+                 "%zu blocks/WGP by LDS (double %zu)\n", T, GU ? "gate/up" : "down", b1, b2, (size_t) 131072 / b1, (size_t) 131072 / b2);
+}
 template <int T, bool GU>
 void i8b_launch(const I8Args& a, cudaStream_t s) {
     if constexpr (i8b_var_type(T)) {   // E891: STRATA_I8B_VAR (research; read once)
         static const int var = i8_env_int("STRATA_I8B_VAR", 0) & 7;
+        static const bool single = i8_env_int("STRATA_I8_RDNA2_SINGLE", 0) == 1;   // S6-C (research, opt-in)
+        if (single) {
+            i8b_single_note<T, GU>(var, var == 5);
+            if (var == 5) { i8b_launch_v<T, GU, 13>(a, s); return; }
+        }
         switch (var) {
             case 1: i8b_launch_v<T, GU, 1>(a, s); return;
             case 2: i8b_launch_v<T, GU, 2>(a, s); return;

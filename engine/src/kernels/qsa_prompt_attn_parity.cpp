@@ -10,7 +10,11 @@
 // HIP builds (S6): the same checks for the RDNA4 matrix-core kernel (STRATA_HIP_WMMA), skipped (77) off gfx12.
 // Built with STRATA_PARITY_RDNA2 (hip_prompt_attn_rdna2): the same checks for the gfx103x kernel instead
 // (STRATA_PROMPT_ATTN_RDNA2=1, qsa_prompt_attn_rdna2), skipped (77) off gfx103x.
-// Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
+// S6-A: hip_prompt_attn_rdna2 with STRATA_PA_DOT4=1 also runs the dot4 kernel (qsa_prompt_attn_dot4) on the same
+// int8 data: max and RMS error against FP64 beside the production kernel's (STRATA_PROMPT_ATTN_RDNA2=1) and the split
+// path's, the difference from production, and the time of production vs dot4 in 3 alternating rounds; a DOT4 line
+// with the S6-A gates (speed >= 1.15x production, error <= 1.33x production's); it fails (exit != 0) on the error gate.
+// Usage: qsa_prompt_attn_parity [context=32768 | a comma list, e.g. 4096,16384,32768] [queries=2048] [reps=5]
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -222,6 +226,18 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             std::exit(2);
         }
     };
+    // S6-A: the dot4 kernel beside the production one (hip_prompt_attn_rdna2 with STRATA_PA_DOT4=1); new_run is then
+    // pinned to the production kernel (qsa_prompt_attn_set_dot4(0)) and dot4_run calls the dot4 kernel directly
+    const bool dot4 = g_rdna2 && fmt == 1 && std::getenv("STRATA_PA_DOT4") && std::strcmp(std::getenv("STRATA_PA_DOT4"), "1") == 0;
+    if (dot4) k::qsa_prompt_attn_set_dot4(0);
+    float* d_d4 = nullptr;
+    if (dot4) ck(cudaMalloc(&d_d4, nq * NH * HD * 4), "malloc");
+    auto dot4_run = [&]() {
+        if (!k::qsa_prompt_attn_dot4(d_q, pl, d_ids, d_steps, cap, s, d_d4, nq, nullptr)) {
+            std::fprintf(stderr, "qsa_prompt_attn_dot4 refused (not gfx103x, or not int8 K/V)\n");
+            std::exit(2);
+        }
+    };
     float* d_im = nullptr;
     ck(cudaMalloc(&d_im, nq * NH * HD * 4), "malloc");
     auto imma_run = [&]() {
@@ -233,8 +249,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     old_run();
     new_run();
     if (imma) imma_run();
+    if (dot4) dot4_run();
     ck(cudaDeviceSynchronize(), "run");
-    std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im(imma ? o.size() : 0);
+    std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im(imma ? o.size() : 0), d4(dot4 ? o.size() : 0);
+    if (dot4) ck(cudaMemcpy(d4.data(), d_d4, d4.size() * 4, cudaMemcpyDeviceToHost), "down");
     if (imma) ck(cudaMemcpy(im.data(), d_im, im.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
@@ -245,6 +263,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     }
     // 1. FP64 reference on a sample of queries
     double err_old = 0, err_new = 0, err_im = 0, ref_scale = 0;
+    double err_d4 = 0, ss_old = 0, ss_new = 0, ss_d4 = 0;   // S6-A: dot4's max error, and the RMS sums of all three
+    int64_t n_ss = 0;
     for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
         const int64_t w = steps[i * k::kStepCount + k::kStepWidth];
         const int32_t* sel = ids.data() + i * cap;
@@ -279,6 +299,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 err_old = std::max(err_old, std::fabs(o[at] - r));
                 err_new = std::max(err_new, std::fabs(nw[at] - r));
                 if (imma) err_im = std::max(err_im, std::fabs(im[at] - r));
+                ss_old += (o[at] - r) * (o[at] - r);
+                ss_new += (nw[at] - r) * (nw[at] - r);
+                if (dot4) {
+                    err_d4 = std::max(err_d4, std::fabs(d4[at] - r));
+                    ss_d4 += (d4[at] - r) * (d4[at] - r);
+                }
+                ++n_ss;
             }
         }
     }
@@ -325,9 +352,48 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                     "v2 %.3f -> IMMA %.3f ms per chunk (%.2fx)\n", ok_im ? "PASS" : "FAIL", (long long) ctx, (long long) nq,
                     err_im, err_new, err_old, d_iv, d_iv / scale, ms_v2 / reps, ms_im / reps, ms_v2 / ms_im);
     }
+    bool ok_d4 = true;
+    if (dot4) {   // S6-A: production (qsa_prompt_attn_rdna2, dot4 pinned off) vs dot4, 3 alternating rounds
+        double d_dp = 0;
+        for (size_t i = 0; i < o.size(); ++i) d_dp = std::max(d_dp, (double) std::fabs(d4[i] - nw[i]));
+        float best_p = 1e30f, best_d = 1e30f;
+        for (int round = 0; round < 3; ++round) {
+            float ms_p = 0, ms_d = 0;
+            cudaEventRecord(e0);
+            for (int r = 0; r < reps; ++r) new_run();
+            cudaEventRecord(e1);
+            ck(cudaEventSynchronize(e1), "time");
+            cudaEventElapsedTime(&ms_p, e0, e1);
+            cudaEventRecord(e0);
+            for (int r = 0; r < reps; ++r) dot4_run();
+            cudaEventRecord(e1);
+            ck(cudaEventSynchronize(e1), "time");
+            cudaEventElapsedTime(&ms_d, e0, e1);
+            std::printf("  DOT4 round %d ctx %lld: prod %.3f ms, dot4 %.3f ms per chunk (%.3fx)\n", round, (long long) ctx,
+                        ms_p / reps, ms_d / reps, ms_p / ms_d);
+            best_p = std::min(best_p, ms_p);
+            best_d = std::min(best_d, ms_d);
+        }
+        const double rms_old = std::sqrt(ss_old / (double) std::max<int64_t>(1, n_ss));
+        const double rms_new = std::sqrt(ss_new / (double) std::max<int64_t>(1, n_ss));
+        const double rms_d4 = std::sqrt(ss_d4 / (double) std::max<int64_t>(1, n_ss));
+        const double r_max = err_new > 0 ? err_d4 / err_new : 0, r_rms = rms_new > 0 ? rms_d4 / rms_new : 0;
+        const double speed = best_d > 0 ? (double) best_p / best_d : 0;
+        // the S6-A error gate: dot4 no worse than 1.33x production (max and RMS against FP64), and FP32-level against
+        // the split path (the bar the production kernel passes above)
+        ok_d4 = r_max <= 1.33 && r_rms <= 1.33 && err_d4 <= std::max(4.0 * err_old, 1e-6 * ref_scale);
+        std::printf("%s DOT4 ctx %lld, %lld queries: vs FP64 max dot4 %.3g / prod %.3g / split %.3g, RMS dot4 %.3g / prod %.3g / "
+                    "split %.3g -> dot4/prod max %.2fx RMS %.2fx%s; dot4 vs prod %.3g (%.2g of scale); prod %.3f -> dot4 %.3f "
+                    "ms per chunk (best of 3) = %.3fx (speed gate 1.15x: %s)\n",
+                    ok_d4 ? "PASS" : "FAIL", (long long) ctx, (long long) nq, err_d4, err_new, err_old, rms_d4, rms_new, rms_old,
+                    r_max, r_rms, (r_max > 1.0 || r_rms > 1.0) ? " (LOSSIER than production)" : " (not lossier than production)",
+                    d_dp, d_dp / scale, best_p / reps, best_d / reps, speed, speed >= 1.15 ? "met" : "NOT met");
+        k::qsa_prompt_attn_set_dot4(-1);
+        cudaFree(d_d4);
+    }
     k::qsa_prompt_attn_set_imma(-1);
     cudaFree(d_im);
-    const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im;
+    const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im && ok_d4;
     const bool ok2 = diff <= 1e-4 * scale;
     uint64_t sum = 1469598103934665603ull;   // the new kernel's output bits: two builds of it compare by this
     for (float f : nw) {
@@ -376,11 +442,19 @@ int main(int argc, char** argv) {
 #endif
     }
 #endif
-    const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 32768;
+    std::vector<int64_t> ctxs;   // one context, or a comma list (S6-A: 4096,16384,32768 in one run)
+    for (const char* c = argc > 1 ? argv[1] : "32768"; *c != '\0';) {
+        ctxs.push_back(std::atoll(c));
+        const char* comma = std::strchr(c, ',');
+        if (comma == nullptr) break;
+        c = comma + 1;
+    }
+    if (ctxs.empty()) ctxs.push_back(32768);
+    [[maybe_unused]] const int64_t ctx = ctxs.front();   // the FP16 / Q4_0 runs (CUDA builds) take the first
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
-    fails += run(1, ctx, nq, reps);
+    for (const int64_t c : ctxs) fails += run(1, c, nq, reps);
 #if !defined(__HIP_PLATFORM_AMD__)
     fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)

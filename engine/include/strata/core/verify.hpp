@@ -727,6 +727,13 @@ private:
     // part starts and as it waits for the CPU rows (4 words a step); the pool's ms, its experts, the PCIe ones, and
     // whether the step had a plan
     unsigned long long* h_bal_ = nullptr; unsigned long long* m_bal_ = nullptr;
+    // [claude] E990 STRATA_STAGE_STAMPS=1 (measurement only, opt-in): per step (layer x group, stride 2 groups) the GPU's
+    // clock after the doorbell, around the plan wait and around the CPU-rows wait (kSsWords mapped words a step), and
+    // two window words (the first layer starts, the last layer's combine ends); the host's steady clock (ns) as it saw
+    // the step's doorbell, as its pool returned and as it raised the rows flag.  Read in pl_finish (stage_stamps_report).
+    unsigned long long* h_ss_ = nullptr; unsigned long long* m_ss_ = nullptr;
+    std::vector<long long> ss_seen_, ss_pend_, ss_flag_;
+    long long ss_launch_ = 0;
     std::vector<double> bal_p_;
     std::vector<int32_t> bal_nc_, bal_np_;
     std::vector<char> bal_ok_;
@@ -792,5 +799,11 @@ private:
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
+
+/// [claude] E990 STRATA_STAGE_STAMPS=1: one stderr line ("strata stage stamps: ...") over the pipelined windows the
+/// verifiers finished since the last call - per stage and window: the GPU's own time, its waits for the plan and for the
+/// CPU rows, the doorbell-to-host latency and the part of it the host spent serving another stage, the pool.  Resets.
+/// Nothing when the switch is off or no window was stamped.
+void stage_stamps_report(std::FILE* f);
 
 }  // namespace strata::core

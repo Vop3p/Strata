@@ -86,6 +86,7 @@
 #include <vector>
 #include <chrono>
 #include <cmath>
+#include <climits>   // [claude] E990 LLONG_MIN / LLONG_MAX (stage stamps)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -338,6 +339,101 @@ const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
+// [claude] E990 STRATA_STAGE_STAMPS=1 (measurement only, opt-in; unset = every path as before): a pipelined window's
+// critical path split per stage - see Verifier::h_ss_ and stage_stamps_report.  Does not touch prof_on_ (the stage
+// profiler turns the side-stream forks and the fused waits off): the stamps ride on the waits the window already has
+// (the plan wait and the CPU-rows wait write the GPU clock as they start and end) plus one stamp node a step after the
+// doorbell and two a window.
+const bool g_stage_stamps = [] { const char* v = std::getenv("STRATA_STAGE_STAMPS"); return v != nullptr && std::atoi(v) != 0; }();
+constexpr int kSsWords = 6;   // per step: 0 after the doorbell, 1 / 2 the plan wait starts / ends, 3 / 4 the rows wait starts / ends
+inline long long ss_ns(Clock::time_point t) {
+    return (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
+struct SsStep { long long bell_h, seen; };   // the doorbell on the host's clock (GPU clock + the window's offset), seen
+struct SsBusy { long long b, e; };           // the host served a step of this stage: bell seen .. rows flag raised
+struct SsStage {
+    int64_t lb = -1, le = -1;
+    long long windows = 0, zero_bell = 0, aligned = 0, steps = 0, steps_rows = 0, steps_plan = 0, contended = 0;
+    long long span_windows = 0, band_n = 0, inconsistent = 0, lat_neg = 0, lat_steps = 0;
+    double span = 0, plan = 0, rows = 0, pool = 0, lat = 0, band = 0;   // ns sums (span over span_windows)
+    long long last_o = 0, last_o_at = 0;
+    bool have_o = false, said = false;
+    std::vector<SsStep> st;
+    std::vector<SsBusy> busy;
+};
+struct SsState {
+    std::mutex mu;
+    SsStage s[2];
+};
+SsState& ss_state() {
+    static SsState s;
+    return s;
+}
+// one finished window of a verifier of stage `stage` (0: the first layers; 1: any later stage).  gw: its mapped words;
+// seen / pend / flag: the host's ns per step (0: not served); G groups a layer.
+void ss_window(int stage, int64_t lb, int64_t le, int64_t n_layers, int G, int64_t steps, const volatile unsigned long long* gw,
+               const long long* seen, const long long* pend, const long long* flag, long long launch) {
+    SsState& S = ss_state();
+    std::lock_guard<std::mutex> lk(S.mu);
+    SsStage& z = S.s[stage];
+    z.lb = lb; z.le = le;
+    const unsigned long long w0 = gw[(size_t) n_layers * 2 * kSsWords], w1 = gw[(size_t) n_layers * 2 * kSsWords + 1];
+    long long o_lo = (w0 != 0 && launch != 0) ? launch - (long long) w0 : LLONG_MIN, o_hi = LLONG_MAX;
+    bool tight = false;
+    long long served = 0, n_rows = 0, n_plan = 0, n_bell = 0;
+    double plan = 0, rows = 0, pool = 0;
+    for (int64_t k = 0; k < steps; ++k) {
+        if (seen[k] == 0) continue;
+        ++served;
+        const size_t i = (size_t) ((k / G) * 2 + k % G) * kSsWords;
+        const unsigned long long bell = gw[i], pin = gw[i + 1], pout = gw[i + 2], rin = gw[i + 3], rout = gw[i + 4];
+        if (pend[k] != 0) pool += (double) (pend[k] - seen[k]);
+        if (flag[k] != 0) z.busy.push_back({seen[k], flag[k]});
+        if (bell != 0) { ++n_bell; o_hi = std::min(o_hi, seen[k] - (long long) bell); }   // the host saw it after it rang
+        if (pin != 0 && pout >= pin) { ++n_plan; plan += (double) (pout - pin); }
+        if (rin != 0 && rout >= rin) {
+            ++n_rows;
+            rows += (double) (rout - rin);
+            if (flag[k] != 0) {
+                o_lo = std::max(o_lo, flag[k] - (long long) rout);   // the GPU left the wait after the host raised the flag
+                if (rout - rin > 10000ull) tight = true;              // it waited: left within the flag's PCIe latency
+            }
+        }
+    }
+    if (served == 0) { ++z.zero_bell; return; }   // a zero-doorbell (all-resident) window: no steps
+    ++z.windows;
+    z.steps += served; z.steps_rows += n_rows; z.steps_plan += n_plan;
+    z.plan += plan; z.rows += rows; z.pool += pool;
+    if (w0 != 0 && w1 > w0) { z.span += (double) (w1 - w0); ++z.span_windows; }
+    // the offset GPU clock -> host clock: the tightest lower bound when the GPU waited on a rows flag this window, else the
+    // stage's last one while it is recent (the two clocks drift apart slowly), clamped into this window's bounds
+    long long o = 0;
+    bool have = false;
+    if (tight) { o = o_lo; have = true; }
+    else if (z.have_o && launch - z.last_o_at < 100000000ll) {
+        o = z.last_o;
+        if (o_lo != LLONG_MIN) o = std::max(o, o_lo);
+        if (o_hi != LLONG_MAX) o = std::min(o, o_hi);
+        have = true;
+    }
+    if (tight && o_hi != LLONG_MAX) {
+        if (o_lo > o_hi + 20000) ++z.inconsistent;   // bounds crossed by more than 20 us: this window's stamps disagree
+        else { z.band += (double) (o_hi - o_lo); ++z.band_n; }
+    }
+    if (!have || n_bell == 0) return;
+    if (tight) { z.last_o = o; z.last_o_at = launch; z.have_o = true; }
+    ++z.aligned;
+    for (int64_t k = 0; k < steps; ++k) {
+        if (seen[k] == 0) continue;
+        const unsigned long long bell = gw[(size_t) ((k / G) * 2 + k % G) * kSsWords];
+        if (bell == 0) continue;
+        long long bh = (long long) bell + o, lat = seen[k] - bh;
+        if (lat < 0) { ++z.lat_neg; lat = 0; bh = seen[k]; }
+        z.lat += (double) lat;
+        ++z.lat_steps;
+        z.st.push_back({bh, seen[k]});
+    }
+}
 // STRATA_LAUNCH_PROBE (STRIX-TDR): process start, and the first windows' launch timing
 const Clock::time_point g_proc_t0 = Clock::now();
 Clock::time_point probe_proc_t0() { return g_proc_t0; }
@@ -509,6 +605,41 @@ bool fuse_convab_on() {
 #else
     return false;
 #endif
+}
+
+// [claude] STRATA_GDN_FUSE_PRE (opt-in, notes/plans/gdn-fuse-2026-12-01.md): the decode window's GDN conv + L2 norm (and with
+// =1 the a/b gates, off their side-stream branch) computed inside the recurrence launch, each block for its own head
+// (gdn_pre_step_norm, bitwise the separate kernels).  =1: conv+L2 and a/b; =2: conv+L2 only, a/b stay on the side stream.
+// Built on the measured decode combination only - HIP, STRATA_SIDE_MIXER=2, STRATA_GDN_Q81=1, no STRATA_QFUSE /
+// STRATA_FUSE_CONVAB / STRATA_GDN_SPLIT; otherwise it is ignored (said once).  A window outside it (two groups, a batch
+// window, a one-token self-commit, the stage profiler, more than 8 rows) takes the separate kernels.
+int g_gdn_fuse_pre() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_GDN_FUSE_PRE");
+        const int m = v != nullptr ? std::max(0, std::min(2, std::atoi(v))) : 0;
+        if (m == 0) return 0;
+        const char* why = nullptr;
+#if !defined(STRATA_USE_HIP)
+        why = "HIP only (built on the HIP decode combination)";
+#endif
+        const char* q81 = std::getenv("STRATA_GDN_Q81");
+        const char* split = std::getenv("STRATA_GDN_SPLIT");
+        if (why == nullptr && g_side_mixer() != 2) why = "needs STRATA_SIDE_MIXER=2";
+        if (why == nullptr && !(q81 != nullptr && q81[0] == '1')) why = "needs STRATA_GDN_Q81=1";
+        if (why == nullptr && g_qfuse()) why = "not with STRATA_QFUSE";
+        if (why == nullptr && fuse_convab_on()) why = "not with STRATA_FUSE_CONVAB";
+        if (why == nullptr && split != nullptr && split[0] == '1') why = "not with STRATA_GDN_SPLIT=1";
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata: STRATA_GDN_FUSE_PRE=%d ignored: %s; the separate GDN kernels run\n", m, why);
+            return 0;
+        }
+        if (m == 1)
+            std::fprintf(stderr, "strata: STRATA_GDN_FUSE_PRE=1: GDN conv+L2 and a/b run inside gdn_step_norm (−2 nodes per GDN layer)\n");
+        else
+            std::fprintf(stderr, "strata: STRATA_GDN_FUSE_PRE=2: GDN conv+L2 runs inside gdn_step_norm, a/b stay on the side stream (−1 node per GDN layer)\n");
+        return m;
+    }();
+    return mode;
 }
 
 // 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default; =0 / 1 forces off / on)
@@ -809,7 +940,7 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_ss_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -1285,6 +1416,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         std::fprintf(stderr, "strata verify trace (#649): on\n");
 #endif
     }
+    if (g_stage_stamps && h_ss_ == nullptr) {   // [claude] E990: the stage stamps (mapped: read after the window, no copy)
+        const size_t nw = (size_t) g.n_layers * 2 * kSsWords + 2;
+        if (!mapped(nw * 8, (void**) &h_ss_, (void**) &m_ss_)) {
+            (void) cudaGetLastError();
+            h_ss_ = m_ss_ = nullptr;
+            std::fprintf(stderr, "strata stage stamps: the mapped stamp words could not be allocated - off for this verifier\n");
+        } else {
+            ss_seen_.assign((size_t) g.n_layers * 2, 0);
+            ss_pend_.assign((size_t) g.n_layers * 2, 0);
+            ss_flag_.assign((size_t) g.n_layers * 2, 0);
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "strata stage stamps: on (STRATA_STAGE_STAMPS=1): GPU clock after each step's doorbell and "
+                                     "around its plan and CPU-rows waits (mapped words, 1 extra node a step + 2 a window), host "
+                                     "clock at bell seen / pool end / rows flag; one 'strata stage stamps:' line per pipelined "
+                                     "request\n");
+        }
+    }
     prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
     if (const char* rs = std::getenv("STRATA_ROUTE_STATS"); rs != nullptr && rs[0] == '1') {
         const size_t nrs = (size_t) 17 * (size_t) g.n_layers * 16;   // [T 0..16][layer][row 0..15]
@@ -1538,6 +1687,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
     };
+    // [claude] E990 STRATA_STAGE_STAMPS: this window's stamp words (a solo window's graph only)
+    const bool ssw = m_ss_ != nullptr && !batch_rec_;
+    auto ssi = [&](int64_t l, int grp, int w) { return (int) (((l - lb_) * 2 + grp) * kSsWords + w); };
+    const int ss_win = (int) (g.n_layers * 2 * kSsWords);   // the two window words
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     // S26 STRATA_LFUSE=1: where the shared expert's gate / scale fusions apply (the paths they replace are the ones taken)
     auto lfuse_on = [&](int n) {
@@ -1903,7 +2056,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
-                if (sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
+                // [claude] STRATA_GDN_FUSE_PRE (g_gdn_fuse_pre): the conv (fpre_ab: and the gates) inside the recurrence's
+                // launch below - one group of rows [0, T), all outputs, the q8_1 destination (gdn_q81, !self_commit)
+                const int fpre_mode = g_gdn_fuse_pre();
+                const bool fpre = fpre_mode > 0 && G == 1 && tb == 0 && te == n && !batch_rec_ && !self_commit && !br &&
+                                  !prof_on_ && side_proj && sidem &&
+                                  gdn_pre_step_norm_usable((int) C, (int) HK, (int) HV, n, fpre_mode == 1, (int) N);
+                const bool fpre_ab = fpre && fpre_mode == 1;
+                strata::dispatch::notef("gdn layer: fuse_pre=%ld fuse_pre_ab=%ld", (long) fpre, (long) fpre_ab);
+                if (sidem && !fpre_ab) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
                     if (!branch(mfork_, cs, side_, "fork")) return false;
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
@@ -1954,6 +2115,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           keep_rows);
                     }
                 } else
+                if (fpre) {
+                    // STRATA_GDN_FUSE_PRE: the conv runs in gdn_pre_step_norm below (self_commit is off here: no history write)
+                } else
                 // a one-token window keeps its token: it advances the conv history and the state itself (commit)
                 if (fuse_ab)   // 143-amdk: the conv and the a/b projections in one launch
                     gdn_conv_ab_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, tb, self_commit,
@@ -1979,7 +2143,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: the gate projection's branch could not join";
                     return false;
                 }
-                if (sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                if (sidem && !fpre_ab && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                     err = "verify: the GDN gates' branch could not join";
                     return false;
                 }
@@ -2017,6 +2181,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // out-projection's q8_1 image (gdn_q8_1_store, native_quantize_q8_1_kernel's bytes) - without the rest of it
                 static const bool gdn_q81 = [] { const char* v = std::getenv("STRATA_GDN_Q81"); return v != nullptr && v[0] == '1'; }();
                 void* yq = g_qfuse() || (gdn_q81 && !self_commit) ? (void*) xq_ : nullptr;   // (QFUSE turns self-commit off; E765 keeps it and quantizes then)
+                if (fpre) {   // STRATA_GDN_FUSE_PRE: gdn_conv_l2_multi (+ gdn_ab_multi) + this call, one launch
+                    if (!gdn_pre_step_norm(state, conv, qkv, (const float*) wc->data, hb, (int) C, EPS, fpre_ab, xm,
+                                           (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                           (const float*) wsa->data, gate, beta, (int) N, z_, (const float*) wnm->data, EPS,
+                                           y_, (int) HK, (int) HV, te, yq, cs)) {
+                        err = "verify: STRATA_GDN_FUSE_PRE: gdn_pre_step_norm refused the window (the conv was skipped)";
+                        return false;
+                    }
+                } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, yq);
                 gdn_wrote_q8 = yq != nullptr;
@@ -2553,6 +2726,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
         stamp(l, 17, grp);
+        if (ssw && !ar_on() && !device_plan_) gpu_stamp(m_ss_, ssi(l, grp, 0), cs);   // [claude] E990: the doorbell has rung
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         {
             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
@@ -2678,10 +2852,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
                 if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
+                    if (ssw)   // [claude] E990: the same wait and copy, timed
+                        wait_copy_i32_from_mapped_stamped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_,
+                                                          m_ss_ + ssi(l, grp, 1), m_ss_ + ssi(l, grp, 2), cs);
+                    else
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 } else {
                 if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
                     wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs);
+                else if (ssw)   // [claude] E990
+                    wait_flag_ge_stamped(m_flagA_, ring, m_ss_ + ssi(l, grp, 1), m_ss_ + ssi(l, grp, 2), cs);
                 else
                     wait_flag_ge(m_flagA_, ring, cs);              // the pool published this group's GPU plan
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
@@ -2744,6 +2924,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!fuse_rows) {
                     if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
                         wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
+                    else if (ssw)   // [claude] E990: s22 -> s23, the GPU waiting for the CPU's rows
+                        wait_flag_ge_stamped(m_flag_, ring, m_ss_ + ssi(l, grp, 3), m_ss_ + ssi(l, grp, 4), cs);
                     else
                         wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
                 }
@@ -2823,6 +3005,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
+    if (ssw) gpu_stamp(m_ss_, ss_win, cs);   // [claude] E990: the window's first layer starts
     for (int grp = 0; grp < G; ++grp)
         if (!pre(lb_, grp)) return false;
     for (int64_t l = lb_; l < le_; ++l)
@@ -2830,6 +3013,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!post(l, grp)) return false;
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
         }
+    if (ssw) gpu_stamp(m_ss_, ss_win + 1, cs);   // [claude] E990: its last layer's combine is done (before the hand-off / head)
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
@@ -5707,10 +5891,17 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_total_ = (le_ - lb_) * G;
     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
+    if (h_ss_ != nullptr) {   // [claude] E990: this window's stamps only
+        std::memset(h_ss_, 0, ((size_t) g_->n_layers * 2 * kSsWords + 2) * 8);
+        std::fill(ss_seen_.begin(), ss_seen_.end(), 0);
+        std::fill(ss_pend_.begin(), ss_pend_.end(), 0);
+        std::fill(ss_flag_.begin(), ss_flag_.end(), 0);
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    if (h_ss_ != nullptr) ss_launch_ = ss_ns(Clock::now());   // [claude] E990
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -5790,6 +5981,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         }
         const Clock::time_point b = Clock::now();
         ms_wait += now_ms() - fl_since_ms_;
+        if (h_ss_ != nullptr) ss_seen_[(size_t) fl_k_] = ss_ns(b);   // [claude] E990: the host saw this step's doorbell
         const int grp = (int) (fl_k_ % G);
         cur_layer_ = want - 1;
         set_plan_slot(grp);
@@ -5798,6 +5990,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        if (h_ss_ != nullptr) ss_pend_[(size_t) fl_k_] = ss_ns(Clock::now());   // [claude] E990: the pool returned
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
         progress_tick();
@@ -5815,6 +6008,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         }
         if (fl_k_ == 0 && !gather_ple()) return -1;
         *(volatile uint32_t*) h_flag_ = want;
+        if (h_ss_ != nullptr) ss_flag_[(size_t) fl_k_] = ss_ns(Clock::now());   // [claude] E990: the rows flag is up
         ++fl_k_;
         ms_pool += ms_since(b);
         fl_since_ms_ = fl_flush_ms_ = now_ms();
@@ -5849,6 +6043,9 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     fl_active_ = false;
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
+    if (h_ss_ != nullptr)   // [claude] E990: the window's stamps into its stage's sums
+        ss_window(lb_ == 0 ? 0 : 1, lb_, le_, g.n_layers, groups_[fl_T_] > 0 ? groups_[fl_T_] : 1, fl_total_, h_ss_,
+                  ss_seen_.data(), ss_pend_.data(), ss_flag_.data(), ss_launch_);
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
@@ -5906,6 +6103,70 @@ void Verifier::absorb_stats(Verifier& o) {
         for (int i = 0; i < kProfPer; ++i) { prof_sum_[k][i] += o.prof_sum_[k][i]; o.prof_sum_[k][i] = 0; }
     prof_windows_ += o.prof_windows_;
     o.prof_windows_ = 0;
+}
+
+// [claude] E990 STRATA_STAGE_STAMPS=1: the per-request line (see verify.hpp).  The doorbell latency is the host's clock
+// at "seen" minus the GPU's doorbell stamp moved onto the host clock by the window's offset (ss_window); the part of it
+// spent serving the other stage is its overlap with that stage's served steps (bell seen .. rows flag raised).
+void stage_stamps_report(std::FILE* f) {
+    if (!g_stage_stamps) return;
+    SsState& S = ss_state();
+    std::lock_guard<std::mutex> lk(S.mu);
+    if (S.s[0].windows == 0 && S.s[1].windows == 0) return;
+    for (SsStage& z : S.s) std::sort(z.busy.begin(), z.busy.end(), [](const SsBusy& a, const SsBusy& b) { return a.b < b.b; });
+    std::string line = "strata stage stamps:";
+    for (int st = 0; st < 2; ++st) {
+        SsStage& z = S.s[st];
+        if (z.windows == 0) continue;
+        const SsStage& o = S.s[1 - st];
+        double other = 0;
+        long long contended = 0;
+        for (const SsStep& p : z.st) {
+            // the other stage's served steps overlapping [bell, seen) (one host thread: they do not overlap each other)
+            auto it = std::lower_bound(o.busy.begin(), o.busy.end(), p.bell_h,
+                                       [](const SsBusy& a, long long t) { return a.e <= t; });
+            // busy is sorted by start, and its intervals are disjoint, so their ends are sorted too
+            double ov = 0;
+            for (; it != o.busy.end() && it->b < p.seen; ++it) {
+                const long long a = std::max(it->b, p.bell_h), b = std::min(it->e, p.seen);
+                if (b > a) ov += (double) (b - a);
+            }
+            if (ov > 0) { other += ov; ++contended; }
+        }
+        const double w = (double) z.windows, wa = z.aligned > 0 ? (double) z.aligned : 1.0;
+        const double sw = z.span_windows > 0 ? (double) z.span_windows : 1.0;
+        const double span = z.span / sw / 1e6;
+        const double plan = z.plan / w / 1e6, rows = z.rows / w / 1e6;
+        char b[1024];
+        std::snprintf(b, sizeof b,
+                      "%s stage %d (layers %lld-%lld): %lld windows (%lld zero-doorbell skipped), %.2f steps/window "
+                      "(plan stamped %lld, rows stamped %lld); GPU per window: span %.3f ms = own %.3f + plan wait %.3f + "
+                      "CPU-rows wait %.3f; host per window: pool %.3f ms, doorbell->seen %.3f ms of which serving stage %d "
+                      "%.3f ms (%lld of %lld steps); clock: %lld windows aligned, offset band %.1f us (%lld), %lld crossed, "
+                      "%lld negative latencies",
+                      st == 0 ? "" : " |", st, (long long) z.lb, (long long) z.le - 1, (long long) z.windows,
+                      (long long) z.zero_bell, (double) z.steps / w, (long long) z.steps_plan, (long long) z.steps_rows,
+                      span, span - plan - rows, plan, rows, z.pool / w / 1e6, z.lat / wa / 1e6, 1 - st, other / wa / 1e6,
+                      contended, (long long) z.lat_steps, (long long) z.aligned,
+                      z.band_n > 0 ? z.band / (double) z.band_n / 1e3 : 0.0, (long long) z.band_n,
+                      (long long) z.inconsistent, (long long) z.lat_neg);
+        line += b;
+        if (!z.said) {   // the first report says what was measured, once per stage
+            z.said = true;
+            if (z.steps_rows == 0)
+                std::fprintf(f, "strata stage stamps: stage %d has no CPU-rows wait stamps (the rows wait is fused into the "
+                                "copy: STRATA_FUSE_WAIT=1, or a device plan) - its 'own' time includes that wait\n", st);
+        }
+    }
+    std::fprintf(f, "%s\n", line.c_str());
+    std::fflush(f);
+    for (SsStage& z : S.s) {   // the next request's sums (the clock offset and the said flag carry over)
+        const long long lo = z.last_o, la = z.last_o_at;
+        const bool ho = z.have_o, sd = z.said;
+        const int64_t lb = z.lb, le = z.le;
+        z = SsStage{};
+        z.last_o = lo; z.last_o_at = la; z.have_o = ho; z.said = sd; z.lb = lb; z.le = le;
+    }
 }
 
 }  // namespace strata::core

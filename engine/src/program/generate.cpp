@@ -3707,7 +3707,7 @@ namespace vcal {
 inline bool measure_only(const char* kv) {
     static const char* const names[] = {"STRATA_TRACE=", "STRATA_DECODE_TIMING=", "STRATA_PREFILL_TIMING=", "STRATA_DISPATCH_REPORT=",
                                         "STRATA_VERIFY_NODES=", "STRATA_DP_TRACE=", "STRATA_DUMMY_AT=", "STRATA_DUMMY_AT_N=",
-                                        "STRATA_DUMMY_NODES="};
+                                        "STRATA_DUMMY_NODES=", "STRATA_STAGE_STAMPS="};   // [claude] E990
     for (const char* n : names)
         if (std::strncmp(kv, n, std::strlen(n)) == 0) return true;
     return false;
@@ -14963,6 +14963,27 @@ int main(int argc, char** argv) {
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        // [claude] STRATA_MTP_PREFILL_TAIL=1 (opt-in, E988): in a DP read that ends the prompt, each GPU's last chunk has its
+        // draft layer K/V pass only queued on the drafter's stream (E-4, sync false), so it runs during the refill after the
+        // read instead of before it.  The rows it reads (each path's m.R) are in the lent cache slots: the refill copies the
+        // slots outside those rows first, then waits for the drafter's stream (mtp_tail_fence), then the rest.  Every other
+        // way out of the read (a lend, a stop at a boundary, the pipeline taking over, a refill with nothing lent) waits too.
+        // The same graph on the same rows in the same order: the K/V bits do not change, only when they are built.
+        static const bool mtp_tail_on = [] {
+            const char* v = std::getenv("STRATA_MTP_PREFILL_TAIL");
+            return v != nullptr && v[0] == '1';
+        }();
+        bool mtp_tail_dp = false;        // set around run_dp_ex for a read that ends at the prompt's last read token
+        int64_t mtp_tail_end = -1;       // that read's end
+        int64_t mtp_tail_part_end = -1;  // [claude] E988b: the end of the part read_part reads (a run ending there queues)
+        bool mtp_tail_pending = false;   // a queued pass may still be reading mtp_tail_rows
+        std::vector<std::pair<uintptr_t, uintptr_t>> mtp_tail_rows;   // [begin, end) of the rows the queued passes read
+        auto mtp_tail_fence = [&](std::string& e) -> bool {
+            if (!mtp_tail_pending) return true;
+            mtp_tail_pending = false;
+            mtp_tail_rows.clear();
+            return mtp.idle(e);
+        };
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
@@ -14994,7 +15015,26 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            // [claude] STRATA_MTP_PREFILL_TAIL: a path's last chunk of the read (b's ends it; a's leaves less than its own
+            // size, which only the last chunk - the other path's - can be: either plan alternates a, b and ends on b)
+            bool tail_q = false;
+            if (mtp_tail_on && mtp_tail_dp && use_mtp && !batched && e.empty()) {
+                const int64_t after = mtp_tail_end - (p0 + T);
+                tail_q = after >= 0 && after <= T;
+            }
+            if (tail_q) {
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    std::fprintf(stderr, "strata serve: STRATA_MTP_PREFILL_TAIL=1: the draft layer's prompt K/V of a DP read's last "
+                                         "chunk on each GPU is queued, not waited for; the refill copies the slots outside those "
+                                         "rows first, then waits for the drafter's stream\n");
+                }
+                const uintptr_t r0 = (uintptr_t) R_rows;
+                mtp_tail_rows.emplace_back(r0, r0 + (uintptr_t) T * (uintptr_t) (g.hc * g.n_embd) * sizeof(float));
+                mtp_tail_pending = true;   // (before the call: a failure part way leaves groups queued)
+            }
+            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e, !tail_q, tail_q))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
                 std::vector<int32_t> tk((size_t) T);
@@ -20737,6 +20777,21 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_PIPELINE_LOOKUP_RUN");
                 return v != nullptr && std::atoi(v) != 0;
             }();
+            // [claude] STRATA_PL_LOOKUP_STREAK=N (opt-in, default 0 = off; ported from jstamagal/Strata-gfx1030, MIT): a
+            // copied stretch stays on lookup windows.  N >= 1: STRATA_PIPELINE_LOOKUP_RUN's window behind a lookup's B, and
+            // where the lookup has no continuation the forced chain's disagreement with a lookup window (A.lk) no longer
+            // vetoes the chain's B (its estimate is STRATA_PIPELINE_LOOKUP_PON).  N >= 2: also behind a window of the
+            // drafter's when the lookup's match is at least N tokens and the draft policy favours a lookup window.  The
+            // windows only choose which drafts are verified: the text is the same.
+            static const int pl_streak = [] {
+                const char* v = std::getenv("STRATA_PL_LOOKUP_STREAK");
+                const int n = v != nullptr ? std::max(0, std::atoi(v)) : 0;
+                if (n > 0)
+                    std::fprintf(stderr, "strata pipeline: STRATA_PL_LOOKUP_STREAK=%d: lookup runs on (behind a lookup window%s; "
+                                         "no chain veto behind a lookup window)\n", n,
+                                 n >= 2 ? ", and behind a drafter's window at a match >= N" : "");
+                return n;
+            }();
             int pl_force_miss = [] {   // exactness test: every k-th speculative window gets a wrong first token
                 const char* v = pipe_dbg_env("STRATA_PIPELINE_FORCE_MISS");
                 return v ? std::max(0, std::atoi(v)) : 0;
@@ -20956,10 +21011,21 @@ int main(int argc, char** argv) {
             // STRATA_REFILL_PARTS=1 (gfx1151's table): a lent slot of a GGUF read in place is refilled from the pieces in the mapping.
             // The default assembles the blob in a staging buffer first (a 4 MB copy on this thread), then copies that.
             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
-            auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
+            // [claude] STRATA_MTP_PREFILL_TAIL: a slot whose bytes may hold rows a queued draft layer pass still reads
+            // (conservative: the largest blob from the slot's start)
+            auto tail_slot = [&](PfPart& p, int32_t slot) -> bool {
+                const uintptr_t s0 = (uintptr_t) p.cache->device_slot(slot);
+                const uintptr_t s1 = s0 + (uintptr_t) strata::kernels::cpu::expert_layout().max_blob;
+                for (const auto& [r0, r1] : mtp_tail_rows)
+                    if (s0 < r1 && s1 > r0) return true;
+                return false;
+            };
+            // which: 0 every lent slot (the default); [claude] STRATA_MTP_PREFILL_TAIL: 1 the slots tail_slot leaves out, 2 its own
+            auto refill_issue = [&](PfPart& p, std::string& e, int which = 0) -> bool {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                    if (which != 0 && tail_slot(p, slot) != (which == 2)) continue;
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
@@ -21044,6 +21110,7 @@ int main(int argc, char** argv) {
             auto refill = [&](std::string& e, bool may_async = false) -> bool {
                 const auto t_rf = Clock::now();
                 if (may_async && refill_async && !refill_parts && !refill_blocking()) {
+                    if (!mtp_tail_fence(e)) return false;   // [claude] STRATA_MTP_PREFILL_TAIL: no split with the background refill
                     rf_t0 = Clock::now();
                     rf_polls = rf_polls_idle = rf_topups = rf_issued = 0;
                     rf_first_poll_ms = -1.0;
@@ -21066,7 +21133,29 @@ int main(int argc, char** argv) {
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
-                if (n_parts > 1 && !refill_serial) {
+                if (mtp_tail_pending) {
+                    // [claude] STRATA_MTP_PREFILL_TAIL: every stage's slots outside the queued pass's rows first (the copies run
+                    // while the drafter's stream does), then the wait for it, then the slots under those rows.  The same
+                    // copies into the same slots as below, so the same cache; only their order differs.
+                    const auto t_tf = Clock::now();
+                    int64_t n_tail = 0;
+                    for (PfPart& p : pf_parts)
+                        if (!p.lent.empty()) {
+                            for (const auto& ls : p.lent) n_tail += tail_slot(p, ls.second) ? 1 : 0;
+                            if (!refill_issue(p, e, 1)) return false;
+                        }
+                    const auto t_tw = Clock::now();
+                    if (!mtp_tail_fence(e)) return false;
+                    const double wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_tw).count();
+                    for (PfPart& p : pf_parts)
+                        if (!p.lent.empty() && !refill_issue(p, e, 2)) return false;
+                    for (PfPart& p : pf_parts)
+                        if (!p.lent.empty() && !refill_wait(p, e)) return false;
+                    if (trace)
+                        std::fprintf(stderr, "strata trace: STRATA_MTP_PREFILL_TAIL: %lld of %lld slots under the queued rows; "
+                                             "the drafter's wait %.1f ms (%.1f ms after the issue began)\n", (long long) n_tail,
+                                     (long long) n_lent, wait_ms, std::chrono::duration<double, std::milli>(t_tw - t_tf).count());
+                } else if (n_parts > 1 && !refill_serial) {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_issue(p, e)) return false;
                     for (PfPart& p : pf_parts)
@@ -21075,6 +21164,7 @@ int main(int argc, char** argv) {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
                 }
+                if (!mtp_tail_fence(e)) return false;   // [claude] STRATA_MTP_PREFILL_TAIL: nothing was lent (no-op otherwise)
                 if (n_parts > 0) res_upload();
                 if (trace && n_parts > 0) {
                     std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
@@ -21089,6 +21179,7 @@ int main(int argc, char** argv) {
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+                if (!mtp_tail_fence(e)) return false;   // [claude] STRATA_MTP_PREFILL_TAIL: a new loan re-lays the rows out
                 refill_async_poll(true);   // [claude] E751: the previous prompt's background refill lands before slots are lent again
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
@@ -21300,6 +21391,7 @@ int main(int argc, char** argv) {
                 }
             };
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
+                mtp_tail_part_end = b0;   // [claude] E988b: STRATA_MTP_PREFILL_TAIL queues a DP run that ends the part
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
                 // the same chunks whether it is read in one run, in pieces beside decoding slots, or goes on after a
@@ -21453,10 +21545,24 @@ int main(int argc, char** argv) {
                         dp_force_step = 0;
                         dp_force_cap = 0;
                         int64_t st = -1;
-                        if (strata::prefill::Prefill::run_dp_ex(sp, stages[0]->sp, ids.data() + q + head, r - q - head, q + head,
+                        // [claude] STRATA_MTP_PREFILL_TAIL: only a run that ends its part (E988b: a part ends at a cut - the
+                        // last user turn's start, a message boundary - not only at the prompt's end; the next lend or the
+                        // refill, moved before the cut's checkpoint, fences it); the E-4 graphs, records and pinned slots
+                        // are made here, with nothing queued, not on a path's thread
+                        mtp_tail_dp = false;
+                        if (mtp_tail_on && use_mtp && r == mtp_tail_part_end) {
+                            if (!mtp.reserve_prefill(o.prefill_chunk, e, true)) return false;
+                            mtp_tail_dp = true;
+                        }
+                        mtp_tail_end = r;
+                        const bool dp_ok = strata::prefill::Prefill::run_dp_ex(sp, stages[0]->sp, ids.data() + q + head, r - q - head, q + head,
                                                                 o.prefill_chunk, kDpMinLast, fstep, dp_want,
                                                                 dp_min_rest > 0 ? dp_min_rest : std::max<int64_t>(sp.chunk(), o.short_read),
-                                                                &st, &dp_step_used, de)) {
+                                                                &st, &dp_step_used, de);
+                        mtp_tail_dp = false;
+                        // a read stopped at a boundary (BYIELD) or not taken (the pipeline reads it): nothing queued outlives it
+                        if (mtp_tail_pending && (!dp_ok || st > 0) && !mtp_tail_fence(e)) return false;
+                        if (dp_ok) {
                             dp_stopped = st > 0 ? q + head + st : -1;
                             if (fstep > 0)
                                 std::fprintf(stderr, "strata serve: DP read goes on at %lld with the step it stopped with (%lld)\n",
@@ -22267,6 +22373,19 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
+                // [claude] E988b STRATA_MTP_PREFILL_TAIL: a queued draft layer pass is still running: the refill (which waits
+                // for it part way) comes before the cut's checkpoint, whose device synchronize would otherwise wait for it
+                // with nothing to overlap.  Only where a refill comes next anyway (the next part goes through the windows,
+                // or this was the last part); the checkpoint saves the sessions, which a refill does not touch.
+                if (mtp_tail_pending) {
+                    int64_t nx = -1;
+                    for (const int64_t c2 : cuts)
+                        if (c2 > to) { nx = c2; break; }
+                    if ((nx < 0 || windows_ok(to, nx)) && !refill(err, false)) {
+                        std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
@@ -22508,7 +22627,7 @@ int main(int argc, char** argv) {
                 auto V1 = [&](const PW& w) -> strata::core::Verifier& { return *PV[1][w.seq & 1]; };
                 auto SDf = [&](const PW& w) { return (void*) PSD[w.seq & 1]; };
                 const float theta = pl_theta, hit_min = pl_hit_min;
-                const bool lazy = pl_lazy, lookup_run = pl_run;
+                const bool lazy = pl_lazy, lookup_run = pl_run || pl_streak > 0;   // [claude] STRATA_PL_LOOKUP_STREAK implies it
                 const int force_miss = pl_force_miss;
                 // The gate's table: how often a speculative window was on the path, by the decile of the chain's own
                 // estimate p_on (row 10: a lookup's continuation).  Every window made from a chain is scored at its
@@ -22556,6 +22675,7 @@ int main(int argc, char** argv) {
                 int64_t pl_spec = 0, pl_on = 0, pl_undo = 0, pl_gate = 0, pl_fm = 0;
                 int64_t pl_chains = 0, pl_steps = 0;   // the drafter's chains and the outputs they were asked for
                 int64_t pl_runs = 0;                   // windows taken from a lookup behind its continuation (no chain)
+                int64_t pl_streak_n = 0;   // [claude] STRATA_PL_LOOKUP_STREAK >= 2: of those, behind a drafter's window
                 std::vector<int32_t> outp(8, 0);
                 bool ending = false;
                 A.T = 1;
@@ -22911,7 +23031,8 @@ int main(int argc, char** argv) {
                                         if (oc[i] != A.tok[i + 1]) agree = false;
                                         pa *= pl_agree ? op[i] : A.prob[i];
                                     }
-                                    if (pl_agree && !agree) pa = -1.0f;
+                                    if (pl_streak > 0 && A.lk) pa = pl_lookup_pon;   // [claude] STRATA_PL_LOOKUP_STREAK: the lookup's tokens, not the drafter's
+                                    else if (pl_agree && !agree) pa = -1.0f;
                                 } else {
                                     for (int i = 0; i + 1 < A.T; ++i) pa *= A.prob[i];
                                 }
@@ -23132,12 +23253,24 @@ int main(int argc, char** argv) {
                         // 0.1.59.1 the window behind a lookup's B is the chain's: S_mtp rows, a forced chain late.)
                         // STRATA_PIPELINE_LOOKUP_RUN=0: the chain's again.
                         PW nB;
-                        if (lookup_run && B.lk && o.suffix_draft > 0 && pl_lookup_pon > 0.0f) {
+                        // [claude] STRATA_PL_LOOKUP_STREAK >= 2: behind a drafter's B too, where the lookup's match is
+                        // at least N tokens and the policy's rates favour a lookup window (rows 0..t-1: B's bonus guess
+                        // and t-1 drafts, all the lookup's)
+                        if (lookup_run && (B.lk || pl_streak >= 2) && o.suffix_draft > 0 && pl_lookup_pon > 0.0f) {
                             const int k = sfx.propose_after(B.tok + 1, B.T - 1, S, pl_sbuf.data());
-                            if (k >= 1) {
+                            int nt = 0;
+                            if (B.lk) {
+                                nt = k >= 1 ? std::min(S, k) : 0;
+                            } else if (k >= 2 && sfx.last_match() >= pl_streak) {
+                                const strata::spec::DraftPolicy::Pick pk =
+                                    policy.choose(S_mtp, std::min(k - 1, S - 1), sfx.last_match());
+                                if (pk.lookup) nt = std::min(std::min(pk.t, k), S);
+                                if (nt >= 1) ++pl_streak_n;
+                            }
+                            if (nt >= 1) {
                                 nB.seq = B.seq + 1;
                                 nB.p = B.p + B.T;
-                                nB.T = std::min(S, k);
+                                nB.T = nt;
                                 for (int i = 0; i < nB.T; ++i) nB.tok[i] = pl_sbuf[(size_t) i];
                                 for (int i = 1; i < nB.T; ++i) nB.prob[i - 1] = 1.0f;
                                 nB.p_on = pl_lookup_pon;
@@ -23234,6 +23367,7 @@ int main(int argc, char** argv) {
                 }
                 // the odd windows' counters and GPU profiles into the verifiers that report them
                 for (int st = 0; st < n_stages; ++st) stage_ver_p(st, 0).absorb_stats(stage_ver_p(st, 1));
+                strata::core::stage_stamps_report(stderr);   // [claude] E990 STRATA_STAGE_STAMPS=1 (nothing when off)
                 if (!pl_adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -23258,6 +23392,10 @@ int main(int argc, char** argv) {
                                  cls_n[0], avg(cls_ms[0], cls_n[0]), avg(cls_tok[0], cls_n[0]), cls_n[1],
                                  avg(cls_ms[1], cls_n[1]), avg(cls_tok[1], cls_n[1]), (long long) pl_disagree,
                                  (long long) pl_late);
+                    if (pl_streak > 0)   // [claude]
+                        std::fprintf(stderr, "strata pipeline lookup streak: %lld lookup-run windows, %lld of them behind a "
+                                             "drafter's window (STRATA_PL_LOOKUP_STREAK=%d)\n",
+                                     (long long) pl_runs, (long long) pl_streak_n, pl_streak);
                     std::fprintf(stderr, "strata pipeline: drafter on CUDA%d: %.3f ms of host time per chain launch (%.3f ms of it "
                                          "staging the source rows, %lld times so far)\n", mtp.device(),
                                  avg(mtp.ms_draft, (double) mtp.rounds), avg(mtp.ms_src, (double) mtp.n_src), (long long) mtp.n_src);

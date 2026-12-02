@@ -54,6 +54,14 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream,
                            void* q16_scratch = nullptr, size_t q16_bytes = 0);
+/// S6-A (opt-in STRATA_PA_DOT4=1, nested in STRATA_PROMPT_ATTN_RDNA2=1/2): qsa_prompt_attn_rdna2 runs the int8-KV
+/// dot4 prompt attention (v_dot4_i32_i8, q and p x V scale as 3 base-256 digits; port of the jstamagal fork's
+/// STRATA_PA_DOT4, FP32-level, not bitwise) in place of its own kernel.  qsa_prompt_attn_dot4 runs it unconditionally
+/// (false when it does not apply: no gfx103x, not int8 K/V, another geometry); qsa_prompt_attn_set_dot4 (tests)
+/// overrides the environment inside qsa_prompt_attn_rdna2: -1 the environment, 0 off, 1 on.
+bool qsa_prompt_attn_dot4(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                          int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+void qsa_prompt_attn_set_dot4(int on);
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 

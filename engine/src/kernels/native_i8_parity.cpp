@@ -442,6 +442,11 @@ int main() {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
+    // fifth wave (STRATA_I8_Q4K_DOWN=1, else skipped): Q4_K as down - Qwen4-35B-A3B UD-IQ4_XS (IQ4_XS / Q4_K, n_embd 2048, n_ff 512) and the K-quant gate/up beside it
+    for (const auto& pr : std::vector<std::pair<int, int>>{{23, 12}, {12, 12}, {13, 12}}) {
+        check(pr.first, pr.second, 512, 256, s, rng);
+        check(pr.first, pr.second, 2048, 512, s, rng);
+    }
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");

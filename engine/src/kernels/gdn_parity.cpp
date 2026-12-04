@@ -555,6 +555,135 @@ int main(int argc, char** argv) {
         bad += ab_bad + sn_bad;
     }
 
+    // ================= 5b. [claude] STRATA_GDN_FUSE_PRE: gdn_pre_step_norm, bitwise the separate calls =================
+    // The decode window's GDN chain - gdn_conv_l2_multi (t_begin 0, no commit), gdn_ab_multi, gdn_step_norm_multi (no keep,
+    // t_out_begin 0, a q8_1 destination) - against the one launch, T = 1..8, with the a/b inside it (=1) and without (=2: it
+    // reads the gates the separate gdn_ab_multi wrote).  memcmp on everything the engine reads afterwards: h (the commit's
+    // replay reads its k / v rows), gate, beta, y, the q8_1 image, the state (read only) and the conv history (not written).
+    // Under STRATA_GDN_SPLIT=1 (the gdn_parity_split test) gdn_pre_step_norm declines by design: skipped there.
+    if (const char* sp = std::getenv("STRATA_GDN_SPLIT"); sp != nullptr && sp[0] == '1') {
+        std::printf("  %-42s skipped (STRATA_GDN_SPLIT=1: the fused launch declines)\n", "gdn_pre_step_norm");
+    } else {
+        const int n_embd = 2560, qk = S * h_k, C = 2 * qk + S * h_v, vd = S * h_v, NT = strata::kernels::kVerifyNarrowT;
+        const float eps = 1e-6f;
+        const size_t qb = (size_t) (vd / 32) * 36;   // one row's q8_1 blocks
+        auto bf16_of = [](float f) {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            return (uint16_t) (u >> 16);
+        };
+        auto dev = [&](size_t bytes) {
+            void* p = nullptr;
+            check(cudaMalloc(&p, bytes), "m5b");
+            return p;
+        };
+        auto up = [&](const void* hst, size_t bytes) {
+            void* p = dev(bytes);
+            check(cudaMemcpy(p, hst, bytes, cudaMemcpyHostToDevice), "u5b");
+            return p;
+        };
+        auto bytes_of = [&](const void* d, size_t bytes) {
+            std::vector<uint8_t> v(bytes);
+            check(cudaMemcpy(v.data(), d, bytes, cudaMemcpyDeviceToHost), "d5b");
+            return v;
+        };
+        std::vector<uint16_t> wa((size_t) h_v * n_embd), wb((size_t) h_v * n_embd);
+        for (auto& w : wa) w = bf16_of(gauss(rng) * 0.05f);
+        for (auto& w : wb) w = bf16_of(gauss(rng) * 0.05f);
+        std::vector<float> dt((size_t) h_v), ssm_a((size_t) h_v), gamma((size_t) S), cw((size_t) C * 4), hist((size_t) C * 3),
+            st0((size_t) S * h_v * S);
+        for (auto& v : dt) v = gauss(rng);
+        for (auto& v : ssm_a) v = -(0.1f + (float) (rng() % 100) / 50.0f);
+        for (auto& v : gamma) v = 1.0f + 0.1f * gauss(rng);
+        for (auto& v : cw) v = gauss(rng) * 0.5f;
+        for (auto& v : hist) v = gauss(rng);
+        for (auto& v : st0) v = gauss(rng) * 0.1f;
+        auto d_wa = (uint16_t*) up(wa.data(), wa.size() * 2);
+        auto d_wb = (uint16_t*) up(wb.data(), wb.size() * 2);
+        auto d_dt = (float*) up(dt.data(), dt.size() * 4);
+        auto d_sa = (float*) up(ssm_a.data(), ssm_a.size() * 4);
+        auto d_gm = (float*) up(gamma.data(), gamma.size() * 4);
+        auto d_cw = (float*) up(cw.data(), cw.size() * 4);
+        auto d_hist = (float*) up(hist.data(), hist.size() * 4);
+        auto d_sr = (float*) up(st0.data(), st0.size() * 4);   // the separate calls' state
+        auto d_sf = (float*) up(st0.data(), st0.size() * 4);   // the fused launch's
+        auto d_hr = (float*) dev((size_t) NT * C * 4), d_hf = (float*) dev((size_t) NT * C * 4);
+        auto d_gr = (float*) dev((size_t) NT * h_v * 4), d_gf = (float*) dev((size_t) NT * h_v * 4);
+        auto d_br = (float*) dev((size_t) NT * h_v * 4), d_bf = (float*) dev((size_t) NT * h_v * 4);
+        auto d_yr = (float*) dev((size_t) NT * vd * 4), d_yf = (float*) dev((size_t) NT * vd * 4);
+        void *d_qr = dev((size_t) NT * qb), *d_qf = dev((size_t) NT * qb);
+        int fp_bad = 0, fp_n = 0;
+        for (int T = 1; T <= NT; ++T) {
+            std::vector<float> qkv((size_t) T * C), x((size_t) T * n_embd), z((size_t) T * vd);
+            for (auto& v : qkv) v = gauss(rng);
+            for (auto& v : x) v = gauss(rng);
+            for (auto& v : z) v = gauss(rng);
+            auto d_qkv = (float*) up(qkv.data(), qkv.size() * 4);
+            auto d_x = (float*) up(x.data(), x.size() * 4);
+            auto d_z = (float*) up(z.data(), z.size() * 4);
+            for (int with_ab = 1; with_ab >= 0; --with_ab) {
+                // the same sentinel in both runs' buffers: what one of them does not write stays equal only if neither writes it
+                const size_t hB = (size_t) NT * C * 4, gB = (size_t) NT * h_v * 4, yB = (size_t) NT * vd * 4, qB = (size_t) NT * qb;
+                check(cudaMemset(d_hr, 0x5a, hB), "5b0"); check(cudaMemset(d_hf, 0x5a, hB), "5b1");
+                check(cudaMemset(d_gr, 0x5a, gB), "5b2"); check(cudaMemset(d_gf, 0x5a, gB), "5b3");
+                check(cudaMemset(d_br, 0x5a, gB), "5b4"); check(cudaMemset(d_bf, 0x5a, gB), "5b5");
+                check(cudaMemset(d_yr, 0x5a, yB), "5b6"); check(cudaMemset(d_yf, 0x5a, yB), "5b7");
+                check(cudaMemset(d_qr, 0x5a, qB), "5b8"); check(cudaMemset(d_qf, 0x5a, qB), "5b9");
+                // the separate calls, as record_window makes them (G == 1: t_begin / t_out_begin 0)
+                strata::kernels::gdn_conv_l2_multi(d_hist, d_qkv, d_cw, d_hr, C, 2 * h_k, eps, T, nullptr, 0, false);
+                strata::kernels::gdn_ab_multi(d_x, d_wa, d_wb, d_dt, d_sa, d_gr, d_br, n_embd, h_v, T, nullptr);
+                strata::kernels::gdn_step_norm_multi(d_sr, d_hr, C, d_gr, d_br, d_z, d_gm, eps, d_yr, h_k, h_v, T, nullptr,
+                                                     nullptr, 0, d_qr);
+                if (!with_ab) {   // =2: the gates come from the side stream's gdn_ab_multi
+                    check(cudaMemcpy(d_gf, d_gr, gB, cudaMemcpyDeviceToDevice), "5bg");
+                    check(cudaMemcpy(d_bf, d_br, gB, cudaMemcpyDeviceToDevice), "5bb");
+                }
+                const bool launched = strata::kernels::gdn_pre_step_norm(
+                    d_sf, d_hist, d_qkv, d_cw, d_hf, C, eps, with_ab != 0, d_x, d_wa, d_wb, d_dt, d_sa, d_gf, d_bf, n_embd, d_z,
+                    d_gm, eps, d_yf, h_k, h_v, T, d_qf, nullptr);
+                check(cudaDeviceSynchronize(), "5b sync");
+                ++fp_n;
+                if (!launched) {
+                    std::printf("    *** gdn_pre_step_norm T=%d ab=%d refused the call ***\n", T, with_ab);
+                    ++fp_bad;
+                    continue;
+                }
+                const size_t hU = (size_t) T * C * 4, gU = (size_t) T * h_v * 4, yU = (size_t) T * vd * 4;
+                const auto hr = bytes_of(d_hr, hB), hf = bytes_of(d_hf, hB), gr = bytes_of(d_gr, gB), gf = bytes_of(d_gf, gB);
+                const auto br2 = bytes_of(d_br, gB), bf = bytes_of(d_bf, gB), yr = bytes_of(d_yr, yB), yf = bytes_of(d_yf, yB);
+                const auto qr = bytes_of(d_qr, qB), qf = bytes_of(d_qf, qB);
+                const auto sr = bytes_of(d_sr, st0.size() * 4), sf = bytes_of(d_sf, st0.size() * 4);
+                const auto hs = bytes_of(d_hist, hist.size() * 4);
+                const char* what = nullptr;
+                if (hr != hf) what = "h";
+                else if (gr != gf) what = "gate";
+                else if (br2 != bf) what = "beta";
+                else if (yr != yf) what = "y";
+                else if (qr != qf) what = "q8_1 image";
+                else if (sf != sr || std::memcmp(sf.data(), st0.data(), sf.size()) != 0) what = "state (written)";
+                else if (std::memcmp(hs.data(), hist.data(), hs.size()) != 0) what = "conv history (written)";
+                // the comparison is not vacuous: the rows [0, T) were written (no sentinel word left in them)
+                auto written = [](const std::vector<uint8_t>& b, size_t n) {
+                    for (size_t i = 0; i + 4 <= n; i += 4)
+                        if (b[i] == 0x5a && b[i + 1] == 0x5a && b[i + 2] == 0x5a && b[i + 3] == 0x5a) return false;
+                    return true;
+                };
+                if (what == nullptr && !(written(hf, hU) && written(gf, gU) && written(bf, gU) && written(yf, yU)))
+                    what = "rows left unwritten";
+                if (what != nullptr) {
+                    std::printf("    *** gdn_pre_step_norm T=%d ab=%d differs from the separate calls: %s ***\n", T, with_ab, what);
+                    ++fp_bad;
+                }
+            }
+            cudaFree(d_qkv); cudaFree(d_x); cudaFree(d_z);
+        }
+        cudaFree(d_wa); cudaFree(d_wb); cudaFree(d_dt); cudaFree(d_sa); cudaFree(d_gm); cudaFree(d_cw); cudaFree(d_hist);
+        cudaFree(d_sr); cudaFree(d_sf); cudaFree(d_hr); cudaFree(d_hf); cudaFree(d_gr); cudaFree(d_gf); cudaFree(d_br);
+        cudaFree(d_bf); cudaFree(d_yr); cudaFree(d_yf); cudaFree(d_qr); cudaFree(d_qf);
+        std::printf("  %-42s %s (%d cases)\n", "gdn_pre_step_norm T=1..8 == separate calls", fp_bad ? "*** NO ***" : "bitwise", fp_n);
+        bad += fp_bad;
+    }
+
     // ================= 6. the layer-batched commit (engine-latency), bitwise against the per-layer calls =================
     // gdn_commit_layers runs every layer's conv-history commit and state commit in one launch each; the per-layer loop
     // (gdn_conv_commit + gdn_step_norm_multi with n_keep, no outputs) is the reference.  Several layers with their own

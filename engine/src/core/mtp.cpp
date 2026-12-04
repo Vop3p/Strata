@@ -1571,9 +1571,9 @@ static bool prefill_per_group_sync() {
     return v;
 }
 
-bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
+bool MtpDrafter::reserve_prefill(int64_t n, std::string& err, bool queued) {
     const OnDevice on_device(device_);
-    if (prefill_per_group_sync()) {
+    if (prefill_per_group_sync() && !queued) {
         for (int T = 1; T <= max_t_; ++T)
             if (!capture_prefill(T, err)) return false;
         return true;
@@ -1599,9 +1599,9 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
 }
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
-                         bool sync) {
+                         bool sync, bool queued) {
 #if defined(STRATA_GPU_METAL)
-    (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
+    (void) R_rows; (void) sync; (void) queued;   // the rows are the decode window's own (the Metal drafter reads them in place)
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
@@ -1619,7 +1619,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     // in hipGraphLaunch or the final sync until the watchdog ends the engine.  R9700, full IQ3_XXS, --kv-resident
     // 32768, mixed load (chats, 32K and 7K prompts, deep follow-ups): E-4 hung in the first round on 2 of 2 tries,
     // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
-    const bool per_group_sync = prefill_per_group_sync();
+    // [claude] `queued` (STRATA_MTP_PREFILL_TAIL): this call only takes E-4 (the same graph, record_forward(T, -1), on the
+    // same inputs: the old loop's mapped-copy kernels and E-4's device copies put the same values in tok_ / step_ / pos_)
+    const bool per_group_sync = prefill_per_group_sync() && !queued;
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync && n > 0) {
         if (pf_cap_ < n * per_row) {

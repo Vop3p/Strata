@@ -870,6 +870,90 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// ---- STRATA_EXP_MODE=9 / STRATA_EXP_TABLE=2,3 (opt-in): the RDNA2 exact primitives of mode 9, ported from
+// unixyo/strata-rdna2-gfx1030-recipe d63a33b (MIT, patches/v2/0001, iq_kernels.cu).  Mode 9 is mode 8's kernels
+// (native_gu_fused_kernel / native_down_lds_kernel) with these in place of the shuffles / sign masks / byte_perm:
+// - exp_dpp_sum32 / exp_dpp_max32: the same descending xor butterfly (16, 8, 4, 2, 1) as warp_sum, each step
+//   `own OP partner` with the operands in the same order - xor 16 by v_permlanex16 (identity lane select = lane ^ 16
+//   in wave32), xor 2 / xor 1 by DPP quad_perm [2,3,0,1] / [1,0,3,2]: the same bits, two ds_bpermute trips fewer.
+// - exp_iq_sign_negate: a sign nibble applied to 4 grid bytes in 3 ops ((g ^ 0xff..) + 1 per masked byte; no carry
+//   crosses a byte because no IQ2/IQ3 grid byte is 0), the same integers as the __vsub4 / nib_mask forms.
+// - exp_q2_0_unpack4: one Q2_0 byte (4 crumbs) to 4 int8 (crumb - 1) with one v_perm_b32: vec_dot_q2_0_q8_1's bytes.
+// The DPP / permlanex16 builtins are gfx10+ wave32 only: every other target (CUDA, gfx906, gfx9 wave64, the host pass)
+// gets the plain shuffle forms, which are warp_sum's code, so mode 9 still builds and stays bitwise there.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+#define STRATA_EXP_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
+__device__ __forceinline__ float exp_dpp_sum32(float v) {
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += STRATA_EXP_DPP(v, 0x4E);
+    v += STRATA_EXP_DPP(v, 0xB1);
+    return v;
+}
+__device__ __forceinline__ float exp_dpp_max32(float v) {
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false)));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = fmaxf(v, STRATA_EXP_DPP(v, 0x4E));
+    v = fmaxf(v, STRATA_EXP_DPP(v, 0xB1));
+    return v;
+}
+__device__ __forceinline__ uint32_t exp_q2_0_unpack4(uint32_t b) {
+    const uint32_t e = ((b & 0x33u) * 0x1001u) & 0x00030003u;          // crumbs 0, 2 -> bytes 0, 2
+    const uint32_t o = (((b >> 2) & 0x33u) * 0x1001u) & 0x00030003u;   // crumbs 1, 3 -> bytes 0, 2 (then << 8)
+    return __builtin_amdgcn_perm(0u, 0x020100FFu, e | (o << 8));       // byte c -> {0xff, 0, 1, 2}[c]
+}
+#else
+__device__ __forceinline__ float exp_dpp_sum32(float v) { return warp_sum(v); }
+__device__ __forceinline__ float exp_dpp_max32(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ uint32_t exp_q2_0_unpack4(uint32_t b) {
+    const uint32_t b0 = (uint32_t) (uint8_t) ((int) (b & 3u) - 1);
+    const uint32_t b1 = (uint32_t) (uint8_t) ((int) ((b >> 2) & 3u) - 1);
+    const uint32_t b2 = (uint32_t) (uint8_t) ((int) ((b >> 4) & 3u) - 1);
+    const uint32_t b3 = (uint32_t) (uint8_t) ((int) ((b >> 6) & 3u) - 1);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+#endif
+// 3-op exact bytewise negation of the grid bytes whose sign bit (s4 bits 0-3 -> bytes 0-3) is set; valid because no
+// byte of iq2xxs / iq2xs / iq2s / iq3xxs / iq3s_grid is 0 (the recipe checked all five codebooks: min byte >= 1).
+__device__ __forceinline__ int exp_iq_sign_negate(uint32_t grid, uint32_t s4) {
+    const uint32_t t = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    return (int) ((grid ^ (t * 0xFFu)) + t);
+}
+// The 8 signs of a 7-bit ksigns field: bit 7 = parity of the 7 (unpack_ksigns' byte, not replicated).
+__device__ __forceinline__ uint32_t exp_ksign_byte(uint32_t v) {
+    const uint32_t u = v & 0x7Fu;
+    return u | ((__popc(u) & 1u) << 7);
+}
+// Mode 9's Q2_0 dot: vec_dot_q2_0_q8_1 with the crumbs unpacked by exp_q2_0_unpack4 - the same bytes, the same
+// dp4a chain in the same order, the same float expression.
+__device__ __forceinline__ float vec_dot_q2_0_q8_1_exp9(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                        const int& kbx, const int& iqs) {
+    const block_q2_0* bq2_0 = (const block_q2_0*) vbq + kbx;
+    const float d2 = bq2_0->d;
+    const int16_t* qs = (const int16_t*) bq2_0->qs + iqs * 4;
+    const block_q8_1* bq8_1_chunk = bq8_1 + iqs;
+    const uint32_t q01 = (uint32_t) get_int_b2(qs, 0), q23 = (uint32_t) get_int_b2(qs, 1);
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t q = (j < 2 ? q01 : q23) >> (16 * (j & 1));   // qs[j]'s 16 bits in the low half
+        const int u = get_int_b4(bq8_1_chunk->qs, j * 2 + 0);
+        const int v = get_int_b4(bq8_1_chunk->qs, j * 2 + 1);
+        const int qx = (int) exp_q2_0_unpack4(q & 0xFFu);
+        const int qy = (int) exp_q2_0_unpack4((q >> 8) & 0xFFu);
+        sumi = ggml_cuda_dp4a(u, qx, sumi);
+        sumi = ggml_cuda_dp4a(v, qy, sumi);
+    }
+    const float d8 = __low2float(bq8_1_chunk->ds);
+    return d2 * d8 * sumi;
+}
+
 // One row against one q8_1 activation, the whole warp: call k = (block, part) is lane-strided.
 template<int TY>
 __device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
@@ -5792,7 +5876,11 @@ template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
         int& acc = l0 < 4 ? sumi0 : sumi1;
-        if constexpr (SG == 1) {
+        if constexpr (SG == 2) {   // mode 9: exp_iq_sign_negate, the same integers as SG 0 / 1
+            const uint32_t s8 = signs_packed_8[l0 / 2];
+            acc = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos[0], s8 & 0xFu), u0, acc);
+            acc = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos[1], s8 >> 4), u1, acc);
+        } else if constexpr (SG == 1) {
             const int m0 = nib_mask(signs_packed_8[l0 / 2]), m1 = nib_mask(signs_packed_8[l0 / 2] >> 4);
             acc = ggml_cuda_dp4a(grid_pos[0] ^ m0, u0, acc);
             acc = ggml_cuda_dp4a(grid_pos[1] ^ m1, u1, acc);
@@ -5823,7 +5911,11 @@ template<int SG> struct DotG<18, SG> { __device__ static __forceinline__ float f
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
-        if constexpr (SG == 1) {
+        if constexpr (SG == 2) {   // mode 9: exp_iq_sign_negate, the same integers as SG 0 / 1
+            const uint32_t sb = exp_ksign_byte(aux32 >> (7 * l0 / 2));
+            sumi = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos.x, sb & 0xFu), u0, sumi);
+            sumi = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos.y, sb >> 4), u1, sumi);
+        } else if constexpr (SG == 1) {
             const int m0 = nib_mask(signs), m1 = nib_mask(signs >> 4);
             sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
             sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
@@ -5857,7 +5949,11 @@ template<int SG> struct DotG<21, SG> { __device__ static __forceinline__ float f
                                         grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
-        if constexpr (SG == 1) {
+        if constexpr (SG == 2) {   // mode 9: exp_iq_sign_negate, the same integers as SG 0 / 1
+            const uint32_t s8 = signs_packed_8[l0 / 2];
+            sumi = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos.x, s8 & 0xFu), u0, sumi);
+            sumi = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos.y, s8 >> 4), u1, sumi);
+        } else if constexpr (SG == 1) {
             const int m0 = nib_mask(signs_packed_8[l0 / 2]), m1 = nib_mask(signs_packed_8[l0 / 2] >> 4);
             sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
             sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
@@ -5889,7 +5985,11 @@ template<int SG> struct DotG<16, SG> { __device__ static __forceinline__ float f
         const uint2 grid_pos = *(const uint2*) (grid + aux8[k0 / 2]);
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, k0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, k0 + 1);
-        if constexpr (SG == 1) {
+        if constexpr (SG == 2) {   // mode 9: exp_iq_sign_negate, the same integers as SG 0 / 1
+            const uint32_t sb = exp_ksign_byte(aux32 >> (7 * k0 / 2));
+            sumi = ggml_cuda_dp4a(exp_iq_sign_negate(grid_pos.x, sb & 0xFu), u0, sumi);
+            sumi = ggml_cuda_dp4a(exp_iq_sign_negate(grid_pos.y, sb >> 4), u1, sumi);
+        } else if constexpr (SG == 1) {
             const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7F, sg = v | ((__popc(v) & 1) << 7);
             const int m0 = nib_mask(sg), m1 = nib_mask(sg >> 4);
             sumi = ggml_cuda_dp4a((int) grid_pos.x ^ m0, u0, sumi);
@@ -6010,7 +6110,8 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD>
+// RDNA2 = true (mode 9, opt-in): the warp sums by exp_dpp_sum32 and Q2_0's crumbs by exp_q2_0_unpack4 - the same bits.
+template<int TD, bool RDNA2 = false>
 __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -6051,15 +6152,28 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                        const float a = F::dot(w0, xk, kbx, iqs);
-                        const float b = F::dot(w1, xk, kbx, iqs);
+                        float a, b;
+                        if constexpr (RDNA2 && TD == 42) {
+                            a = vec_dot_q2_0_q8_1_exp9(w0, xk, kbx, iqs);
+                            b = vec_dot_q2_0_q8_1_exp9(w1, xk, kbx, iqs);
+                        } else {
+                            a = F::dot(w0, xk, kbx, iqs);
+                            b = F::dot(w1, xk, kbx, iqs);
+                        }
                         s0[j] += a;
                         s1[j] += b;
                     }
                 }
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) {
-                    const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                    float a, b;
+                    if constexpr (RDNA2) {
+                        a = exp_dpp_sum32(s0[j]);
+                        b = exp_dpp_sum32(s1[j]);
+                    } else {
+                        a = warp_sum(s0[j]);
+                        b = warp_sum(s1[j]);
+                    }
                     if (lane == 0) {
                         out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
                         if (two) out[(size_t) ent_dst[c0 + j] * L.n_embd + r1] = b;
@@ -6080,7 +6194,9 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 // [r0, r0 + 32): gate rows r0.. and up rows r0.. (64 weight rows, the same per-(row, entry) sums as mode 7), so
 // one 32-lane warp per entry holds exactly one q8_1 block of h and runs quantize_q8_1_kernel's own code on it -
 // bitwise the separate kernels' hq, two launches fewer per call.
-template<int TG>
+// RDNA2 = true (mode 9, opt-in): DotG<TG, 2> (exp_iq_sign_negate) and the warp reductions by exp_dpp_sum32 /
+// exp_dpp_max32 - the same integers and the same float operations in the same order: bitwise mode 8's hq.
+template<int TG, bool RDNA2 = false>
 __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -6127,15 +6243,22 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                        const float a = DotG<TG, 1>::f(w0, xk, kbx, iqs, sgrid);
-                        const float b = DotG<TG, 1>::f(w1, xk, kbx, iqs, sgrid);
+                        const float a = DotG<TG, RDNA2 ? 2 : 1>::f(w0, xk, kbx, iqs, sgrid);
+                        const float b = DotG<TG, RDNA2 ? 2 : 1>::f(w1, xk, kbx, iqs, sgrid);
                         s0[j] += a;
                         s1[j] += b;
                     }
                 }
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) {
-                    const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                    float a, b;
+                    if constexpr (RDNA2) {
+                        a = exp_dpp_sum32(s0[j]);
+                        b = exp_dpp_sum32(s1[j]);
+                    } else {
+                        a = warp_sum(s0[j]);
+                        b = warp_sum(s1[j]);
+                    }
                     if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                 }
             };
@@ -6151,10 +6274,15 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
             const float gg = res[warp][lane], uu = res[warp][32 + lane];
             const float xi = (gg / (1.0f + __expf(-gg))) * uu;
             float amax = fabsf(xi), sum = xi;
+            if constexpr (RDNA2) {   // the same butterfly per value; amax and sum never mix, so the order between them is free
+                amax = exp_dpp_max32(amax);
+                sum = exp_dpp_sum32(sum);
+            } else {
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
                 sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            }
             }
             const float d = q8_1_finite(amax / 127.0f);   // #606, as q8_1_store: finite blocks bit for bit
             const int8_t q = q8_1_quant(xi, d, amax);
@@ -6229,6 +6357,25 @@ int exp_mode() {
 }
 #endif
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
+#if STRATA_EXP_LAYOUTS
+// Mode 9 (the RDNA2 recipe's exact kernels): one stderr line the first time a mode-9 kernel is launched.
+static void exp9_announce() {
+    static const bool said = [] {
+        const char* t = std::getenv("STRATA_EXP_TABLE");
+        if (g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr && t != nullptr && t[0] == '3')
+            std::fprintf(stderr, "strata: STRATA_EXP_TABLE=3: mode-8 formats and the Q2_0 down projection use the RDNA2 "
+                                 "exact mode 9 (DPP / 3-op sign / v_perm)\n");
+        else if (g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr && t != nullptr && t[0] == '4')
+            std::fprintf(stderr, "strata: STRATA_EXP_TABLE=4: gate/up IQ2_S / IQ3_S / IQ3_XXS use the RDNA2 exact mode 9 (DPP / 3-op sign / v_perm)\n");
+        else if (g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr && t != nullptr && t[0] == '2')
+            std::fprintf(stderr, "strata: STRATA_EXP_TABLE=2: mode-8 formats use the RDNA2 exact mode 9 (DPP / 3-op sign / v_perm)\n");
+        else
+            std::fprintf(stderr, "strata: STRATA_EXP_MODE=9: mode 8's kernels with the RDNA2 exact primitives (DPP / 3-op sign / v_perm)\n");
+        return true;
+    }();
+    (void) said;
+}
+#endif
 #if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
 // The down projection's mode on Turing's default: mode 4 is slower than the CUDA layout once groups have 3+ entries
 // (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
@@ -6608,7 +6755,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
 #if defined(STRATA_HIP_GFX906)
-    const int em0 = exp_mode();
+    const int em0_m = exp_mode();
+    const bool exp9 = em0_m == 9;   // STRATA_EXP_MODE=9: mode 8's kernels, RDNA2 = true (here the shuffle fallbacks)
+    const int em0 = exp9 ? 8 : em0_m;
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
@@ -6617,10 +6766,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // gate/up IQ2_S / IQ3_S mode 8 (G 20 x T 1: 58.2 -> 46.5 / 55.5 -> 45.9 us; G 10 x T 2 -35.2 / 33.3 vs 38.4 / 36.4),
     // the down projection Q2_0 mode 4 (42.3 -> 26.9 us), every other format the card's default.  All bitwise equal to
     // mode 0 (native_expert_bench).  A strided call (above) and an explicit STRATA_EXP_MODE keep their layout.
-    static const bool exp_table = [] { const char* v = std::getenv("STRATA_EXP_TABLE"); return v != nullptr && v[0] == '1' &&
-                                                                     std::getenv("STRATA_EXP_MODE") == nullptr; }();
-    const bool tabled = exp_table && g_exp_mode < 0 && em0_all == 0 && !(grid_groups > 0 && grid_groups < cap_groups);
-    const int em0 = tabled && (L.gu_type == 22 || L.gu_type == 21) ? 8 : em0_all;
+    // STRATA_EXP_TABLE=2 (opt-in, the RDNA2 recipe's mode 9): table 1, but the formats it gives mode 8 (gate/up IQ2_S /
+    // IQ3_S) run mode 8's kernels with RDNA2 = true (DPP reductions, 3-op sign negation); =3: also the down projection
+    // Q2_0 takes mode 9 (native_down_lds_kernel<42, true>: v_perm crumbs + DPP) instead of table 1's mode 4.
+    // STRATA_EXP_MODE=9 (or native_expert_set_mode(9), the bench): mode 8 with RDNA2 = true for every format it covers.
+    static const int exp_table = [] {
+        const char* v = std::getenv("STRATA_EXP_TABLE");
+        if (v == nullptr || std::getenv("STRATA_EXP_MODE") != nullptr) return 0;
+        return v[0] == '1' ? 1 : v[0] == '2' ? 2 : v[0] == '3' ? 3 : v[0] == '4' ? 4 : 0;
+    }();
+    // [claude] E980 STRATA_EXP_TABLE=4: table 2 plus gate/up IQ3_XXS on mode 9 (it was the card's default, mode 0): G 64 x T 2
+    // 153.7 -> 125.6 us, G 20 x T 1 51.0 -> 40.5, G 10 x T 2 34.7 -> 29.3, bitwise equal; the down projections stay as in table 1
+    // (IQ4_NL is slower on mode 9: 126 -> 146 us at G 64; Q2_0 depends on G: -16% at G 64, +12% at G 20)
+    const bool tabled = exp_table != 0 && g_exp_mode < 0 && em0_all == 0 && !(grid_groups > 0 && grid_groups < cap_groups);
+    const int em0_m = tabled && (L.gu_type == 22 || L.gu_type == 21 || (exp_table == 4 && L.gu_type == 18)) ? 8 : em0_all;
+    const bool exp9 = em0_m == 9 || (tabled && exp_table >= 2 && em0_m == 8);
+    const int em0 = em0_m == 9 ? 8 : em0_m;
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
@@ -6629,6 +6790,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        if (exp9) {
+            exp9_announce();
+            switch (L.gu_type) {
+                case 16: native_gu_fused_kernel<16, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 18: native_gu_fused_kernel<18, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 21: native_gu_fused_kernel<21, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 23: native_gu_fused_kernel<23, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                default: native_gu_fused_kernel<22, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            }
+        } else
         switch (L.gu_type) {
             case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 18: native_gu_fused_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -6751,8 +6922,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #if STRATA_EXP_LAYOUTS
 #if !defined(STRATA_HIP_GFX906)
-    const int em0d = tabled ? (L.d_type == 42 ? 4 : 0) : sm75_down_em(em0, cap_groups);   // E698 table: the down mode per format
+    // table 3: Q2_0 down takes mode 9 (mode 8's LDS down kernel, RDNA2 = true); tables 1 / 2 keep mode 4 there
+    const bool exp9d = tabled ? (exp_table == 3 && L.d_type == 42) : exp9;
+    const int em0d = tabled ? (L.d_type == 42 ? (exp9d ? 8 : 4) : 0) : sm75_down_em(em0, cap_groups);   // E698 table: the down mode per format
 #else
+    const bool exp9d = exp9;
     const int em0d = sm75_down_em(em0, cap_groups);
 #endif
     int dev_d = 0;
@@ -6762,6 +6936,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        if (exp9d) {
+            exp9_announce();
+            if (L.d_type == 20) native_down_lds_kernel<20, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else native_down_lds_kernel<42, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else
         if (L.d_type == 20) native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_lds_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         check("native_expert_grouped/down");

@@ -115,15 +115,19 @@ public:
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.  `sync` false: returns without waiting
     /// for the drafter's stream (the caller orders on it: `stream()`).
+    /// [claude] `queued` (STRATA_MTP_PREFILL_TAIL): this call takes the E-4 path (records uploaded once, every group only
+    /// queued) whatever STRATA_MTP_PREFILL_SYNC says, so `sync` false really returns before the groups run.
     bool prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
-                 bool sync = true);
+                 bool sync = true, bool queued = false);
     /// --pipeline-windows: capture the prefill graphs and size its input records for windows of up to max_t rows now,
     /// so a later prefill(sync = false) of a window neither captures nor allocates (both wait for the device).
     bool prepare_prefill(std::string& err);
     /// A prompt read beside running batch windows (STRATA_PIPED_CONCURRENT): the prompt pass's graphs captured and its
     /// input records sized for chunks of up to n rows now, with nothing in flight.  On the read's thread a capture or
     /// a free waits for the device, whose windows wait for the main thread's doorbell service (#31).
-    bool reserve_prefill(int64_t n, std::string& err);
+    /// [claude] `queued`: the E-4 path's graphs, records and pinned upload slots for n rows (STRATA_MTP_PREFILL_TAIL),
+    /// whatever STRATA_MTP_PREFILL_SYNC says.
+    bool reserve_prefill(int64_t n, std::string& err, bool queued = false);
     cudaStream_t stream() const { return cs_; }
 
     /// Successful producer result, including a generated row that failed admission.

@@ -65,6 +65,19 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+/// [claude] STRATA_GDN_FUSE_PRE (opt-in): gdn_conv_l2_multi(history, qkv, conv_w, h, conv_channels, 2 h_k, l2_eps, n_tok,
+/// t_begin 0, commit false) - and with `with_ab` gdn_ab_multi(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v,
+/// n_tok) - followed by gdn_step_norm_multi(state, h, ..., n_tok, n_keep nullptr, t_out_begin 0, xq_out), in ONE launch:
+/// each recurrence block computes the conv (and a/b) of its own head.  Bitwise the separate calls, h / gate / beta
+/// included (gdn_parity section 5b).  Returns false, launching nothing, outside that call (n_tok > kVerifyNarrowT, no q8_1
+/// destination, another geometry, STRATA_GDN_SPLIT=1): the caller then makes the separate calls.
+bool gdn_pre_step_norm(float* state, const float* history, const float* qkv, const float* conv_w, float* h,
+                       int conv_channels, float l2_eps, bool with_ab, const float* x, const uint16_t* w_alpha,
+                       const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
+                       const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq_out,
+                       void* stream);
+/// Whether gdn_pre_step_norm takes these shapes (its pointer checks aside): decide BEFORE skipping the separate calls.
+bool gdn_pre_step_norm_usable(int conv_channels, int h_k, int h_v, int n_tok, bool with_ab, int n_embd);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
@@ -120,6 +133,10 @@ void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned 
 /// into *t_out (either may be null): the verify window's PCIe-share balance, at no extra launch.
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
                           void* stream);
+/// [claude] E990 STRATA_STAGE_STAMPS: wait_copy_i32_from_mapped, also writing the GPU's clock (gpu_stamp's ns) as the
+/// kernel starts into *t_in and as its wait ends into *t_out (either may be null)
+void wait_copy_i32_from_mapped_stamped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
+                                       unsigned long long* t_in, unsigned long long* t_out, void* stream);
 /// the GPU's %globaltimer (ns) into buf[i] (a one-thread kernel: the verify window's stage profiler).  Inside a PDL
 /// stretch (pdl.hpp) the stamp passes the early launch on, so a profiled window keeps the chain it measures.
 void gpu_stamp(unsigned long long* buf, int i, void* stream);

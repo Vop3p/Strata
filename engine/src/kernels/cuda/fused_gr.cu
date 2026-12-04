@@ -3650,54 +3650,59 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     {
         const int d0 = b * UPC;
         const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
-        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * 20;
+        // A thread pair splits the hc_lr row in halves of HH values: Flash-Next (hc_lr 320) 160, q4_lite (hc_lr 256) 128
+        // (this read assumed 160 before and ran past the row on q4_lite).  All counts below follow HH; Flash-Next keeps
+        // its old values (20 bf16 chunks five a batch, ten int8 uint4 loads, five 32-value scale groups).
+        constexpr int HH = LR / 2, UPH = HH / 8, UPB = UPH % 5 == 0 ? 5 : 4, Q4N = HH / 16, QG = HH / 32;
+        static_assert(HH % 32 == 0 && UPH % UPB == 0, "persistent hc read: hc_lr must split into halves of 32-value groups");
+        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * UPH;
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;
-        if constexpr (Q8 == 2) {   // E708: the thread's 160 int8 codes = five 32-value groups, one fp16 scale each
-            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * 160);
-            uint4 w[10];
+        if constexpr (Q8 == 2) {   // E708: the thread's HH int8 codes = QG 32-value groups, one fp16 scale each
+            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * HH);
+            uint4 w[Q4N];
 #pragma unroll
-            for (int q = 0; q < 10; ++q) w[q] = __ldg(q4 + q);
-            const uint16_t* sh = f.suh + (size_t) ui * (LR / 32) + uh * 5;
+            for (int q = 0; q < Q4N; ++q) w[q] = __ldg(q4 + q);
+            const uint16_t* sh = f.suh + (size_t) ui * (LR / 32) + uh * QG;
 #pragma unroll
-            for (int gq = 0; gq < 5; ++gq) {
+            for (int gq = 0; gq < QG; ++gq) {
                 const float sc = h2f_bits(__ldg(sh + gq));
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    const float* lk = &lo[k][uh * 160] + gq * 32;
+                    const float* lk = &lo[k][uh * HH] + gq * 32;
                     const float s = (dot8q(w[2 * gq].x, w[2 * gq].y, lk) + dot8q(w[2 * gq].z, w[2 * gq].w, lk + 8)) +
                                     (dot8q(w[2 * gq + 1].x, w[2 * gq + 1].y, lk + 16) + dot8q(w[2 * gq + 1].z, w[2 * gq + 1].w, lk + 24));
                     v[k] = fmaf(s, sc, v[k]);
                 }
             }
-        } else if constexpr (Q8 == 1) {   // E693: the thread's 160 int8 codes in ten uint4 loads, one scale a row
-            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * 160);
-            uint4 w[10];
+        } else if constexpr (Q8 == 1) {   // E693: the thread's HH int8 codes in Q4N uint4 loads, one scale a row
+            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * HH);
+            uint4 w[Q4N];
 #pragma unroll
-            for (int q = 0; q < 10; ++q) w[q] = __ldg(q4 + q);
+            for (int q = 0; q < Q4N; ++q) w[q] = __ldg(q4 + q);
 #pragma unroll
-            for (int q = 0; q < 10; ++q)
+            for (int q = 0; q < Q4N; ++q)
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    v[k] += dot8q(w[q].x, w[q].y, &lo[k][uh * 160] + q * 16);
-                    v[k] += dot8q(w[q].z, w[q].w, &lo[k][uh * 160] + q * 16 + 8);
+                    v[k] += dot8q(w[q].x, w[q].y, &lo[k][uh * HH] + q * 16);
+                    v[k] += dot8q(w[q].z, w[q].w, &lo[k][uh * HH] + q * 16 + 8);
                 }
             const float sc = __ldg(f.su + ui);
 #pragma unroll
             for (int k = 0; k < T; ++k) v[k] *= sc;
         } else
 #pragma unroll 1
-        for (int j0 = 0; j0 < 20; j0 += 5) {   // five chunks a batch (all twenty at once costs registers)
-            uint4 w[5];
+        for (int j0 = 0; j0 < UPH; j0 += UPB) {   // UPB chunks a batch (all of them at once costs registers)
+            uint4 w[UPB];
 #pragma unroll
-            for (int q = 0; q < 5; ++q) w[q] = __ldg(w4u + j0 + q);
+            for (int q = 0; q < UPB; ++q) w[q] = __ldg(w4u + j0 + q);
 #pragma unroll
-            for (int q = 0; q < 5; ++q)
+            for (int q = 0; q < UPB; ++q)
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
-                    else v[k] += dot8(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
+                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * HH] + (j0 + q) * 8);
+                    else v[k] += dot8(w[q], &lo[k][uh * HH] + (j0 + q) * 8);
                 }
         }
         float acc[T];
@@ -4007,8 +4012,8 @@ void fused_gr_persist_init() {
         return;
     }
     if (max_t == 0) {
-        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: 80 blocks are not resident at once on %d "
-                             "multiprocessors (the check timed out)\n", dev, mp);
+        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: %d blocks are not resident at once on %d "
+                             "multiprocessors (the check timed out)\n", dev, hcp::NB, mp);
         return;
     }
     st.max_t = max_t;
@@ -4020,8 +4025,8 @@ void fused_gr_persist_init() {
                      hcp::q8_mode() == 2 ? " on Q8_0's grid, an fp16 scale per 32 values" : ", an fp32 scale per 128 columns / up row",
                      worst_q8);
     std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1: the verifier's hyper-connection read runs as one "
-                         "persistent kernel (80 blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
-                         "the check; checked against the default read, max relative difference %.2g)\n", dev, mp, max_t,
+                         "persistent kernel (%d blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
+                         "the check; checked against the default read, max relative difference %.2g)\n", dev, hcp::NB, mp, max_t,
                  timeouts, worst);
 }
 

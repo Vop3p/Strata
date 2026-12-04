@@ -6522,9 +6522,20 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
     return hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
 }
 
+// STRATA_I8_Q4K_DOWN=1 (opt-in, AiBox E1007): Q4_K as the down format on the int8 kernels (Qwen4-35B-A3B UD-IQ4_XS: IQ4_XS gate/up + Q4_K down).  The decode is
+// gate/up's Q4_K one (load/decode share T == 12 with Q5_K); without the switch a Q4_K-down layer keeps the FP16 path as before.
+bool i8_q4k_down_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_I8_Q4K_DOWN");
+        const bool b = v != nullptr && v[0] == '1';
+        if (b) std::fprintf(stderr, "native_expert_i8: STRATA_I8_Q4K_DOWN=1: Q4_K down layers take the int8 kernels (H as q8_1, not the FP16 path)\n");
+        return b;
+    }();
+    return on;
+}
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
-    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
-           L.n_ff % 128 == 0 && ((L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
+    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || i8_q4k_down_on()) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+           L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
 }
 
@@ -6620,6 +6631,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);
     else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
     else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);
+    else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);   // STRATA_I8_Q4K_DOWN=1 (native_expert_i8_supported)
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
 }

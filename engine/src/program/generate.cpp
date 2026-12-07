@@ -21251,7 +21251,26 @@ int main(int argc, char** argv) {
                                        : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small)
                                                                                      : want_full;
                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
-                const int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                // [claude] E1050 STRATA_CONC_READ_CHUNK=N (opt-in): a read that starts while slots decode lends only an N-token
+                // chunk's buffers.  The loan takes the top of the expert cache, and the decoding slots' windows compute every lent
+                // expert on the CPU (doorbell graph) until the refill: on 2x RX 6900 XT a 16384 loan took 3493 of CUDA1's 4352
+                // slots and the windows fell to ~10 a second (E1049).  A solo read (no slot decoding) and a planned segment read
+                // on (exact) keep their loan.  Unset or 0: nothing changes.
+                static const int64_t conc_read_chunk = [] {
+                    const char* v = std::getenv("STRATA_CONC_READ_CHUNK");
+                    return v != nullptr ? (int64_t) std::max(0LL, std::atoll(v)) : (int64_t) 0;
+                }();
+                if (conc_read_chunk > 0 && exact <= 0 && want > conc_read_chunk && batch_on()) {
+                    static int said = 0;
+                    if (said < 3) {
+                        ++said;
+                        std::fprintf(stderr, "strata serve: STRATA_CONC_READ_CHUNK=%lld: a read beside decoding slots lends a "
+                                             "%lld-token chunk's buffers (not %lld)\n", (long long) conc_read_chunk,
+                                     (long long) conc_read_chunk, (long long) want);
+                    }
+                    want = conc_read_chunk;
+                }
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;

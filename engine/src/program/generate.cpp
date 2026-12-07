@@ -10196,6 +10196,10 @@ int main(int argc, char** argv) {
                 if (on) strata::core::session_set_slot_gdn_elastic(false);
             }
         } slot_gdn_scope(slot_gdn_elastic);
+        // [claude] E1045 STRATA_SLOT_ROPE_SHARE=1 (opt-in): a resident slot session's primary QSA state borrows its
+        // stage's main session's RoPE table (same device, same max_cells), as STRATA_SLOT_LAZY's carved sessions already
+        // do, instead of holding its own copy of the constant (max_cells x n_rot/2 x 2 floats: 256 MiB per slot at 1M).
+        static const bool slot_rope_share = [] { const char* v = std::getenv("STRATA_SLOT_ROPE_SHARE"); return v != nullptr && v[0] == '1'; }();
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
@@ -10210,6 +10214,10 @@ int main(int argc, char** argv) {
                 slot_cfg.share_rope_from = main_k.qsa_states ? &main_k.qsa_states[main_k.qsa_primary()] : nullptr;
                 slot_cfg.borrow_scratch = true;
                 slot_cfg.scratch_owner = &main_k;
+                slot_cfg_ptr = &slot_cfg;
+            } else if (slot_rope_share && !slot_slim && g.n_qsa_layers() > 0 && main_k.qsa_states != nullptr) {
+                // [claude] E1045 STRATA_SLOT_ROPE_SHARE=1: only the RoPE table borrowed (upstream's share_rope_from path), no scratch borrow
+                slot_cfg.share_rope_from = &main_k.qsa_states[main_k.qsa_primary()];
                 slot_cfg_ptr = &slot_cfg;
             } else if (slot_slim) {
                 slot_cfg.share_rope_from = main_k.qsa_states ? &main_k.qsa_states[main_k.qsa_primary()] : nullptr;
@@ -10307,6 +10315,9 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (rope_k != nullptr)
+                std::fprintf(stderr, "strata generate: STRATA_SLOT_ROPE_SHARE=1: CUDA%d's slot sessions borrow its main "
+                                     "session's RoPE table\n", dev);
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;

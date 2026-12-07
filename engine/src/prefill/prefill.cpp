@@ -38,6 +38,9 @@
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/pinned_ring.hpp"
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#include <hip/hip_ext.h>   // [claude] E1049 hipExtStreamCreateWithCUMask
+#endif
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -9641,6 +9644,38 @@ bool Prefill::drain_pipeline(std::string& err) {
 
     return ok;
 }
+
+void* Prefill::make_cu_masked_stream(int device, int wgps, std::string& err) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (wgps <= 0) { err = "no WGPs asked for"; return nullptr; }
+    int prev = 0;
+    (void) hipGetDevice(&prev);
+    if (hipSetDevice(device) != hipSuccess) { err = "hipSetDevice"; return nullptr; }
+    std::vector<uint32_t> mask(4, 0u);
+    for (int c = 0; c < wgps && c < 128; ++c) mask[(size_t) (c / 32)] |= 1u << (c % 32);
+    hipStream_t s = nullptr;
+    const hipError_t e = hipExtStreamCreateWithCUMask(&s, (uint32_t) mask.size(), mask.data());
+    (void) hipSetDevice(prev);
+    if (e != hipSuccess) { err = std::string("hipExtStreamCreateWithCUMask: ") + hipGetErrorString(e); return nullptr; }
+    return (void*) s;
+#else
+    (void) device; (void) wgps;
+    err = "CU masks are a HIP feature";
+    return nullptr;
+#endif
+}
+
+void* Prefill::swap_compute_stream(void* stream) {
+    Impl& m = *impl_;
+    void* old = (void*) m.cs;
+    if (stream == nullptr || stream == old) return old;
+    if (m.cs) (void) cudaStreamSynchronize(m.cs);
+    m.cs = (cudaStream_t) stream;
+    m.gemm.set_stream(stream);
+    return old;
+}
+
+int Prefill::compute_device() const { return impl_->device; }
 
 bool Prefill::reserve_uploads(int64_t T) {
     bool ok = true;

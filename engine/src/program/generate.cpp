@@ -21897,6 +21897,46 @@ int main(int argc, char** argv) {
                             bell_waiting.store(false, std::memory_order_relaxed);
                         }
                     });
+                    // [claude] E1049 STRATA_CONC_READ_WGPS=N (opt-in, HIP): the read beside the decoding slots computes on the
+                    // first N WGPs of each card (one CU-masked stream per card, swapped in for each stage's prompt path), so
+                    // the windows' small kernels find WGPs of their own instead of queueing behind the read's GPU-filling ones
+                    // (E1048 4b on gfx1030: a chain of small kernels ran 58x its solo time beside a stream that fills the GPU,
+                    // at solo speed with that stream on 32 of 40 WGPs; stream priorities changed nothing).  The same kernels
+                    // and bytes; each path gets its own stream back (synchronized) on every way out.  Unset: nothing changes.
+                    static const int conc_wgps = [] {
+                        const char* v = std::getenv("STRATA_CONC_READ_WGPS");
+                        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+                    }();
+                    struct MaskedSwap {
+                        std::vector<std::pair<strata::prefill::Prefill*, void*>> back;
+                        ~MaskedSwap() {
+                            for (auto& b : back) (void) b.first->swap_compute_stream(b.second);
+                        }
+                    } masked_swap;
+                    if (conc_wgps > 0) {
+                        static std::map<int, void*> masked;   // per device, made once (on this thread, before the reader starts)
+                        static bool said = false;
+                        std::vector<strata::prefill::Prefill*> paths{&sp};
+                        for (auto& stp : stages) paths.push_back(&stp->sp);
+                        std::string devs, why;
+                        for (strata::prefill::Prefill* p : paths) {
+                            int d = p->compute_device();
+                            if (d < 0) cudaGetDevice(&d);
+                            auto it = masked.find(d);
+                            if (it == masked.end())
+                                it = masked.emplace(d, strata::prefill::Prefill::make_cu_masked_stream(d, conc_wgps, why)).first;
+                            if (it->second == nullptr) continue;
+                            masked_swap.back.emplace_back(p, p->swap_compute_stream(it->second));
+                            devs += (devs.empty() ? "CUDA" : ", CUDA") + std::to_string(d);
+                        }
+                        if (!said) {
+                            said = true;
+                            std::fprintf(stderr, "strata batch: STRATA_CONC_READ_WGPS=%d: a read beside decoding slots computes on "
+                                                 "the first %d WGPs of %s (CU-masked streams, %zu prompt paths)%s%s\n",
+                                         conc_wgps, conc_wgps, devs.empty() ? "no card" : devs.c_str(), masked_swap.back.size(),
+                                         why.empty() ? "" : "; not made: ", why.c_str());
+                        }
+                    }
                     for (int64_t q0 = a0; q0 < b0;) {
                         const auto tc = Clock::now();
                         const int64_t rows0 = pipe_rows;

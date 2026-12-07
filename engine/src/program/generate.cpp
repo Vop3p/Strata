@@ -8347,17 +8347,28 @@ int main(int argc, char** argv) {
             }
         }
         uint64_t bytes0 = 0;
+        // [claude] E1045 STRATA_SLOT_ROPE_SHARE=1 (opt-in): a resident slot session's primary QSA state borrows its
+        // stage's main session's RoPE table (same device, same max_cells), as STRATA_SLOT_LAZY's carved sessions already
+        // do, instead of holding its own copy of the constant (max_cells x n_rot/2 x 2 floats: 256 MiB per slot at 1M).
+        static const bool slot_rope_share = [] { const char* v = std::getenv("STRATA_SLOT_ROPE_SHARE"); return v != nullptr && v[0] == '1'; }();
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            strata::core::SessionState& main_k = k == 0 ? ss : stages[k - 1]->ss;
+            const strata::core::QsaState* rope_k =
+                slot_rope_share && g.n_qsa_layers() > 0 ? &main_k.qsa_states[main_k.qsa_primary()] : nullptr;
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, rope_k != nullptr);
             if (k == 0) bytes0 = bytes;
+            if (rope_k != nullptr)
+                std::fprintf(stderr, "strata generate: STRATA_SLOT_ROPE_SHARE=1: CUDA%d's slot sessions borrow its main "
+                                     "session's RoPE table\n", dev);
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess ||
+                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, true, rope_k) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;

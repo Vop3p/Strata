@@ -30,6 +30,8 @@
 #include <thread>
 #include <utility>
 #include <cstdio>
+#include <chrono>   // [claude] E1057
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -326,8 +328,15 @@ public:
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(parts) << 20);   // the payload and the files' own tables
         uint64_t serial = 0;
         std::filesystem::path f;
+        // [claude] E1057 STRATA_SPILL_TRACE: where put() spends its time (lock + reserve/drops, the files, the index)
+        using TrClock = std::chrono::steady_clock;
+        static const bool trace = [] { const char* v = std::getenv("STRATA_SPILL_TRACE"); return v != nullptr && v[0] == '1'; }();
+        const auto tp0 = TrClock::now();
+        size_t tr_drops = 0;
+        double tr_lock_ms = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            tr_lock_ms = std::chrono::duration<double, std::milli>(TrClock::now() - tp0).count();
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
@@ -336,10 +345,12 @@ public:
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
                     if (superseded_by(entries_[i], image)) victim = i;
                 drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                ++tr_drops;   // [claude] E1057
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
         }
+        const auto tp1 = TrClock::now();   // [claude] E1057: room reserved
         Entry e;
         e.serial = serial; e.file = f; e.parts = parts;
         bool ok = true;
@@ -356,9 +367,21 @@ public:
             e.live = stub(image.live);
             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         }
+        const auto tp2 = TrClock::now();   // [claude] E1057: files written
         std::lock_guard<std::mutex> lk(mu_);
+        const auto tp3 = TrClock::now();
         budget_.finish(need, ok ? written : 0);
-        if (ok && ns_.persistent() && !meta_write(f, e, id)) {
+        const bool meta_ok = !(ok && ns_.persistent()) || meta_write(f, e, id);
+        if (trace) {
+            auto ms = [](TrClock::time_point a, TrClock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            std::fprintf(stderr, "strata spilltrace: put serial %llu, %zu part%s, %.0f MiB, %zu tokens: total %.0f ms = lock %.0f + reserve %.0f "
+                                 "(%zu dropped) + files %.0f + relock %.0f + index %.0f%s\n",
+                         (unsigned long long) serial, parts, parts == 1 ? "" : "s", written / 1048576.0, image.live.ids.size(),
+                         ms(tp0, TrClock::now()), tr_lock_ms, ms(tp0, tp1) - tr_lock_ms, tr_drops, ms(tp1, tp2), ms(tp2, tp3),
+                         ms(tp3, TrClock::now()), ok ? "" : " (failed)");
+            std::fflush(stderr);
+        }
+        if (ok && ns_.persistent() && !meta_ok) {
             remove_files(e);
             budget_.drop(written);
             error = "the entry's index file could not be written";

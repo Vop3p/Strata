@@ -17,6 +17,13 @@
 #include <random>
 #include <string>
 #include <system_error>
+
+// [claude] E1057: STRATA_SPILL_TRACE=1 - one stderr line per session file written: where the time went (temp file, payload =
+// write syscalls + hash/copy, flush, publish).  Read-only timing; the default path is unchanged.
+static bool spill_trace_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_SPILL_TRACE"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -555,12 +562,16 @@ public:
         if (fault_) { f_.close(); return false; }
         const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
         std::memset(buf_.get() + used_, 0, padded - used_);
+        const auto t_io = std::chrono::steady_clock::now();   // [claude] E1057
         bool ok = f_.write_all(buf_.get(), padded);
+        io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io).count();
         if (ok && used_ && progress) (*progress)(total_, expected);   // the last, partial block
         ok = ok && (padded == used_ || f_.truncate(total_));
         if (ok && durable && phase) phase("flush", total_);
         if (ok && durable && flush_fault) { fail_with(flush_fault); ok = false; }
+        const auto t_sync = std::chrono::steady_clock::now();   // [claude] E1057
         ok = ok && (!durable || f_.sync());
+        sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sync).count();
         ok = f_.close() && ok;
         return ok;
     }
@@ -568,11 +579,15 @@ public:
     SessionPhase phase;
     uint64_t expected = 0;
     int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
+    double io_ms = 0, sync_ms = 0;   // [claude] E1057 STRATA_SPILL_TRACE: time inside write_all / the flush
 private:
     void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
     bool drain() {
         if (write_fault) { fail_with(write_fault); return false; }
-        if (!f_.write_all(buf_.get(), used_)) return false;
+        const auto t_io = std::chrono::steady_clock::now();   // [claude] E1057
+        const bool w_ok = f_.write_all(buf_.get(), used_);
+        io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io).count();
+        if (!w_ok) return false;
         used_ = 0;
         if (progress) (*progress)(total_, expected);
         return true;
@@ -1108,6 +1123,9 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
             return false;
         }
     }
+    using TraceClock = std::chrono::steady_clock;   // [claude] E1057
+    const auto tr0 = TraceClock::now();
+    auto tr_ms = [](TraceClock::time_point a, TraceClock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     Publisher pub;
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
@@ -1127,6 +1145,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     f.flush_fault = injected(fault, "file_flush");
     uint8_t h[kHeader];
     header_bytes(h, id, payload);
+    const auto tr1 = TraceClock::now();   // [claude] E1057: temporary file created
     bool ok = f.write(h, kHeader);
     SessionHasher hash(0);
     Out out;
@@ -1138,7 +1157,9 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         const uint64_t ph = hash.digest();
         ok = f.write(&ph, 8) && f.write(kEnd, 8);
     }
+    const auto tr2 = TraceClock::now();   // [claude] E1057: payload produced (the last partial block still buffered)
     ok = f.finish(opt.durable) && ok;
+    const auto tr3 = TraceClock::now();
     std::string why;
     if (!ok) {
         why = out.read_failed ? "K/V source read" + (out.read_error.empty() ? std::string() : ": " + out.read_error)
@@ -1149,6 +1170,16 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         if (pub.publish(why, opt.durable, st, fault)) {
             st.error = SessionError::none;
             bytes = (size_t) total;
+            if (spill_trace_on()) {   // [claude] E1057
+                const auto tr4 = TraceClock::now();
+                const double all = tr_ms(tr0, tr4);
+                std::fprintf(stderr, "strata spilltrace: file %s %.0f MiB in %.0f ms (%.0f MiB/s): temp %.0f ms, payload %.0f ms "
+                                     "(write syscalls %.0f ms, hash/copy %.0f ms), finish %.0f ms (fsync %.0f ms), publish %.0f ms\n",
+                             path.c_str(), total / 1048576.0, all, all > 0 ? total / 1048576.0 / (all / 1000.0) : 0.0,
+                             tr_ms(tr0, tr1), tr_ms(tr1, tr2), f.io_ms, tr_ms(tr1, tr2) - f.io_ms, tr_ms(tr2, tr3), f.sync_ms,
+                             tr_ms(tr3, tr4));
+                std::fflush(stderr);
+            }
             return true;
         }
     }

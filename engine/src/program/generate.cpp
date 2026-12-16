@@ -10149,9 +10149,16 @@ int main(int argc, char** argv) {
             int64_t need = 0;
             if (pv != nullptr) pad_cap = (int64_t) std::atoll(pv) * 1048576;
             else if (o.prefill_chunk > 0 && pf_borrow) {
+                // counted in slots as the loan is (cache_slots_for at the request): the chunk's bytes over the smallest profiled
+                // slot, plus the kept head, plus 5% (the request's tail and the slots' mixed sizes move the count; E1101: the bytes
+                // alone came out below the 4376 slots the 16K request asked of a 4352-slot cache)
                 need = (int64_t) strata::prefill::Prefill::bytes_needed(g, st.ss, o.prefill_chunk, true);
-                need += need / 50 + g_lend_keep * b;
-                pad_cap = need > used ? need - used + b : 0;
+                const int64_t small = strata::core::ExpertCache::slot_stride(*std::min_element(sized.begin(), sized.end()), slot_guard);
+                int64_t want_slots = (need + small - 1) / small;
+                want_slots += want_slots / 20 + g_lend_keep;
+                pad_cap = want_slots > (int64_t) sized.size() ? (want_slots - (int64_t) sized.size()) * b : 0;
+                std::fprintf(stderr, "strata generate: stage cache spare slots: CUDA%d rule: the largest chunk asks %lld slots, the cache has %zu\n",
+                             st.dev, (long long) want_slots, sized.size());
             }
             int64_t added = 0, n_add = 0;
             while (added + b <= pad_cap && used + b <= room) { sized.push_back(big); used += b; added += b; ++n_add; }

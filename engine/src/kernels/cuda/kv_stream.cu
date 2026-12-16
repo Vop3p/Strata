@@ -188,6 +188,18 @@ __global__ void reset_kernel(KvStreamMap m) {
     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
 }
 
+// [claude] E1095: a block maps to at most one slot and a slot to one block, so the threads touch disjoint entries
+__global__ void evict_range_kernel(KvStreamMap m, long long b0, long long b1) {
+    for (long long b = b0 + (long long) blockIdx.x * blockDim.x + threadIdx.x; b < b1; b += (long long) gridDim.x * blockDim.x) {
+        const int sl = m.page_table[b];
+        if (sl < 0) continue;
+        m.slot_block[sl] = -1;
+        m.slot_stamp[sl] = -1;
+        m.slot_ref[sl] = 0;
+        m.page_table[b] = -1;
+    }
+}
+
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
          i += (long long) gridDim.x * blockDim.x)
@@ -209,6 +221,15 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");
+}
+
+void kv_stream_evict_range(const KvStreamMap& m, int64_t b0, int64_t b1, void* stream) {
+    b0 = std::max<int64_t>(0, b0);
+    b1 = std::min<int64_t>(m.n_blocks, b1);
+    if (b1 <= b0) return;
+    const int grid = (int) std::min<int64_t>(128, (b1 - b0 + 255) / 256);
+    evict_range_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(m, (long long) b0, (long long) b1);
+    check("evict_range");
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,

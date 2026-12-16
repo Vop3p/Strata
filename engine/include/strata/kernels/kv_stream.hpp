@@ -82,6 +82,10 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
+/// [claude] E1095: blocks [b0, b1) evicted (their slots free, the rest of the map and the counters untouched): the next
+/// resolve that names one of them reads it from the host copy again.  For a writer that reached the host copy only.
+void kv_stream_evict_range(const KvStreamMap& m, int64_t b0, int64_t b1, void* stream);
+
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).

@@ -6791,7 +6791,14 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
 #endif
     if (tm == 5 && !h_ok) tm = 4;
-    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
+    // E1102 (upstream 066ec78ce's rdna23_t8, here its own opt-in): STRATA_I8_KQ_TILE8=1 lets Q4_K / Q5_K / Q6_K / Q5_1 take tile 8 too (default: tile 4, as before)
+    static const bool kq8 = i8_env_int("STRATA_I8_KQ_TILE8", 0) != 0;
+    const auto t8_ok = [&](int t) { return i8_tile8_type(t) || (kq8 && i8_tile8_kq_type(t)); };
+    if (kq8 && tm >= 8 && b_ok && t8_ok((int) L.gu_type) && t8_ok((int) L.d_type) && !(i8_tile8_type((int) L.gu_type) && i8_tile8_type((int) L.d_type))) {
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "native_expert_i8: STRATA_I8_KQ_TILE8=1: K-quant layers (first: gate/up type %d, down type %d) take tile 8\n", (int) L.gu_type, (int) L.d_type); }
+    }
+    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && t8_ok((int) L.gu_type) && t8_ok((int) L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
     const bool gg = vo.on && i8_gg_type(L.gu_type);

@@ -585,6 +585,73 @@ __device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq,
     const float d8_0 = __half2float(bq8_0->d), d8_1 = __low2float(bq8_1->ds);
     return d8_0 * d8_1 * ((float) sumi);
 }
+// Warp-uniform fast 32-bit load when 4B-aligned, 2B-safe fallback on 2-byte-shifted mixed blobs.
+__device__ __forceinline__ int ld_i32_b2_or_b4(const void* p, int i) {
+    return (((uintptr_t) p & 3u) == 0u) ? get_int_b4(p, i) : get_int_b2(p, i);
+}
+// Q2_K (ggml type 10, 84 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 4-bit scale & min).
+__device__ __forceinline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q2_K* b = (const block_q2_K*) vbq + kbx;
+    const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
+    const uint8_t* q = b->qs + 32 * n;
+    const int* u = (const int*) bq8_1[iqs].qs;
+    int sumi0 = 0, sumu0 = 0, sumi1 = 0, sumu1 = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int q0 = (ld_i32_b2_or_b4(q, k) >> shift) & 0x03030303;
+        const int q1 = (ld_i32_b2_or_b4(q, k + 4) >> shift) & 0x03030303;
+        sumi0 = ggml_cuda_dp4a(q0, u[k], sumi0);
+        sumu0 = ggml_cuda_dp4a(0x01010101, u[k], sumu0);
+        sumi1 = ggml_cuda_dp4a(q1, u[k + 4], sumi1);
+        sumu1 = ggml_cuda_dp4a(0x01010101, u[k + 4], sumu1);
+    }
+    const uint8_t sc0 = b->scales[2 * iqs + 0], sc1 = b->scales[2 * iqs + 1];
+    const int sumi = sumi0 * (int) (sc0 & 0x0F) + sumi1 * (int) (sc1 & 0x0F);
+    const int sumu = sumu0 * (int) (sc0 >> 4) + sumu1 * (int) (sc1 >> 4);
+    const float2 dm = __half22float2(b->dm);
+    const float d8 = __low2float(bq8_1[iqs].ds);
+    return d8 * (dm.x * (float) sumi - dm.y * (float) sumu);
+}
+// Q3_K (ggml type 11, 110 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 6-bit signed scales).
+__device__ __forceinline__ int q3_k_scale_at(const uint8_t* __restrict__ scales, int is) {
+    const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
+                   is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
+                   is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4)) :
+                             ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
+    return us - 32;
+}
+__device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q3_K* b = (const block_q3_K*) vbq + kbx;
+    const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
+    const uint8_t* q = b->qs + 32 * n;
+    const int* u = (const int*) bq8_1[iqs].qs;
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t ql0 = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
+        const uint32_t hm0 = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
+        const int w0 = __vsub4((int) (ql0 | (hm0 << 2)), 0x04040404);
+        sumi0 = ggml_cuda_dp4a(w0, u[k], sumi0);
+        const uint32_t ql1 = ((uint32_t) get_int_b2(q, k + 4) >> shift) & 0x03030303u;
+        const uint32_t hm1 = ((uint32_t) get_int_b2(b->hmask, k + 4) >> iqs) & 0x01010101u;
+        const int w1 = __vsub4((int) (ql1 | (hm1 << 2)), 0x04040404);
+        sumi1 = ggml_cuda_dp4a(w1, u[k + 4], sumi1);
+    }
+    const int s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
+    const int s1 = q3_k_scale_at(b->scales, 2 * iqs + 1);
+    return __half2float(b->d) * __low2float(bq8_1[iqs].ds) * (float) (sumi0 * s0 + sumi1 * s1);
+}
+// Unaligned-safe FP32 load for NVFP4 expert tail scales {s_gate, s_up, s_down, 0} on mixed (gu_type, d_type) blobs.
+__device__ __forceinline__ float ld_f32_u(const uint8_t* p) {
+    if (((uintptr_t) p & 3u) == 0u) return *(const float*) p;
+    const uint32_t v = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+    return __uint_as_float(v);
+}
+__device__ __forceinline__ float ld_tail_f32(const uint8_t* blob, size_t tail_off, int idx) {
+    return ld_f32_u(blob + tail_off + (size_t) idx * 4u);
+}
 // NVFP4 (ModelOpt): 64 values = 4 sub-blocks of 16, one UE4M3 scale each, E2M1 codes split-half like Q4_0.
 // kvalues_fp4 holds the E2M1 values doubled (0, 1, 2, 3, 4, 6, 8, 12), so the scale is halved here - exactly
 // ggml's ggml_cuda_ue4m3_to_fp32, decoded in software so the GPU and ggml-cpu agree bit for bit (NaN -> 0).
@@ -815,6 +882,10 @@ template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<10> { static constexpr int qk = 256, ipb = 8, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_K_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<11> { static constexpr int qk = 256, ipb = 8, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q3_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<12> { static constexpr int qk = 256, ipb = QI4_K / VDR_Q4_K, step = VDR_Q4_K;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<13> { static constexpr int qk = 256, ipb = QI5_K / VDR_Q5_K, step = VDR_Q5_K;
@@ -849,18 +920,18 @@ STRATA_TQP_FMT(149)
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
 #else
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
 #endif
 // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
-// Q4_K as well: heretic's down experts are Q4_K; without 12 here d_qk(12)=0 and STRATA_DOWN reaches its exit(1)
+// Q4_K / IQ3_XXS / IQ3_S / Q3_K / Q2_K as well: Unsloth UD-* and heretic down experts
 #ifdef STRATA_Q6K_EXPERTS
-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
 #else
-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
 #endif
-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
@@ -1523,6 +1594,105 @@ template<> inline constexpr bool kSplit<8> = true;
 template<> struct Split<12> : SplitK<12> {};
 template<> struct Split<13> : SplitK<13> {};
 template<> struct Split<8> : SplitK<8> {};
+template<> inline constexpr bool kSplit<10> = true;
+template<> struct Split<10> {   // Q2_K: exact same operations & order as vec_dot_q2_K_q8_1
+    struct W { int q[8]; int s0, s1, m0, m1; half2 dm; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q2_K* b = (const block_q2_K*) vbq + kbx;
+        const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
+        const uint8_t* q = b->qs + 32 * n;
+        W r;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) r.q[k] = (ld_i32_b2_or_b4(q, k) >> shift) & 0x03030303;
+        const uint8_t sc0 = b->scales[2 * iqs + 0], sc1 = b->scales[2 * iqs + 1];
+        r.s0 = (int) (sc0 & 0x0F); r.m0 = (int) (sc0 >> 4);
+        r.s1 = (int) (sc1 & 0x0F); r.m1 = (int) (sc1 >> 4);
+        r.dm = b->dm;
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int* u = (const int*) bq8_1[iqs].qs;
+        int sumi0 = 0, sumu0 = 0, sumi1 = 0, sumu1 = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            sumi0 = ggml_cuda_dp4a(r.q[k], u[k], sumi0);
+            sumu0 = ggml_cuda_dp4a(0x01010101, u[k], sumu0);
+            sumi1 = ggml_cuda_dp4a(r.q[k + 4], u[k + 4], sumi1);
+            sumu1 = ggml_cuda_dp4a(0x01010101, u[k + 4], sumu1);
+        }
+        const int sumi = sumi0 * r.s0 + sumi1 * r.s1;
+        const int sumu = sumu0 * r.m0 + sumu1 * r.m1;
+        const float2 dm = __half22float2(r.dm);
+        const float d8 = __low2float(bq8_1[iqs].ds);
+        return d8 * (dm.x * (float) sumi - dm.y * (float) sumu);
+    }
+};
+template<> inline constexpr bool kSplit<11> = true;
+template<> struct Split<11> {   // Q3_K: exact same operations & order as vec_dot_q3_K_q8_1
+    struct W { int w[8]; int s0, s1; float d; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q3_K* b = (const block_q3_K*) vbq + kbx;
+        const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
+        const uint8_t* q = b->qs + 32 * n;
+        W r;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t ql = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
+            const uint32_t hm = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
+            r.w[k] = __vsub4((int) (ql | (hm << 2)), 0x04040404);
+        }
+        r.s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
+        r.s1 = q3_k_scale_at(b->scales, 2 * iqs + 1);
+        r.d = __half2float(b->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int* u = (const int*) bq8_1[iqs].qs;
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            sumi0 = ggml_cuda_dp4a(r.w[k], u[k], sumi0);
+            sumi1 = ggml_cuda_dp4a(r.w[k + 4], u[k + 4], sumi1);
+        }
+        return r.d * __low2float(bq8_1[iqs].ds) * (float) (sumi0 * r.s0 + sumi1 * r.s1);
+    }
+};
+template<> inline constexpr bool kSplit<14> = true;
+template<> struct Split<14> {   // Q6_K: exact same operations & order as vec_dot_q6_K_q8_1
+    struct W { int vi[QR6_K]; int sc[QR6_K]; float d; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q6_K* bq6_K = (const block_q6_K*) vbq + kbx;
+        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+        const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+        const int vl = get_int_b2(bq6_K->ql, iqs);
+        const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+        const int8_t* scales = bq6_K->scales + scale_offset;
+        W r;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            r.sc[i] = scales[4 * i];
+            const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+            const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+            r.vi[i] = __vsubss4(vil | vih, 0x20202020);
+        }
+        r.d = __half2float(bq6_K->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+            const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+            sumf += d8 * (STRATA_DP4A(r.vi[i], u, 0) * r.sc[i]);
+        }
+        return r.d * sumf;
+    }
+};
 template<> inline constexpr bool kSplit<40> = true;
 template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-blocks, weights decoded once per call
     struct W { int2 v0[2], v1[2]; float sc[2]; };
@@ -3136,6 +3306,23 @@ __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
     }
 }
+// Q2_K (ggml type 10, 84 B / 256 values): 32 threads, each writes 8 values (n in 0..1, il in 0..15, j in 0..3).
+template<typename dst_t>
+__device__ void dq_q2_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q2_K* x = (const block_q2_K*) vx + ibs;
+    const float d = __low2float(x->dm), dmin = __high2float(x->dm);
+    const int n = tid >> 4, il = tid & 15;
+    const uint8_t* q = x->qs + 32 * n;
+    for (int j = 0; j < 4; ++j) {
+        const int shift = 2 * j;
+        const uint8_t sc0 = x->scales[8 * n + 2 * j + 0];
+        const uint8_t sc1 = x->scales[8 * n + 2 * j + 1];
+        const float dl0 = d * (sc0 & 0xF), ml0 = dmin * (sc0 >> 4);
+        const float dl1 = d * (sc1 & 0xF), ml1 = dmin * (sc1 >> 4);
+        yy[128 * n + 32 * j + il + 0]  = cvt<dst_t>(dl0 * (float) ((q[il + 0]  >> shift) & 3) - ml0);
+        yy[128 * n + 32 * j + il + 16] = cvt<dst_t>(dl1 * (float) ((q[il + 16] >> shift) & 3) - ml1);
+    }
+}
 // Q3_K (the Q2_0 file's token_embd): llama.cpp's dequantize_block_q3_K, its 64 threads folded onto 32
 template<typename dst_t>
 __device__ void dq_q3_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -3412,6 +3599,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 22: dq_iq2_s(vx, ibs, y, tid); break;
         case 29: dq_iq1_m(vx, ibs, y, tid); break;
         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
+        case 10: dq_q2_k(vx, ibs, y, tid); break;
         case 11: dq_q3_k(vx, ibs, y, tid); break;
         case 42: dq_q2_0(vx, ibs, y, tid); break;
         case 12: dq_q4_k(vx, ibs, y, tid); break;
@@ -5441,6 +5629,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
+        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);

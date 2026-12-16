@@ -10134,22 +10134,32 @@ int main(int argc, char** argv) {
             used += b;
             sized.push_back((int64_t) nib::slot_bytes(pr.first));
         }
-        // [claude] E1101 STRATA_STAGE_CACHE_PAD_MIB=N (opt-in, native pack): a stage's cache has one slot per profiled pair, so a pack
-        // of small blobs (GSQ-RCO Q4_K_S: 6.84 GiB for CUDA1's 4352 pairs) leaves VRAM free and still cannot lend a 16K chunk's
-        // buffers (4376 slots) - the request's chunk is halved and the DP read refused.  Up to N MiB of spare slots (the largest
-        // profiled size) are added after the pairs while they fit `room`; nothing reads them but the prompt path's loan.
+        // [claude] E1101: a stage's cache has one slot per profiled pair, so a pack of small blobs (GSQ-RCO Q4_K_S: 6.84 GiB for
+        // CUDA1's 4352 pairs) leaves VRAM free and still cannot lend the largest chunk's buffers (4376 slots at 16384 tokens) - the
+        // request's chunk is halved and the DP read refused.  Rule (native pack, every profiled pair fits, the prompt path borrows):
+        // spare slots of the largest profiled size are added after the pairs until the cache holds the bytes the largest chunk
+        // needs (Prefill::bytes_needed at --prefill-chunk) plus the kept head (g_lend_keep slots) plus 2%, while they fit `room`.
+        // A cache that is already that large, or that `room` cut short of its pairs, is unchanged.
+        // STRATA_STAGE_CACHE_PAD_MIB=N overrides the rule: N MiB of spare slots (0: none).
         if (native_pack && sized.size() == st.profile.size() && !sized.empty()) {
             const char* pv = std::getenv("STRATA_STAGE_CACHE_PAD_MIB");
-            const int64_t pad_cap = pv != nullptr ? (int64_t) std::atoll(pv) * 1048576 : 0;
-            if (pad_cap > 0) {
-                const int64_t big = *std::max_element(sized.begin(), sized.end());
-                const int64_t b = strata::core::ExpertCache::slot_stride(big, slot_guard);
-                int64_t added = 0, n_add = 0;
-                while (added + b <= pad_cap && used + b <= room) { sized.push_back(big); used += b; added += b; ++n_add; }
-                std::fprintf(stderr, "strata generate: STRATA_STAGE_CACHE_PAD_MIB=%lld: CUDA%d expert cache +%lld spare slots (%.0f MiB) after "
-                                     "its %zu profiled pairs (for the prompt path's loan)\n", (long long) (pad_cap / 1048576), st.dev,
-                             (long long) n_add, added / 1048576.0, st.profile.size());
+            const int64_t big = *std::max_element(sized.begin(), sized.end());
+            const int64_t b = strata::core::ExpertCache::slot_stride(big, slot_guard);
+            int64_t pad_cap = 0;
+            int64_t need = 0;
+            if (pv != nullptr) pad_cap = (int64_t) std::atoll(pv) * 1048576;
+            else if (o.prefill_chunk > 0 && pf_borrow) {
+                need = (int64_t) strata::prefill::Prefill::bytes_needed(g, st.ss, o.prefill_chunk, true);
+                need += need / 50 + g_lend_keep * b;
+                pad_cap = need > used ? need - used + b : 0;
             }
+            int64_t added = 0, n_add = 0;
+            while (added + b <= pad_cap && used + b <= room) { sized.push_back(big); used += b; added += b; ++n_add; }
+            if (pv != nullptr || n_add > 0 || pad_cap > 0)
+                std::fprintf(stderr, "strata generate: stage cache spare slots: CUDA%d +%lld slots (%.0f MiB) after its %zu profiled pairs, for the "
+                                     "prompt path's loan (%s; the largest chunk needs %.0f MiB)\n", st.dev, (long long) n_add, added / 1048576.0,
+                             st.profile.size(), pv != nullptr ? "STRATA_STAGE_CACHE_PAD_MIB" : pad_cap > added ? "rule, cut by the room" : "rule",
+                             need / 1048576.0);
         }
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each

@@ -1329,6 +1329,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(ple_iq4nl_dequant_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_iq4nl_dequant_test COMMAND ple_iq4nl_dequant_test)
   set_tests_properties(ple_iq4nl_dequant_test PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(kv_stream_evict_test src/kernels/kv_stream_evict_test.cpp)
+  target_include_directories(kv_stream_evict_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(kv_stream_evict_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME kv_stream_evict_test COMMAND kv_stream_evict_test)
+  set_tests_properties(kv_stream_evict_test PROPERTIES SKIP_RETURN_CODE 77)
 
   # Plan v0.3 P7: INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
   add_executable(kv_q8_parity src/kernels/kv_q8_parity.cpp)

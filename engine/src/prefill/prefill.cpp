@@ -12961,15 +12961,18 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
         X.dp_min_rest_ = 0;
         if (X.impl_->wt != nullptr) X.impl_->wt->set_dp_fallback(nullptr);
     }
-    // [claude] E1095 STRATA_DP_KV_RESET=1 (opt-in): a path's append for a layer it does not own goes through its foreign
+    // [claude] E1095 STRATA_DP_KV_RESET (opt-in): a path's append for a layer it does not own goes through its foreign
     // session's page table, so it reaches the shared host copy but not the VRAM slots the layer's owner holds resident
     // from an earlier request (a continued session is not zeroed: only resume == 0 is).  Decode then hits those slots
-    // and reads the earlier request's cells (E1092-E1094: a 16K retrieval prompt answered wrong 12 of 30 times; the
-    // same K/V restored from a parked copy answered right).  As after a conversation restore
-    // (conversation_snapshot.cpp refresh_residency): nothing resident, decode resolves from the host copy.
-    static const bool dp_kv_reset = [] { const char* v = std::getenv("STRATA_DP_KV_RESET"); return v != nullptr && v[0] == '1'; }();
-    if (dp_kv_reset) {
-        int64_t n_reset = 0;
+    // and reads the earlier request's cells (E1092-E1095: a 16K retrieval prompt answered wrong 12-14 of 30 times; the
+    // same K/V restored from a parked copy answered right).
+    //   2: the owner's blocks of the chunks the OTHER path read are evicted (kv_stream_evict_range); the blocks before
+    //      pos0 and the ones the owner appended itself (its append writes its resident slots) stay resident.
+    //   1: every block evicted, as after a conversation restore (conversation_snapshot.cpp refresh_residency).
+    static const int dp_kv_reset = [] { const char* v = std::getenv("STRATA_DP_KV_RESET"); const int x = v != nullptr ? std::atoi(v) : 0; return x == 1 || x == 2 ? x : 0; }();
+    if (dp_kv_reset != 0) {
+        const int64_t page = strata::kernels::qsa_real_shapes().page_size;
+        int64_t n_layers = 0, n_blocks = 0;
         for (int i = 0; i < 2; ++i) {
             Prefill& X = *P[i];
             core::SessionState& O = *X.impl_->ss;
@@ -12977,15 +12980,28 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
             for (int64_t q = O.qsa_ord0; q < O.qsa_ord0 + O.qsa_alloc; ++q) {
                 const core::QsaState& st = O.qsa_states[q];
                 if (st.kv_mode != 1) continue;
-                strata::kernels::kv_stream_reset(st.map, X.impl_->cs);
-                ++n_reset;
+                ++n_layers;
+                if (dp_kv_reset == 1) { strata::kernels::kv_stream_reset(st.map, X.impl_->cs); continue; }
+                for (const DpChunk& ch : plan) {
+                    if (ch.who == X.dp_index_) continue;
+                    const int64_t b0 = (pos0 + ch.c0) / page, b1 = (pos0 + ch.c0 + ch.T + page - 1) / page;
+                    strata::kernels::kv_stream_evict_range(st.map, b0, b1, X.impl_->cs);
+                    if (q == O.qsa_ord0) n_blocks += b1 - b0;
+                }
             }
             (void) cudaStreamSynchronize(X.impl_->cs);
         }
         static std::atomic<int> said{1};
-        if (said.fetch_sub(1) > 0)
-            std::fprintf(stderr, "strata prefill DP: STRATA_DP_KV_RESET=1: the residency maps of %lld streamed QSA layers are reset "
-                                 "after every DP read (decode resolves their K/V from the host copy)\n", (long long) n_reset);
+        if (said.fetch_sub(1) > 0) {
+            if (dp_kv_reset == 1)
+                std::fprintf(stderr, "strata prefill DP: STRATA_DP_KV_RESET=1: the residency maps of %lld streamed QSA layers are reset "
+                                     "after every DP read (decode resolves their K/V from the host copy)\n", (long long) n_layers);
+            else
+                std::fprintf(stderr, "strata prefill DP: STRATA_DP_KV_RESET=2: after every DP read each owner evicts the K/V blocks of the "
+                                     "chunks the other GPU read (%lld streamed QSA layers; this read: %lld blocks a layer, both GPUs "
+                                     "together, of %lld tokens from %lld)\n", (long long) n_layers, (long long) n_blocks, (long long) n,
+                             (long long) pos0);
+        }
     }
     // [claude] E733b: a read both paths ended early (run_dp_ex) read the tokens before the agreed boundary
     int64_t n_read = n;

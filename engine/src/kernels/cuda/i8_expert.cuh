@@ -74,6 +74,8 @@ __host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 
 // sum w x = d_x (base s sum(q a) + min sum(a)): the kernel keeps d_x * sum(a) of every activation block in shared memory (s_as, summed with dp4a when the block is staged) and
 // the decode puts the float `min` (-dmin * m, or + m for Q5_1) in the fourth word of the scale record: one fma more per (row, entry, sub-block).  Q2_K (10) reuses that shared
 // word to pack two signed 16-value activation sums (int16x2).  Q6_K has two int8 scales per 32 values and no minimum (the two-scale form).  These formats run on the tile-2..4 kernels only (no tile 8).
+// E1102 (upstream 066ec78ce, there under STRATA_RDNA23): the K-quants and Q5_1 that have a tile-8 load (i8_load_bp); opt-in here, STRATA_I8_KQ_TILE8=1
+__host__ __device__ constexpr bool i8_tile8_kq_type(int t) { return t == 12 || t == 13 || t == 14 || t == 7; }
 __host__ __device__ constexpr bool i8_min_type(int t) { return t == 10 || t == 12 || t == 13 || t == 7; }
 // raw words one thread loads for a sub-block, and the packed words the decode reads (Q8_0: the 8 code words and the scale)
 template <int T> constexpr int I8NR = T == 8 ? 9 : T == 10 ? 10 : T == 11 ? 19 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;
@@ -1048,6 +1050,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     uint32_t* const s_r = smem + SM::o_r;
     float* const s_ad = (float*) (smem + SM::o_d);
     float* const s_as = (float*) (smem + SM::o_s);
+    float* const s_as = (float*) (smem + SM::o_s);   // E1102: the minimum formats' d_x * sum of the block's 32 codes
     int* const s_src = (int*) (smem + SM::o_src);
 
     const int ng = *n_groups;
@@ -1150,6 +1153,12 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
             for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
             s_as[b * SM::SZ_D + ba * 128 + ea] = __uint_as_float(ar[0]) * (float) sum;
         }
+        if constexpr (i8_min_type(T)) {
+            int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
+#pragma unroll
+            for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
+            s_as[b * SM::SZ_S + ba * 128 + ea] = __uint_as_float(ar[0]) * (float) sum;
+        }
     };
 
     float acc[16][NRW];
@@ -1183,6 +1192,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         const uint32_t* const Rb = s_r + b * SM::SZ_R;
         const float* const Db = s_ad + b * SM::SZ_D;
         const float* const Sb = s_as + b * SM::SZ_D;
+        const float* const Sb = s_as + b * SM::SZ_S;   // (the minimum formats only)
         auto blk_body = [&](int blk) __attribute__((always_inline)) {
             uint4 rc[NRW], wv[NRW][2];
 #pragma unroll

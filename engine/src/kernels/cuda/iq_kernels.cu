@@ -8818,8 +8818,15 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
 #endif
     if (tm == 5 && !h_ok) tm = 4;
-    const bool rdna23_t8 = strata::core::rdna23_active() && b_ok &&
+    // E1102 STRATA_I8_KQ_TILE8=1 (opt-in): upstream 066ec78ce's RDNA23 K-quant tile 8 (Q4_K / Q5_K / Q6_K / Q5_1) on a card the
+    // RDNA23 name match does not take (RX 6900 XT, gfx1030); same rule (i8_tile8_allowed), default unchanged
+    static const bool kq8 = i8_env_int("STRATA_I8_KQ_TILE8", 0) != 0;
+    const bool rdna23_t8 = (strata::core::rdna23_active() || kq8) && b_ok &&
                            i8_smem_bytes(L.gu_type, L.d_type, 8) <= i8_smem_limit();
+    if (kq8 && tm >= 8 && rdna23_t8 && i8_tile8_allowed(L.gu_type, L.d_type, true) && !i8_tile8_allowed(L.gu_type, L.d_type, false)) {
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "native_expert_i8: STRATA_I8_KQ_TILE8=1: K-quant layers (first: gate/up type %d, down type %d) take tile 8\n", (int) L.gu_type, (int) L.d_type); }
+    }
     if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && i8_tile8_allowed(L.gu_type, L.d_type, rdna23_t8) ? 8 : 4;
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)

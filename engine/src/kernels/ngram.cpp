@@ -788,6 +788,20 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     return true;
 }
 
+bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    for (size_t i = 0; i < n; ++i) {   // one thread, as gather_raw_iq4nl: ~2.6 KB a token, a memcpy per row
+        uint8_t* o = out + i * PLE_ROW_BYTES_Q8_0;
+        // a row past the table reads as +0.0f (read_row): an all-zero Q8_0 block (scale +0, codes 0) decodes to +0.0f
+        if (rows[i] >= impl_->n_rows) std::memset(o, 0, PLE_ROW_BYTES_Q8_0);
+        else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES_Q8_0, PLE_ROW_BYTES_Q8_0);
+    }
+    impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0;
+    return true;
+}
+
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 
 std::string PleTable::io_report() const {

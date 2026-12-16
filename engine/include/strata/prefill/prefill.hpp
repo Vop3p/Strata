@@ -271,6 +271,14 @@ public:
     /// thread takes the driver's lock).  Before the run, with nothing of this path in flight.  False: a slot could
     /// not be had (it then grows at first use, as before).
     bool reserve_uploads(int64_t T);
+    /// [claude] E1049 STRATA_CONC_READ_WGPS: a new stream on `device` whose kernels run on the first `wgps` WGPs only (a
+    /// CU mask: on gfx1030 in WGP mode one bit per WGP).  HIP only; null (and `err`) elsewhere or when it fails.
+    static void* make_cu_masked_stream(int device, int wgps, std::string& err);
+    /// [claude] E1049: from now on this path computes on `stream` (its own kernels and its GEMMs; the copy streams stay);
+    /// the stream it had is synchronized first.  Between runs only.  Returns that stream.
+    void* swap_compute_stream(void* stream);
+    /// The device `init` ran on (-1 before).
+    int compute_device() const;
 
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.

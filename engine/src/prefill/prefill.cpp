@@ -38,6 +38,9 @@
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/pinned_ring.hpp"
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#include <hip/hip_ext.h>   // [claude] E1049 hipExtStreamCreateWithCUMask
+#endif
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -1689,7 +1692,7 @@ struct Prefill::Impl {
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
-    bool ple_compact[2] = {false, false};    // STRATA_PLE_COMPACT: the pinned buffer holds raw IQ4_NL rows
+    int ple_compact[2] = {0, 0};             // STRATA_PLE_COMPACT: the pinned buffer holds raw rows (0 = floats, 1 = IQ4_NL, 2 = Q8_0)
     uint8_t* ple_raw_dev = nullptr;          // their device copy (cudaMalloc'd, the chunk's 16 rows a token)
     cudaStream_t ple_copy = nullptr;         // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
@@ -2605,7 +2608,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             ok = false;
         m.ple_rows[b].resize(T * strata::kernels::PLE_N_HEADS);
         if (ple_compact_on() && m.ple_raw_dev == nullptr &&
-            cudaMalloc((void**) &m.ple_raw_dev, (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES) != cudaSuccess) {
+            cudaMalloc((void**) &m.ple_raw_dev, (size_t) T * strata::kernels::PLE_N_HEADS *
+                       (size_t) std::max(strata::kernels::PLE_ROW_BYTES, strata::kernels::PLE_ROW_BYTES_Q8_0)) != cudaSuccess) {
             m.ple_raw_dev = nullptr;
             (void) cudaGetLastError();
         }
@@ -4398,12 +4402,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // STRATA_PLE_COMPACT=1: the raw rows (1,440 bytes a token instead of 10,240 floats' bytes) into the same pinned
         // buffer; ple_land uploads them and dequantizes on the device
-        if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
-            PR.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
-            m.ple_compact[buf] = true;
-            return true;
+        // (E1088, from #8903: a Q8_0 table's raw rows likewise, 2,720 bytes a token; the pinned buffer holds the floats' 10,240)
+        if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr) {
+            if (PR.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+                m.ple_compact[buf] = 1;
+                return true;
+            }
+            if (PR.table->gather_raw_q8_0(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+                m.ple_compact[buf] = 2;
+                return true;
+            }
         }
-        m.ple_compact[buf] = false;
+        m.ple_compact[buf] = 0;
         return PR.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
     };
     std::string ple_next_err;
@@ -4607,15 +4617,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
-            const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES;
+            const int compact_fmt = m.ple_compact[ple_buf];
+            static std::atomic<bool> q8_said{false};   // E1088: the confirmation line, once a process
+            if (compact_fmt == 2 && !q8_said.exchange(true))
+                std::fprintf(stderr, "strata prefill: STRATA_PLE_COMPACT: the Q8_0 PLE table's raw rows go up (%d bytes a token) and are dequantized on the device\n",
+                             strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0);
+            const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS *
+                                     (size_t) (compact_fmt == 2 ? strata::kernels::PLE_ROW_BYTES_Q8_0 : strata::kernels::PLE_ROW_BYTES);
             // STRATA_PLE_COPY_STREAM: the raw rows go up on their own stream once the previous chunk's dequant has read
             // the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at the dequant - the
             // DMA overlaps layer 0 instead of idling the compute queue.  ple_copied still marks that buffer's upload
             // done, on whichever stream ran it, for the host-side reuse guard below.
-            const bool ple_side = m.ple_compact[ple_buf] && m.ple_copy != nullptr;
+            const bool ple_side = compact_fmt != 0 && m.ple_copy != nullptr;
             const cudaStream_t ple_up = ple_side ? m.ple_copy : m.cs;
             if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
-                (m.ple_compact[ple_buf]
+                (compact_fmt != 0
                      ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, ple_up)
                      : m.ple_pageable[ple_buf].empty()
                      ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs)
@@ -4626,8 +4642,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            if (m.ple_compact[ple_buf]) {
-                strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
+            if (compact_fmt != 0) {
+                if (compact_fmt == 2) strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
+                else strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
                 if (ple_side && cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -9641,6 +9658,38 @@ bool Prefill::drain_pipeline(std::string& err) {
 
     return ok;
 }
+
+void* Prefill::make_cu_masked_stream(int device, int wgps, std::string& err) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (wgps <= 0) { err = "no WGPs asked for"; return nullptr; }
+    int prev = 0;
+    (void) hipGetDevice(&prev);
+    if (hipSetDevice(device) != hipSuccess) { err = "hipSetDevice"; return nullptr; }
+    std::vector<uint32_t> mask(4, 0u);
+    for (int c = 0; c < wgps && c < 128; ++c) mask[(size_t) (c / 32)] |= 1u << (c % 32);
+    hipStream_t s = nullptr;
+    const hipError_t e = hipExtStreamCreateWithCUMask(&s, (uint32_t) mask.size(), mask.data());
+    (void) hipSetDevice(prev);
+    if (e != hipSuccess) { err = std::string("hipExtStreamCreateWithCUMask: ") + hipGetErrorString(e); return nullptr; }
+    return (void*) s;
+#else
+    (void) device; (void) wgps;
+    err = "CU masks are a HIP feature";
+    return nullptr;
+#endif
+}
+
+void* Prefill::swap_compute_stream(void* stream) {
+    Impl& m = *impl_;
+    void* old = (void*) m.cs;
+    if (stream == nullptr || stream == old) return old;
+    if (m.cs) (void) cudaStreamSynchronize(m.cs);
+    m.cs = (cudaStream_t) stream;
+    m.gemm.set_stream(stream);
+    return old;
+}
+
+int Prefill::compute_device() const { return impl_->device; }
 
 bool Prefill::reserve_uploads(int64_t T) {
     bool ok = true;

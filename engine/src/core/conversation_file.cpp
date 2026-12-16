@@ -17,6 +17,13 @@
 #include <random>
 #include <string>
 #include <system_error>
+
+// [claude] E1057: STRATA_SPILL_TRACE=1 - one stderr line per session file written: where the time went (temp file, payload =
+// write syscalls + hash/copy, flush, publish).  Read-only timing; the default path is unchanged.
+static bool spill_trace_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_SPILL_TRACE"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -555,12 +562,16 @@ public:
         if (fault_) { f_.close(); return false; }
         const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
         std::memset(buf_.get() + used_, 0, padded - used_);
+        const auto t_io = std::chrono::steady_clock::now();   // [claude] E1057
         bool ok = f_.write_all(buf_.get(), padded);
+        io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io).count();
         if (ok && used_ && progress) (*progress)(total_, expected);   // the last, partial block
         ok = ok && (padded == used_ || f_.truncate(total_));
         if (ok && durable && phase) phase("flush", total_);
         if (ok && durable && flush_fault) { fail_with(flush_fault); ok = false; }
+        const auto t_sync = std::chrono::steady_clock::now();   // [claude] E1057
         ok = ok && (!durable || f_.sync());
+        sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sync).count();
         ok = f_.close() && ok;
         return ok;
     }
@@ -568,11 +579,15 @@ public:
     SessionPhase phase;
     uint64_t expected = 0;
     int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
+    double io_ms = 0, sync_ms = 0;   // [claude] E1057 STRATA_SPILL_TRACE: time inside write_all / the flush
 private:
     void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
     bool drain() {
         if (write_fault) { fail_with(write_fault); return false; }
-        if (!f_.write_all(buf_.get(), used_)) return false;
+        const auto t_io = std::chrono::steady_clock::now();   // [claude] E1057
+        const bool w_ok = f_.write_all(buf_.get(), used_);
+        io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io).count();
+        if (!w_ok) return false;
         used_ = 0;
         if (progress) (*progress)(total_, expected);
         return true;
@@ -934,9 +949,66 @@ std::vector<SessionModelFile> session_model_inputs(const SessionInputs& in) {
     for (size_t i = 0; i < in.native_head.size(); ++i) f.push_back({"native head " + std::to_string(i), in.native_head[i]});
     if (!in.embedding.empty()) f.push_back({"embedding", in.embedding});
     if (!in.ple.empty()) f.push_back({"ple", in.ple});
-    if (!in.mtp.empty()) f.push_back({"mtp", in.mtp});
+    // the drafter's files come from session_mtp_pack_files below, resolved like the loaders resolve them;
+    // nothing is listed here (a directory without dense.bin is an rt directory, not a missing pack file)
     if (!in.pack.empty()) f.push_back({"pack native_experts.txt", in.pack + "/native_experts.txt", true});
     for (const auto& [role, path] : in.experts) f.push_back({role, path});
+    return f;
+}
+
+std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, const std::string& draft_vocab,
+                                                     const std::string& mtp_gguf) {
+    std::vector<SessionModelFile> f;
+    if (mtp.empty()) return f;   // no drafter loaded (--draft-fallback none clears --mtp): nothing to hash
+    std::error_code ec;
+    if (!draft_vocab.empty()) f.push_back({"mtp draft_vocab", draft_vocab});   // --mtp-draft-vocab FILE, always the given file
+    if (std::filesystem::is_regular_file(mtp, ec)) {   // --mtp names the drafter's GGUF itself: that is the whole drafter.
+        f.insert(f.begin(), {"mtp gguf", mtp});
+        // its draft-head subset sits in the rt folder beside it (window.cpp reads <gguf dir>/rt/draft_vocab.bin)
+        if (draft_vocab.empty()) {
+            const std::string beside = mtp.substr(0, mtp.find_last_of("/\\") + 1) + "rt/draft_vocab.bin";
+            if (std::filesystem::is_regular_file(beside, ec)) f.push_back({"mtp draft_vocab.bin", beside});
+        }
+        return f;
+    }
+    // a directory.  The CUDA/HIP loader (mtp.cpp) reads dense.txt + dense.bin + experts.bin from it; when those are
+    // absent it is an rt directory (tools/mtp_rt.py, draft_vocab.bin only) and the Metal engine (window.cpp) opens the
+    // GGUF beside it instead - STRATA_METAL_MTP_GGUF, else <parent>/mtp-q2_0.gguf.  Hash what is opened, nothing else.
+    const bool pack_dir = std::filesystem::is_regular_file(mtp + "/dense.bin", ec) ||
+                          std::filesystem::is_regular_file(mtp + "/experts.bin", ec);
+    if (pack_dir) {
+        f.push_back({"mtp dense.txt", mtp + "/dense.txt"});
+        if (std::filesystem::is_regular_file(mtp + "/dense.bin", ec)) f.push_back({"mtp dense.bin", mtp + "/dense.bin"});
+        if (std::filesystem::is_regular_file(mtp + "/experts.bin", ec)) f.push_back({"mtp experts.bin", mtp + "/experts.bin"});
+        // the pack folder's own subset, when it has one
+        if (draft_vocab.empty() && std::filesystem::is_regular_file(mtp + "/draft_vocab.bin", ec))
+            f.push_back({"mtp draft_vocab.bin", mtp + "/draft_vocab.bin"});
+        return f;
+    }
+    if (mtp_gguf.empty() && !std::filesystem::is_regular_file(mtp + "/draft_vocab.bin", ec))
+        return f;   // neither a pack folder nor an rt folder: nothing is opened, and a name that resolves to no
+                    // drafter must not kill the fingerprint either
+    std::string gguf = mtp_gguf;
+    if (gguf.empty()) {   // the same path window.cpp resolves: strip trailing slashes, cut at the last '/'
+        std::string d = mtp;
+        while (!d.empty() && d.back() == '/') d.pop_back();
+        const size_t s = d.rfind('/');
+#if defined(_WIN32)
+        const size_t w = d.rfind('\\');
+        gguf = (w == std::string::npos ? std::string(".") : d.substr(0, w)) + "\\mtp-q2_0.gguf";
+        if (s != std::string::npos && (w == std::string::npos || s > w))
+            gguf = d.substr(0, s) + "/mtp-q2_0.gguf";
+#else
+        gguf = (s == std::string::npos ? std::string(".") : d.substr(0, s)) + "/mtp-q2_0.gguf";
+#endif
+    }
+    f.push_back({"mtp gguf", gguf});
+    // an rt directory: window.cpp reads the draft head's subset from <gguf dir>/rt/draft_vocab.bin beside the
+    // GGUF it opened (its own default when that is absent hashes as nothing); a --mtp-draft-vocab FILE above wins.
+    if (draft_vocab.empty()) {
+        const std::string beside = gguf.substr(0, gguf.find_last_of("/\\") + 1) + "rt/draft_vocab.bin";
+        if (std::filesystem::is_regular_file(beside, ec)) f.push_back({"mtp draft_vocab.bin", beside});
+    }
     return f;
 }
 
@@ -1051,6 +1123,9 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
             return false;
         }
     }
+    using TraceClock = std::chrono::steady_clock;   // [claude] E1057
+    const auto tr0 = TraceClock::now();
+    auto tr_ms = [](TraceClock::time_point a, TraceClock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     Publisher pub;
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
@@ -1070,6 +1145,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     f.flush_fault = injected(fault, "file_flush");
     uint8_t h[kHeader];
     header_bytes(h, id, payload);
+    const auto tr1 = TraceClock::now();   // [claude] E1057: temporary file created
     bool ok = f.write(h, kHeader);
     SessionHasher hash(0);
     Out out;
@@ -1081,7 +1157,9 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         const uint64_t ph = hash.digest();
         ok = f.write(&ph, 8) && f.write(kEnd, 8);
     }
+    const auto tr2 = TraceClock::now();   // [claude] E1057: payload produced (the last partial block still buffered)
     ok = f.finish(opt.durable) && ok;
+    const auto tr3 = TraceClock::now();
     std::string why;
     if (!ok) {
         why = out.read_failed ? "K/V source read" + (out.read_error.empty() ? std::string() : ": " + out.read_error)
@@ -1092,6 +1170,16 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         if (pub.publish(why, opt.durable, st, fault)) {
             st.error = SessionError::none;
             bytes = (size_t) total;
+            if (spill_trace_on()) {   // [claude] E1057
+                const auto tr4 = TraceClock::now();
+                const double all = tr_ms(tr0, tr4);
+                std::fprintf(stderr, "strata spilltrace: file %s %.0f MiB in %.0f ms (%.0f MiB/s): temp %.0f ms, payload %.0f ms "
+                                     "(write syscalls %.0f ms, hash/copy %.0f ms), finish %.0f ms (fsync %.0f ms), publish %.0f ms\n",
+                             path.c_str(), total / 1048576.0, all, all > 0 ? total / 1048576.0 / (all / 1000.0) : 0.0,
+                             tr_ms(tr0, tr1), tr_ms(tr1, tr2), f.io_ms, tr_ms(tr1, tr2) - f.io_ms, tr_ms(tr2, tr3), f.sync_ms,
+                             tr_ms(tr3, tr4));
+                std::fflush(stderr);
+            }
             return true;
         }
     }

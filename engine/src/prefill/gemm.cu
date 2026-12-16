@@ -727,6 +727,14 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+void Gemm::set_stream(void* stream) {
+    stream_ = stream;
+    if (handle_) note(cublasSetStream((cublasHandle_t) handle_, (cudaStream_t) stream), "cublasSetStream");
+#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+    if (rocblas_state_) rocblas_set_stream(static_cast<RocBlasState*>(rocblas_state_)->handle, (hipStream_t) stream);
+#endif
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;

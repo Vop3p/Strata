@@ -53,6 +53,77 @@ int main() {
     // the folders: two live engines on one root keep each other's folder; a dead one's goes; nothing else is touched
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / ("strata-spill-test-" + std::to_string(std::random_device{}()));
+    {   // --conversation-spill-persist: a stable folder per model fingerprint; entries survive a restart, LRU at the cap, a grown conversation replaces its prefix
+        auto img = [](std::vector<int32_t> ids, uint8_t fill) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.gdn.assign(1 << 20, fill);
+            s.cvec = true;
+            return s;
+        };
+        const fs::path proot = fs::temp_directory_path() / ("strata-spill-persist-" + std::to_string(std::random_device{}()));
+        fs::remove_all(proot, ec);
+        const SessionFileIdentity A{0xa1, 5}, B{0xb2, 5}, A2{0xa1, 6};
+        const uint64_t cap = uint64_t(5) << 20;   // three entries (about 1 MiB each, 2 MiB reserved per write)
+        std::string e;
+        size_t cleaned = 0, adopted = 99;
+        {   // run 0: another model leaves an entry
+            ConversationSpill s;
+            check(s.open(proot, cap, e, &cleaned, &B, &adopted) && s.persistent() && adopted == 0, "persist: a first run on a new root");
+            check(s.put(img({90, 91}, 1), B, e) && s.size() == 1, "persist: model B's entry");
+        }
+        check(fs::exists(proot / spill_detail::persist_name(B.model)), "persist: the stable folder outlives the run");
+        {   // run 1: model A
+            ConversationSpill s;
+            check(s.open(proot, cap, e, &cleaned, &A, &adopted) && s.persistent() && adopted == 0 && cleaned == 1, "persist: model A's start removes B's folder");
+            check(!fs::exists(proot / spill_detail::persist_name(B.model)) && s.dir().filename() == spill_detail::persist_name(A.model), "persist: B's folder gone, A's is fp-<hex>");
+            check(s.put(img({1, 2, 3, 4}, 7), A, e) && s.put(img({10, 11}, 8), A, e) && s.put(img({20, 21}, 9), A, e) && s.size() == 3, "persist: three entries written");
+            ConversationSpill other;   // a second live engine of the same model: falls back to its own per-process folder
+            check(other.open(proot, cap, e, nullptr, &A, &adopted) && !other.persistent() && adopted == 0 && other.dir() != s.dir(), "persist: a second engine of the model gets its own folder");
+            other.close();
+        }
+        {   // run 2: a restart, same fingerprint
+            ConversationSpill s;
+            check(s.open(proot, cap, e, &cleaned, &A, &adopted) && adopted == 3 && s.size() == 3 && s.bytes() > 0, "restart: the three entries are adopted");
+            auto m = s.best(std::vector<int32_t>{1, 2, 3, 4, 9}, {}, true);
+            check(m.tokens == 4 && m.live, "restart: found by token prefix");
+            SavedConversation back;
+            check(s.take_serial(m.serial, A, {}, back, e) && back.live.ids == std::vector<int32_t>({1, 2, 3, 4}) &&
+                  back.live.gdn == std::vector<uint8_t>(1 << 20, 7), "restart: read back byte for byte");
+            check(s.size() == 3 && s.find(m.serial), "a read leaves the entry in place");
+            // least recently USED goes at the cap: {10,11} was written after {1,2,3,4} but the read made {1,2,3,4} the freshest
+            check(s.put(img({30, 31}, 4), A, e) && s.size() == 3, "LRU: a fourth at the cap");
+            check(s.best(std::vector<int32_t>{10, 11, 0}, {}, true).tokens == 0, "LRU: the least recently used ({10,11}) went");
+            check(s.best(std::vector<int32_t>{1, 2, 3, 4, 0}, {}, true).tokens == 4 && s.best(std::vector<int32_t>{20, 21, 0}, {}, true).tokens == 2 &&
+                  s.best(std::vector<int32_t>{30, 31, 0}, {}, true).tokens == 2, "LRU: the read one and the others stay");
+            // supersede: the same conversation grown replaces its prefix; an entry that is no prefix is never removed for it
+            const auto old = s.best(std::vector<int32_t>{1, 2, 3, 4, 0}, {}, true);
+            const fs::path oldf = s.find(old.serial)->file;
+            check(s.put(img({1, 2, 3, 4, 5, 6}, 6), A, e) && s.size() == 3 && !fs::exists(oldf) && !s.find(old.serial), "supersede: P+Q replaces P");
+            check(s.best(std::vector<int32_t>{20, 21, 0}, {}, true).tokens == 2 && s.best(std::vector<int32_t>{30, 31, 0}, {}, true).tokens == 2,
+                  "supersede: entries that are no prefix stay");
+            check(s.best(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 0}, {}, true).tokens == 6, "supersede: the grown one serves the resume");
+        }
+        {   // the same model, other settings: the files are not this run's
+            ConversationSpill s;
+            check(s.open(proot, cap, e, nullptr, &A2, &adopted) && adopted == 0 && s.size() == 0, "restart: another config fingerprint adopts nothing");
+        }
+        {   // restart: another model fingerprint
+            ConversationSpill s;
+            check(s.open(proot, cap, e, &cleaned, &B, &adopted) && adopted == 0 && s.size() == 0 && cleaned == 1, "restart: another model fingerprint deletes the entries");
+            check(!fs::exists(proot / spill_detail::persist_name(A.model)), "restart: the old folder is gone");
+        }
+        {   // a damaged index file: that entry is dropped, the others are adopted
+            ConversationSpill s;
+            check(s.open(proot, cap, e, nullptr, &A, &adopted) && s.put(img({1, 2}, 1), A, e) && s.put(img({3, 4}, 1), A, e), "damage: two entries");
+            const fs::path f0 = s.entry(0).file;
+            s.close();
+            fs::resize_file(fs::path(f0).replace_extension(".meta"), 9, ec);
+            ConversationSpill t;
+            check(t.open(proot, cap, e, nullptr, &A, &adopted) && adopted == 1 && !fs::exists(f0), "damage: a cut index file drops its entry");
+        }
+        fs::remove_all(proot, ec);
+    }
     fs::remove_all(root, ec);
     {
         SpillNamespace a, b2;
@@ -266,6 +337,80 @@ int main() {
             check(conversation_image_prefix(done[5].item, std::vector<int32_t>{5, 6, 7}, {}, false).first == 0, "other steering: none");
         }
         sp.close();
+    }
+    {   // a layer split's conversation (one file per stage), in a per-process folder and in the persistent one
+        auto split_img = [](std::vector<int32_t> ids, uint8_t fill) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.gdn.assign(1 << 16, fill);
+            s.cvec = true;
+            ConversationCheckpoint c;
+            c.ids = {ids[0]};
+            s.checkpoints.push_back(c);
+            SavedConversation stage = s;
+            stage.live.gdn.assign(1 << 16, (uint8_t) (fill + 1));
+            s.stage_images.push_back(stage);
+            return s;
+        };
+        const SessionFileIdentity id{11, 22}, other{11, 23};
+        const fs::path kroot = root / "split-root";
+        std::string err;
+        {
+            ConversationSpill sp;
+            check(sp.open(kroot, 64 << 20, err) && !sp.persistent(), "a per-process folder");
+            check(sp.put(split_img({1, 2, 3}, 5), id, err) && sp.size() == 1, "a split entry");
+            check(fs::exists(sp.dir() / "conv-1.session") && fs::exists(sp.dir() / "conv-1.s1.session"), "one file per stage");
+            SavedConversation back;
+            const auto m = sp.best(std::vector<int32_t>{1, 2, 3, 4}, {}, true);
+            check(m.tokens == 3 && sp.take_serial(m.serial, id, {}, back, err) && back.live.gdn == std::vector<uint8_t>(1 << 16, 5) &&
+                  back.stage_images.size() == 1 && back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 6),
+                  "read back with its stage image, byte for byte");
+            check(sp.size() == 0 && !fs::exists(sp.dir() / "conv-1.session") && !fs::exists(sp.dir() / "conv-1.s1.session"),
+                  "a taken entry's files go");
+            sp.close();
+        }
+        fs::path pdir;
+        {
+            ConversationSpill sp;
+            check(sp.open(kroot, 64 << 20, err, nullptr, &id) && sp.persistent() && sp.size() == 0, "the persistent folder opens empty");
+            pdir = sp.dir();
+            check(sp.put(split_img({1, 2, 3}, 5), id, err) && sp.put(split_img({7, 8}, 6), id, err) && sp.size() == 2, "two split entries");
+            check(fs::exists(pdir / "conv-1.s1.session") && fs::exists(pdir / "conv-1.meta"), "the stage file and the index");
+            SavedConversation back;
+            const auto m = sp.best(std::vector<int32_t>{7, 8, 9}, {}, true);
+            check(m.tokens == 2 && sp.take_serial(m.serial, id, {}, back, err) && back.stage_images.size() == 1 &&
+                  back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 7) && sp.size() == 2 &&
+                  fs::exists(pdir / "conv-2.s1.session"), "read back whole; the persistent entry stays");
+            touch(pdir / "conv-9.s1.session");   // a later stage's file no index lists
+            sp.close();
+        }
+        {
+            ConversationSpill sp;
+            size_t adopted = 0;
+            check(sp.open(kroot, 64 << 20, err, nullptr, &id, &adopted) && adopted == 2, "the next start adopts both split entries");
+            check(!fs::exists(pdir / "conv-9.s1.session"), "a stage file no index lists goes at that start");
+            SavedConversation back;
+            const auto m = sp.best(std::vector<int32_t>{1, 2, 3, 4}, {}, true);
+            check(m.tokens == 3 && sp.take_serial(m.serial, id, {}, back, err) && back.stage_images.size() == 1 &&
+                  back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 6), "an adopted split entry reads back whole");
+            std::error_code e2;
+            fs::remove(pdir / "conv-2.s1.session", e2);   // a damaged entry: one stage file lost
+            sp.close();
+        }
+        {
+            ConversationSpill sp;
+            size_t adopted = 0;
+            check(sp.open(kroot, 64 << 20, err, nullptr, &id, &adopted) && adopted == 1 && !fs::exists(pdir / "conv-2.session") &&
+                  !fs::exists(pdir / "conv-2.meta"), "an entry with a stage file missing is not adopted and goes");
+            sp.close();
+        }
+        {
+            ConversationSpill sp;
+            size_t adopted = 0;
+            check(sp.open(kroot, 64 << 20, err, nullptr, &other, &adopted) && adopted == 0 && !fs::exists(pdir / "conv-1.s1.session"),
+                  "other settings: none adopted, their stage files went");
+            sp.close();
+        }
     }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);

@@ -33,6 +33,9 @@ public:
     /// The same with caller-owned device buffers (the prompt path borrowing expert-cache slots).
     bool init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
                        std::string& err);
+    /// [claude] E1049 (STRATA_CONC_READ_WGPS): the stream the products go on from now on (the BLAS handles are re-bound).
+    /// The old stream must be idle (Prefill::swap_compute_stream synchronizes it first).  The dequant side stream stays.
+    void set_stream(void* stream);
 
     /// Y[T, N] (fp32, row stride ldy) = X[T, K] (bf16, row-major) . W[N, K]^T (bf16, row-major).  `beta` = 1 adds.
     /// Below sm_80 (no BF16 tensor cores): Volta converts both to FP16 and runs the FP16 tensor-core GEMM (Turing with

@@ -2,11 +2,14 @@
 // (the draft layer's prompt pass feeds fc_hidden 8 columns a pass: core/mtp.cpp record_front).  GPU, no model.
 //     build/mmvq_cols_probe [n_in n_out reps]
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -70,5 +73,38 @@ int main(int argc, char** argv) {
     std::printf("TIME us per 16 columns (quantize + mmvq, median / min of 7 rounds x %d): one 16-col pass %.1f / %.1f; two 8-col passes %.1f / %.1f; sixteen 1-col passes %.1f / %.1f\n",
                 reps, med(t16), mn(t16), med(t8), mn(t8), med(t1), mn(t1));
     std::printf("RATIO 16-col / 2x8-col = %.3f\n", med(t16) / med(t8));
+    // ---- E1106 arm 2: the int8 tile kernels' Q8_0 down form on R rows against 8-column mmvq passes over the same rows ----
+    for (int R : {8, 16, 64, 128, 256, 512}) {
+        std::vector<float> xr((size_t) R * n_in);
+        for (auto& v : xr) v = nd(rng) * ((rng() % 97) == 0 ? 12.0f : 1.0f);
+        void *dxr, *img, *qs; float *ya, *yb; unsigned long long* gp; int32_t *gs, *ng, *ed, *to;
+        ck(cudaMalloc(&dxr, xr.size() * 4), "xr"); ck(cudaMalloc(&img, (size_t) R * nb * 36 + 4096), "img"); ck(cudaMalloc(&qs, k::native_q8_1_bytes(n_in, 8) + 4096), "qs");
+        ck(cudaMalloc((void**) &ya, (size_t) R * n_out * 4), "ya"); ck(cudaMalloc((void**) &yb, (size_t) R * n_out * 4), "yb");
+        ck(cudaMalloc((void**) &gp, 8), "gp"); ck(cudaMalloc((void**) &gs, 8), "gs"); ck(cudaMalloc((void**) &ng, 4), "ng"); ck(cudaMalloc((void**) &ed, (size_t) R * 4), "ed"); ck(cudaMalloc((void**) &to, 16), "to");
+        const unsigned long long wp = (unsigned long long) (uintptr_t) dw; const int32_t gsv[2] = {0, R}, one = 1;
+        std::vector<int32_t> edv(R); for (int i = 0; i < R; ++i) edv[i] = i;
+        ck(cudaMemcpy(dxr, xr.data(), xr.size() * 4, cudaMemcpyHostToDevice), "xr up"); ck(cudaMemcpy(gp, &wp, 8, cudaMemcpyHostToDevice), "gp up");
+        ck(cudaMemcpy(gs, gsv, 8, cudaMemcpyHostToDevice), "gs up"); ck(cudaMemcpy(ng, &one, 4, cudaMemcpyHostToDevice), "ng up"); ck(cudaMemcpy(ed, edv.data(), (size_t) R * 4, cudaMemcpyHostToDevice), "ed up");
+        const float* fr = (const float*) dxr;
+        auto mm = [&] { for (int c0 = 0; c0 < R; c0 += 8) { k::native_quantize_q8_1(fr + (size_t) c0 * n_in, qs, n_in, 8, s); k::native_mmvq(8, dw, qs, ya + (size_t) c0 * n_out, n_in, n_out, 8, s); } };
+        for (int tm : {4, 8}) {
+            if (tm == 8 && R < 96) continue;
+            auto i8 = [&] { k::native_expert_i8_quantize(fr, R, n_in, img, s); k::native_i8_dense_down(8, n_in, n_out, tm, gp, gs, ng, ed, R, img, to, yb, s); };
+            ck(cudaMemset(yb, 0xff, (size_t) R * n_out * 4), "poison"); mm(); i8(); ck(cudaStreamSynchronize(s), "sync");
+            std::vector<float> ha((size_t) R * n_out), hb(ha.size());
+            ck(cudaMemcpy(ha.data(), ya, ha.size() * 4, cudaMemcpyDeviceToHost), "ya"); ck(cudaMemcpy(hb.data(), yb, hb.size() * 4, cudaMemcpyDeviceToHost), "yb");
+            double se = 0, sr = 0, mx = 0; size_t bad = 0, same = 0;
+            for (size_t i = 0; i < ha.size(); ++i) { if (!(hb[i] == hb[i])) { ++bad; continue; } const double d = (double) ha[i] - hb[i]; se += d * d; sr += (double) ha[i] * ha[i]; mx = std::max(mx, std::fabs(d)); same += std::memcmp(&ha[i], &hb[i], 4) == 0; }
+            for (int w0 = 0; w0 < 3; ++w0) { mm(); i8(); }
+            std::vector<double> ta, tb;
+            const int rp = std::max(20, reps * 8 / R);
+            auto tus = [&](auto&& f) { ck(cudaStreamSynchronize(s), "sync"); const auto t0 = std::chrono::steady_clock::now(); for (int r = 0; r < rp; ++r) f();
+                ck(cudaStreamSynchronize(s), "sync"); return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / rp; };
+            for (int round = 0; round < 7; ++round) { ta.push_back(tus(mm)); tb.push_back(tus(i8)); }
+            std::printf("I8DOWN R %4d tile %d: mmvq 8-col passes %.1f us (%.2f us/row), i8 tile %.1f us (%.2f us/row), ratio %.3f, TOPS %.1f; rel rms %.3e, max abs %.3e, bitwise-equal %zu of %zu, unwritten/NaN %zu\n",
+                        R, tm, med(ta), med(ta) / R, med(tb), med(tb) / R, med(tb) / med(ta), (double) R * n_in * n_out / med(tb) / 1e6, std::sqrt(se / std::max(sr, 1e-30)), mx, same, ha.size(), bad);
+        }
+        cudaFree(dxr); cudaFree(img); cudaFree(qs); cudaFree(ya); cudaFree(yb); cudaFree(gp); cudaFree(gs); cudaFree(ng); cudaFree(ed); cudaFree(to);
+    }
     return d168 == 0 && nan == 0 ? 0 : 1;
 }

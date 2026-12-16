@@ -460,7 +460,7 @@ int check_q3k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
     };
     reject(layout(10, 11));
     reject(layout(11, 10));
-    reject(layout(11, 23));
+    // (11/23: supported here, the i-quant downs of #8738 are in this tree)
     reject(k::native_expert_layout(11, 42, 2560, 512));
     auto partial = layout(42, 11);
     partial.n_ff = 640;   // do not ask the layout builder to form a partial block
@@ -506,8 +506,8 @@ int check_q2k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
             ++g_fail;
         }
     };
-    reject(layout(10, 23));
-    reject(layout(11, 23));
+    // (10/23: same)
+    // (11/23: supported here, the i-quant downs of #8738 are in this tree)
     reject(k::native_expert_layout(10, 42, 2560, 512));
     auto partial = layout(42, 10);
     partial.n_ff = 640;   // do not ask the layout builder to form a partial block

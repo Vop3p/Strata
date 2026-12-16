@@ -12857,9 +12857,14 @@ int main(int argc, char** argv) {
                 const int64_t small = strata::core::ExpertCache::slot_stride(*std::min_element(sized.begin(), sized.end()), slot_guard);
                 int64_t want_slots = (need + small - 1) / small;
                 want_slots += want_slots / 20 + g_lend_keep;
+                // E1101 (S13): that count is the stage's own read only (4191 slots here) - a DP read also lays the foreign session
+                // (STRATA_DP_LAZY, ~1 GiB) and its staged rows in the loan (4376 slots at the request), sizes this point does not
+                // know.  So the rule does what a cache cut short by `room` already does - it takes the room - up to twice that
+                // count (a small model does not take the whole card).
+                want_slots *= 2;
                 pad_cap = want_slots > (int64_t) sized.size() ? (want_slots - (int64_t) sized.size()) * b : 0;
-                std::fprintf(stderr, "strata generate: stage cache spare slots: CUDA%d rule: the largest chunk asks %lld slots, the cache has %zu\n",
-                             st.dev, (long long) want_slots, sized.size());
+                std::fprintf(stderr, "strata generate: stage cache spare slots: CUDA%d rule: up to %lld slots (twice the largest chunk's own loan), the "
+                                     "cache has %zu, room for %lld more\n", st.dev, (long long) want_slots, sized.size(), (long long) ((room - used) / b));
             }
             int64_t added = 0, n_add = 0;
             while (added + b <= pad_cap && used + b <= room) { sized.push_back(big); used += b; added += b; ++n_add; }

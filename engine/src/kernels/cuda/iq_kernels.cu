@@ -6793,6 +6793,10 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     if (tm == 5 && !h_ok) tm = 4;
     // E1102 (upstream 066ec78ce's rdna23_t8, here its own opt-in): STRATA_I8_KQ_TILE8=1 lets Q4_K / Q5_K / Q6_K / Q5_1 take tile 8 too (default: tile 4, as before)
     static const bool kq8 = i8_env_int("STRATA_I8_KQ_TILE8", 0) != 0;
+    if constexpr (i8_fold_type(23)) {
+        static bool said_fold = false;
+        if (!said_fold) { said_fold = true; std::fprintf(stderr, "native_expert_i8: built with STRATA_I8_FOLD: IQ4_XS / Q4_K sub-block scales are folded into the float base (not bit-identical to a build without it)\n"); }
+    }
     const auto t8_ok = [&](int t) { return i8_tile8_type(t) || (kq8 && i8_tile8_kq_type(t)); };
     if (kq8 && tm >= 8 && b_ok && t8_ok((int) L.gu_type) && t8_ok((int) L.d_type) && !(i8_tile8_type((int) L.gu_type) && i8_tile8_type((int) L.d_type))) {
         static bool said = false;

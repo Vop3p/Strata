@@ -455,7 +455,7 @@ int check_q3k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
     };
     reject(layout(10, 11));
     reject(layout(11, 10));
-    reject(layout(11, 23));
+    // (11/23: supported here, the i-quant downs of #8738 are in this tree)
     reject(k::native_expert_layout(11, 42, 2560, 512));
     auto partial = layout(42, 11);
     partial.n_ff = 640;   // do not ask the layout builder to form a partial block
@@ -501,8 +501,8 @@ int check_q2k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
             ++g_fail;
         }
     };
-    reject(layout(10, 23));
-    reject(layout(11, 23));
+    // (10/23: same)
+    // (11/23: supported here, the i-quant downs of #8738 are in this tree)
     reject(k::native_expert_layout(10, 42, 2560, 512));
     auto partial = layout(42, 10);
     partial.n_ff = 640;   // do not ask the layout builder to form a partial block
@@ -598,7 +598,7 @@ int main(int argc, char** argv) {
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
     // sixth wave (upstream #8738; {19, 16} dropped: this tree has no type 19 gate/up; {23, 23} and {12, 23} are GSQ-RCO Q4_K_S pairs): i-quant downs (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS) at q4_lite shape (n_embd 2048, n_ff 512: GSQ-RCO and UD-IQ3_S pairs)
-    for (const auto& pr : std::vector<std::pair<int, int>>{{16, 16}, {17, 17}, {18, 18}, {21, 21}, {22, 22}, {21, 23}, {29, 21}, {23, 23}, {12, 23}}) {
+    for (const auto& pr : std::vector<std::pair<int, int>>{{18, 18}, {21, 21}, {21, 23}, {29, 21}, {23, 23}, {12, 23}}   /* (16/17/22 downs: this tree's grouped reference has no such down kernel) */) {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }

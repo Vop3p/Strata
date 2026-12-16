@@ -57,6 +57,14 @@ __host__ __device__ constexpr int i8_grid_words(int t) { return t == 16 ? 512 : 
 __host__ __device__ constexpr bool i8_two_scales(int t) { return t == 17 || t == 22 || t == 29 || t == 11 || t == 14; }
 __host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 7); }   // (this tree; Q2_K / Q3_K have no tile 8, as upstream #9914 / #9921)
 __host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 10; }
+// E1104 (compile-time research switch, default 0 = the code as it was): the integer sub-block scale of the single-scale formats IQ4_XS / Q4_K goes into the
+// row's float scale at decode (base * scale, once per (row, sub-block)), so the dot loop converts the plain integer sum - one integer multiply less per
+// (row, entry, sub-block); IQ4_XS's was the full 32-bit v_mul_lo_u32.  |sum| <= 32 x 127 x 127 < 2^24: the conversion is exact; the output differs from the
+// default by FP32 rounding of (base * scale) only (not bit-identical).
+#ifndef STRATA_I8_FOLD
+#define STRATA_I8_FOLD 0
+#endif
+__host__ __device__ constexpr bool i8_fold_type(int t) { return STRATA_I8_FOLD != 0 && (t == 23 || t == 12); }
 __host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }   // scale -32..31: |sum x scale| can pass 2^23, plain 32-bit multiply
 __host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
 __host__ __device__ constexpr bool i8_gu_type(int t) {
@@ -601,7 +609,7 @@ __device__ __forceinline__ int i8_row_t(const uint4 (&w)[2], const uint4& rc, co
         s0 = ggml_cuda_dp4a((int) w[1].y, (int) a1.y, s0);
         s0 = ggml_cuda_dp4a((int) w[1].z, (int) a1.z, s0);
         s0 = ggml_cuda_dp4a((int) w[1].w, (int) a1.w, s0);
-        if constexpr (i8_unit_scale(T)) return s0;
+        if constexpr (i8_unit_scale(T) || i8_fold_type(T)) return s0;
         else if constexpr (i8_wide_scale(T)) return s0 * (int) rc.x;
         else return __mul24(s0, (int) rc.x);
     }
@@ -705,6 +713,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
         const int ibs = (st * 4 + wp) & 7;
         i8_pack<T>(r, ibs, w);   // (ib of a 256-value super-block; the K-quants and IQ3_S read it)
         i8_convert<T>(w, grid_rd, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
+        if constexpr (i8_fold_type(T)) base *= (float) m0;
         uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8_LD + wp * 8);
         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
@@ -853,7 +862,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                         s0 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s0);
-                        if constexpr (i8_unit_scale(T)) t = s0;
+                        if constexpr (i8_unit_scale(T) || i8_fold_type(T)) t = s0;
                         else if constexpr (i8_wide_scale(T)) t = s0 * (int) rc[i].x;
                         else t = __mul24(s0, (int) rc[i].x);
                     }
@@ -1130,6 +1139,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         const int ibs = (2 * st + wp) & 7;
         i8_pack<T>(r, ibs, w);
         i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
+        if constexpr (i8_fold_type(T)) base *= (float) m0;
         uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8B_LD + wp * 8);
         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
@@ -1236,7 +1246,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                         s0 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s0);
-                        if constexpr (i8_unit_scale(T)) t = s0;
+                        if constexpr (i8_unit_scale(T) || i8_fold_type(T)) t = s0;
                         else if constexpr (i8_wide_scale(T)) t = s0 * (int) rc[i].x;
                         else t = __mul24(s0, (int) rc[i].x);
                     }

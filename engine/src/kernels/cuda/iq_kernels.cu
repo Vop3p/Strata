@@ -8821,6 +8821,10 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     // E1102 STRATA_I8_KQ_TILE8=1 (opt-in): upstream 066ec78ce's RDNA23 K-quant tile 8 (Q4_K / Q5_K / Q6_K / Q5_1) on a card the
     // RDNA23 name match does not take (RX 6900 XT, gfx1030); same rule (i8_tile8_allowed), default unchanged
     static const bool kq8 = i8_env_int("STRATA_I8_KQ_TILE8", 0) != 0;
+    if constexpr (i8_fold_type(23)) {
+        static bool said_fold = false;
+        if (!said_fold) { said_fold = true; std::fprintf(stderr, "native_expert_i8: built with STRATA_I8_FOLD: IQ4_XS / Q4_K sub-block scales are folded into the float base (not bit-identical to a build without it)\n"); }
+    }
     const bool rdna23_t8 = (strata::core::rdna23_active() || kq8) && b_ok &&
                            i8_smem_bytes(L.gu_type, L.d_type, 8) <= i8_smem_limit();
     if (kq8 && tm >= 8 && rdna23_t8 && i8_tile8_allowed(L.gu_type, L.d_type, true) && !i8_tile8_allowed(L.gu_type, L.d_type, false)) {

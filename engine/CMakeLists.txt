@@ -167,6 +167,13 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
 if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
 endif()
+# E1104: the int8 expert kernels fold IQ4_XS / Q4_K's integer sub-block scale into the float base when the weights are
+# decoded (one integer multiply less per pair in the inner loop; single layer -6..-15% on gfx1030).  Same tier, not
+# bit-identical to the unfolded build (one FP32 rounding moves), so it is a build option, default OFF.
+option(STRATA_I8_FOLD "int8 expert kernels: fold the IQ4_XS / Q4_K sub-block scale into the float base (not bit-identical)" OFF)
+if(STRATA_I8_FOLD)
+  add_compile_definitions(STRATA_I8_FOLD=1)
+endif()
 if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   message(FATAL_ERROR "STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP are separate backends; enable only one")
 endif()

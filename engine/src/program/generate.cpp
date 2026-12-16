@@ -12835,6 +12835,23 @@ int main(int argc, char** argv) {
             sized.push_back((int64_t) nib::slot_bytes(pr.first));
 #endif
         }
+        // [claude] E1101 STRATA_STAGE_CACHE_PAD_MIB=N (opt-in, native pack): a stage's cache has one slot per profiled pair, so a pack
+        // of small blobs (GSQ-RCO Q4_K_S: 6.84 GiB for CUDA1's 4352 pairs) leaves VRAM free and still cannot lend a 16K chunk's
+        // buffers (4376 slots) - the request's chunk is halved and the DP read refused.  Up to N MiB of spare slots (the largest
+        // profiled size) are added after the pairs while they fit `room`; nothing reads them but the prompt path's loan.
+        if (native_pack && sized.size() == st.profile.size() && !sized.empty()) {
+            const char* pv = std::getenv("STRATA_STAGE_CACHE_PAD_MIB");
+            const int64_t pad_cap = pv != nullptr ? (int64_t) std::atoll(pv) * 1048576 : 0;
+            if (pad_cap > 0) {
+                const int64_t big = *std::max_element(sized.begin(), sized.end());
+                const int64_t b = strata::core::ExpertCache::slot_stride(big, slot_guard);
+                int64_t added = 0, n_add = 0;
+                while (added + b <= pad_cap && used + b <= room) { sized.push_back(big); used += b; added += b; ++n_add; }
+                std::fprintf(stderr, "strata generate: STRATA_STAGE_CACHE_PAD_MIB=%lld: CUDA%d expert cache +%lld spare slots (%.0f MiB) after "
+                                     "its %zu profiled pairs (for the prompt path's loan)\n", (long long) (pad_cap / 1048576), st.dev,
+                             (long long) n_add, added / 1048576.0, st.profile.size());
+            }
+        }
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
         // try said.  Nothing changes when the first open works.

@@ -12,6 +12,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
+#include "strata/kernels/i8_q2k.hpp"
 #include "strata/kernels/i8_q3k.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -6726,6 +6727,7 @@ bool i8_q4k_down_on() {
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
     // Q3_K (upstream #9914, opt-in): STRATA_EXPERT_I8_KQUANTS; unset keeps the FP16 path for these layers
     if ((L.gu_type == 11 || L.d_type == 11) && !strata::kernels::i8_q3k_enabled(std::getenv("STRATA_EXPERT_I8_KQUANTS"), L.n_embd, L.n_ff)) return false;
+    if ((L.gu_type == 10 || L.d_type == 10) && !strata::kernels::i8_q2k_enabled(std::getenv("STRATA_EXPERT_I8_KQUANTS"), L.n_embd, L.n_ff)) return false;   // Q2_K (#9921): =2
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || i8_q4k_down_on()) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
@@ -6811,6 +6813,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         case 29: i8_launch<29, true>(tm, a, s); break;
         case 42: i8_launch<42, true>(tm, a, s); break;
 #if 1   // (upstream: STRATA_Q4_OPT builds; this tree has no such macro)
+        case 10: i8_launch<10, true>(tm, a, s); break;
         case 11: i8_launch<11, true>(tm, a, s); break;
 #endif
         case 12: i8_launch<12, true>(tm, a, s); break;
@@ -6824,6 +6827,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
     else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);
+    else if (L.d_type == 10) i8_launch<10, false>(tm, a, s);   // Q2_K down (#9921)
     else if (L.d_type == 11) i8_launch<11, false>(tm, a, s);   // Q3_K down (#9914)
     else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
     else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);

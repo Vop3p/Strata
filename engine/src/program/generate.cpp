@@ -15174,6 +15174,7 @@ int main(int argc, char** argv) {
         // [claude] E1117: =2 keeps E-9 off the concurrent read's chunks (see draft_kv_plan.hpp)
         static const int split_mtp_mode = strata::program::draft_kv::split_env_mode(std::getenv("STRATA_SPLIT_MTP_BATCH"));
         bool conc_read_now = false;   // set around the concurrent read (STRATA_PIPED_CONCURRENT), read by on_chunk
+        int64_t conc_e9_rows = 0;   // [claude] E1119 (=3): the chunk rows this concurrent read's E-9 allocations were made for (0: not made)
         // [claude] STRATA_MTP_PREFILL_TAIL=1 (opt-in, E988): in a DP read that ends the prompt, each GPU's last chunk has its
         // draft layer K/V pass only queued on the drafter's stream (E-4, sync false), so it runs during the refill after the
         // read instead of before it.  The rows it reads (each path's m.R) are in the lent cache slots: the refill copies the
@@ -15208,7 +15209,7 @@ int main(int argc, char** argv) {
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
             bool batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
-                use_mtp, multi_gpu, split_mtp_batch && !mtp_first && strata::program::draft_kv::split_env_allows(split_mtp_mode, conc_read_now) &&
+                use_mtp, multi_gpu, split_mtp_batch && !mtp_first && strata::program::draft_kv::split_env_allows(split_mtp_mode, conc_read_now, T <= conc_e9_rows) &&
                     !strata::program::draft_kv::tls_foreign_path_chunk,
                 strata::core::native_embed() != nullptr);
             if (dkv.try_batched || dkv.why != nullptr) {
@@ -22007,6 +22008,26 @@ int main(int argc, char** argv) {
                     // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and
                     // can wait for the device, #31)
                     if (use_mtp && !mtp.reserve_prefill(C, e)) return false;
+                    // [claude] E1119 STRATA_SPLIT_MTP_BATCH=3: E-9's allocations too (the int8 path's activation buffers grow with
+                    // E-9's 4x-row product, its upload slot is the last stage's), so this read's chunks can take E-9
+                    conc_e9_rows = 0;
+                    if (use_mtp && split_mtp_mode == 3 && multi_gpu) {
+                        const char* rwhy = nullptr;
+                        std::string re;
+                        const bool conc_e9_reserved = stages.back()->sp.reserve_draft_kv(mtp, C, re, &rwhy);
+                        if (conc_e9_reserved) conc_e9_rows = C;
+                        static bool said = false;
+                        if (!said) {
+                            said = true;
+                            if (conc_e9_reserved)
+                                std::fprintf(stderr, "strata batch: STRATA_SPLIT_MTP_BATCH=3: the batched draft K/V's buffers reserved "
+                                                     "for chunks of %lld rows; a read beside decoding slots takes E-9\n", (long long) C);
+                            else
+                                std::fprintf(stderr, "strata batch: STRATA_SPLIT_MTP_BATCH=3: the batched draft K/V could not be reserved "
+                                                     "(%s); a read beside decoding slots keeps the drafter's own pass\n",
+                                             !re.empty() ? re.c_str() : rwhy != nullptr ? rwhy : "no reason given");
+                        }
+                    }
                     if (!sp.reserve_uploads(C))
                         std::fprintf(stderr, "strata batch: the prompt path's pinned upload slots could not be "
                                              "reserved (they grow at first use)\n");

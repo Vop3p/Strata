@@ -1717,6 +1717,8 @@ struct Prefill::Impl {
     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
+    bool draft_dry = false;                  // [claude] E1119: draft_kv runs one batch on zeros and writes no K/V (reserve_draft_kv)
+    int64_t draft_reserved = 0;              // the rows reserve_draft_kv last covered
     uint64_t region_bytes = 0;
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
@@ -3045,7 +3047,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
                   (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
         return decline("the token embedding is not gatherable on this path");
     // the cells the drafter's window can still reach
-    const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
+    const bool dry = m.draft_dry;   // [claude] E1119 (reserve_draft_kv): the largest batch of an n-row chunk, on zeros
+    const int64_t r0 = dry ? 0 : std::max<int64_t>(0, mtp.first_needed() - cell0);
     if (r0 >= n) return true;
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
@@ -3113,7 +3116,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     };
     for (int64_t b0 = r0; b0 < n; b0 += B) {
         const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
-        for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = next_tokens[b0 + i];
+        for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = dry ? 0 : next_tokens[b0 + i];
         const int32_t bh[4] = {0, (int32_t) nb, 0, (int32_t) (nb * g.hc)};
         // #1996: bh is on this stack and tk is refilled every pass: both go up through pinned slots
         if (q8 && m.up_ring.h2d(bnd, bh, sizeof bh, m.cs) != cudaSuccess) {
@@ -3140,7 +3143,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         rms_rows(emb, w_ne, nb, Nn, Nn, EPS, m.cs);
         if (!q8) to_f16(emb, en16, nb * Nn, m.cs);
         proj(emb, en16, w_fe, e2, nb, Nn, Nn, 0);
-        cudaMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, cudaMemcpyDeviceToDevice, m.cs);
+        if (dry) cudaMemsetAsync(hn, 0, (size_t) nb * HCN * 4, m.cs);
+        else cudaMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, cudaMemcpyDeviceToDevice, m.cs);
         if (mtp.hnorm_per_stream())   // --mtp-hnorm stream: as the drafter's own pass (mtp.cpp)
             strata::kernels::native_qsa_rms_norm_grouped(hn, w_nh, hn, (int) Nn, (int) g.hc, (int) (nb * g.hc), EPS, m.cs);
         else
@@ -3163,6 +3167,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             strata::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
             strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
         }
+        if (dry) break;   // (the appends are kernels on buffers that exist: nothing of the drafter's cache is written)
         if (st.kv_q4) {
             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
         } else {
@@ -3174,12 +3179,25 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (dry) return true;
     mtp.ms_prefill += ms_since(t0);
     if (timing)
         std::fprintf(stderr, "strata draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "
                      "the batches %.1f ms, all %.1f ms\n", (long long) n, (long long) cell0, (long long) (cell0 + r0),
                      (long long) B, ms_idle, ms_since(tl0), ms_since(t0));
     return true;
+}
+bool Prefill::reserve_draft_kv(core::MtpDrafter& mtp, int64_t n, std::string& err, const char** why) {
+    Impl& m = *impl_;
+    if (n <= 0) return false;
+    if (m.draft_reserved >= n) return true;
+    m.draft_dry = true;
+    const char* w = nullptr;
+    const bool ok = draft_kv(mtp, nullptr, nullptr, n, 0, err, &w);
+    m.draft_dry = false;
+    if (why != nullptr) *why = w;
+    if (ok) m.draft_reserved = n;
+    return ok;
 }
 namespace {
 // Layer split: STRATA_PREFILL_HELP=1 lends the idle stage's GPU (opt-in: the helped rows are computed in another MMQ

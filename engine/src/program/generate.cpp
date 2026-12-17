@@ -18847,17 +18847,30 @@ int main(int argc, char** argv) {
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
             bool batched = false;
+            // [claude] E1123 STRATA_DP_MTP_PEER=1: a DP read's other path's chunk (this call is on that path's thread) builds
+            // the K/V on its own card and sends the rows over (Prefill::draft_kv_peer) instead of the drafter's own pass
+            static const bool dp_mtp_peer = [] { const char* v = std::getenv("STRATA_DP_MTP_PEER"); return v != nullptr && v[0] == '1'; }();
+            const bool foreign_chunk = strata::program::draft_kv::tls_foreign_path_chunk;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
                 use_mtp, multi_gpu, split_mtp_batch && !mtp_first && strata::program::draft_kv::split_env_allows(split_mtp_mode, conc_read_now, T <= conc_e9_rows) &&
-                    !strata::program::draft_kv::tls_foreign_path_chunk,
+                    (!foreign_chunk || (dp_mtp_peer && stages.size() == 1)),
                 strata::core::native_embed() != nullptr);
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
-                if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                if (dkv.try_batched && foreign_chunk) {
+                    const char* pwhy = nullptr;
+                    batched = sp.draft_kv_peer(mtp, R_rows, nxt.data(), T, p0, e, &pwhy);
+                    static bool said_peer = false;
+                    if (!said_peer && !batched && e.empty()) {
+                        said_peer = true;
+                        std::fprintf(stderr, "strata serve: STRATA_DP_MTP_PEER=1 declined, the drafter's own pass runs for the "
+                                             "other path's chunks: %s\n", pwhy != nullptr ? pwhy : "no reason given");
+                    }
+                } else if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
                 if (multi_gpu) {   // once per process: what this env did
                     static bool said = false;
-                    if (!said && (batched || (e.empty() && why != nullptr))) {
+                    if (!said && !foreign_chunk && (batched || (e.empty() && why != nullptr))) {
                         said = true;
                         if (batched)
                             std::fprintf(stderr, "strata serve: draft layer prompt K/V batched on CUDA%d (E-9 on the layer "

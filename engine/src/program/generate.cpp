@@ -15242,6 +15242,13 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            {   // [claude] E1125 debug (STRATA_DRAFT_KV_COUNT=1): which way each chunk's draft-layer K/V went
+                static const bool kv_count = [] { const char* v = std::getenv("STRATA_DRAFT_KV_COUNT"); return v != nullptr && v[0] == '1'; }();
+                if (kv_count && use_mtp)
+                    std::fprintf(stderr, "strata draft kv count: %lld rows at %lld: %s%s\n", (long long) T, (long long) p0,
+                                 batched ? (foreign_chunk ? "peer E-9" : "E-9") : "own pass",
+                                 conc_read_now ? " (concurrent read)" : "");
+            }
             // [claude] STRATA_MTP_PREFILL_TAIL: a path's last chunk of the read (b's ends it; a's leaves less than its own
             // size, which only the last chunk - the other path's - can be: either plan alternates a, b and ends on b)
             bool tail_q = false;

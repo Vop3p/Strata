@@ -50,25 +50,35 @@ constexpr int I8_NT = 256;
 // 32-value blocks with one scale (the 5th bit of Q5_0 comes from the 32-bit qh word; 16 is subtracted per byte).
 __host__ __device__ constexpr int i8_block_bytes(int t) {
     return t == 16 ? 66 : t == 17 ? 74 : t == 22 ? 82 : t == 18 ? 98 : t == 21 ? 110 : t == 20 ? 18 : t == 42 ? 18 : t == 23 ? 136 : t == 29 ? 56 : t == 6 ? 22 : t == 8 ? 34 :
-           t == 12 ? 144 : t == 13 ? 176 : t == 14 ? 210 : t == 7 ? 24 : 0;
+           t == 10 ? 84 : t == 11 ? 110 : t == 12 ? 144 : t == 13 ? 176 : t == 14 ? 210 : t == 7 ? 24 : 0;
 }
 __host__ __device__ constexpr int i8_block_vals(int t) { return t == 20 || t == 6 || t == 8 || t == 7 ? 32 : t == 42 ? 64 : 256; }
 __host__ __device__ constexpr int i8_grid_words(int t) { return t == 16 ? 512 : t == 17 ? 1024 : t == 22 ? 2048 : t == 18 ? 256 : t == 21 ? 512 : t == 29 ? 2048 : 4; }
-__host__ __device__ constexpr bool i8_two_scales(int t) { return t == 17 || t == 22 || t == 29 || t == 14; }
-__host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7; }
+__host__ __device__ constexpr bool i8_two_scales(int t) { return t == 17 || t == 22 || t == 29 || t == 11 || t == 14; }
+__host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 7); }   // (this tree; Q2_K / Q3_K have no tile 8, as upstream #9914 / #9921)
+__host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 10; }
+// E1104 (compile-time research switch, default 0 = the code as it was): the integer sub-block scale of the single-scale formats IQ4_XS / Q4_K goes into the
+// row's float scale at decode (base * scale, once per (row, sub-block)), so the dot loop converts the plain integer sum - one integer multiply less per
+// (row, entry, sub-block); IQ4_XS's was the full 32-bit v_mul_lo_u32.  |sum| <= 32 x 127 x 127 < 2^24: the conversion is exact; the output differs from the
+// default by FP32 rounding of (base * scale) only (not bit-identical).
+#ifndef STRATA_I8_FOLD
+#define STRATA_I8_FOLD 0
+#endif
+__host__ __device__ constexpr bool i8_fold_type(int t) { return STRATA_I8_FOLD != 0 && (t == 23 || t == 12); }
 __host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }   // scale -32..31: |sum x scale| can pass 2^23, plain 32-bit multiply
 __host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
-__host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8; }   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
-__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 12 || t == 13 || t == 14; }   // (13, 14: Q5_K / Q6_K down of UD-Q4_K_XL; n_ff must be a whole number of 256-value super-blocks, native_expert_i8_supported)
+__host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8 || t == 10 || t == 11; }   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
+__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 10 || t == 11; }   // + the i-quant downs (upstream #8738); (13, 14: Q5_K / Q6_K down of UD-Q4_K_XL; n_ff must be a whole number of 256-value super-blocks, native_expert_i8_supported)
 // Third wave: the K-quants Q4_K (12), Q5_K (13), Q6_K (14) as gate/up and Q5_1 (7) as down.  Q4_K / Q5_K / Q5_1 have a per-32-value minimum: w = base * s * q + min, so
 // sum w x = d_x (base s sum(q a) + min sum(a)): the kernel keeps d_x * sum(a) of every activation block in shared memory (s_as, summed with dp4a when the block is staged) and
-// the decode puts the float `min` (-dmin * m, or + m for Q5_1) in the fourth word of the scale record: one fma more per (row, entry, sub-block).  Q6_K has two int8 scales per 32
-// values and no minimum (the two-scale form).  These formats run on the tile-2..4 kernels only (no tile 8).
-__host__ __device__ constexpr bool i8_min_type(int t) { return t == 12 || t == 13 || t == 7; }
-__host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 12 || t == 13 || t == 14 || t == 7); }
+// the decode puts the float `min` (-dmin * m, or + m for Q5_1) in the fourth word of the scale record: one fma more per (row, entry, sub-block).  Q2_K (10) reuses that shared
+// word to pack two signed 16-value activation sums (int16x2).  Q6_K has two int8 scales per 32 values and no minimum (the two-scale form).  These formats run on the tile-2..4 kernels only (no tile 8).
+// E1102 (upstream 066ec78ce, there under STRATA_RDNA23): the K-quants and Q5_1 that have a tile-8 load (i8_load_bp); opt-in here, STRATA_I8_KQ_TILE8=1
+__host__ __device__ constexpr bool i8_tile8_kq_type(int t) { return t == 12 || t == 13 || t == 14 || t == 7; }
+__host__ __device__ constexpr bool i8_min_type(int t) { return t == 10 || t == 12 || t == 13 || t == 7; }
 // raw words one thread loads for a sub-block, and the packed words the decode reads (Q8_0: the 8 code words and the scale)
-template <int T> constexpr int I8NR = T == 8 ? 9 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;
-template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T == 12 ? 10 : T == 13 || T == 14 ? 18 : 5;
+template <int T> constexpr int I8NR = T == 8 ? 9 : T == 10 ? 10 : T == 11 ? 19 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;
+template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T == 10 || T == 12 ? 10 : T == 11 || T == 13 || T == 14 ? 18 : 5;
 
 // Weight bytes are read through a GLOBAL address-space pointer on HIP: a flat load also counts in lgkmcnt, so every LDS wait of the dot loop then waited
 // for the prefetch that was meant to overlap it (iteration 2 compiled to flat_load + an immediate s_waitcnt vmcnt(0) before the first dot).
@@ -176,6 +186,23 @@ __device__ __forceinline__ void i8_load(I8P blob, const I8Off& of, int st, uint3
 #pragma unroll
             for (int k = 0; k < 8; ++k) r[12 + k] = i8_ldw(b + 16 + 4 * k);
         }
+    } else if constexpr (T == 10) {   // Q2_K (84 bytes: 16 scale/min bytes, 64 low-code bytes, half d, half dmin): 4-byte aligned super-blocks
+        const uint32_t ib = 4 * par + (of.o1 - of.o0);
+        I8P b = blob + bi * 84 + of.o0;
+        I8P q = b + 16 + 32 * par;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) r[k] = i8_ldw(q + 4 * k);
+        r[8] = i8_ld16(b + 2 * ib);
+        r[9] = i8_ldw(b + 80);
+    } else if constexpr (T == 11) {   // Q3_K: odd 110-byte blocks are only 2-byte aligned
+        const uint32_t ib = 4 * par + (of.o1 - of.o0);
+        I8P b = blob + bi * 110 + of.o0;
+        I8P q = b + 32 + 32 * par;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { r[k] = i8_ld32(q + 4 * k); r[8 + k] = i8_ld32(b + 4 * k); }
+        r[16] = i8_ld16(b + 96 + 2 * (ib & 3));
+        r[17] = i8_ld16(b + 104 + 2 * (ib & 1));
+        r[18] = i8_ld16(b + 108);
     } else if constexpr (T == 14) {   // Q6_K (210 bytes, 2-byte aligned: ql 128, qh 64, 16 int8 scales, d): sub-block ib = 4 h + k of the 256 values (h half, k quarter)
         const uint32_t ib = 4 * par + (of.o1 - of.o0), h = ib >> 2, k4 = ib & 3;
         I8P b = blob + bi * 210 + of.o0;
@@ -249,10 +276,18 @@ __device__ __forceinline__ void i8_pack(const uint32_t (&r)[I8NR<T>], int ib, ui
             for (int k = 0; k < 8; ++k) w[8 + k] = r[12 + k];
             w[16] = r[8]; w[17] = sc | (m << 8);
         }
-    } else if constexpr (T == 14) {
+    } else if constexpr (T == 10) {
+#pragma unroll
+        for (int k = 0; k < 10; ++k) w[k] = r[k];
+    } else if constexpr (T == 11 || T == 14) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) w[k] = r[k];
-        w[16] = r[16]; w[17] = r[17];
+        if constexpr (T == 11) {
+            w[16] = i8_q3k_scales(r[16], r[17], ib);
+            w[17] = r[18];
+        } else {
+            w[16] = r[16]; w[17] = r[17];
+        }
     } else if constexpr (T == 7) {
 #pragma unroll
         for (int k = 0; k < 6; ++k) w[k] = r[k];
@@ -326,6 +361,22 @@ __device__ __forceinline__ void i8_convert(const uint32_t (&w)[I8NW<T>], const u
         m0 = m1 = (int) (w[D + 1] & 255u);
         base = i8_half(w[D]);
         if (minv) *minv = -i8_half(w[D] >> 16) * (float) (w[D + 1] >> 8);
+    } else if constexpr (T == 10) {   // Q2_K: pre-multiply 2-bit codes by 4-bit half scales (<= 45, fits int8); m0/m1 hold 4-bit half minima, minv holds -dmin
+        const uint32_t sc0 = w[8] & 255u, sc1 = (w[8] >> 8) & 255u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) q[k] = i8_q2k_codes(w[k], sc0, ib);
+#pragma unroll
+        for (int k = 4; k < 8; ++k) q[k] = i8_q2k_codes(w[k], sc1, ib);
+        m0 = (int) (sc0 >> 4);
+        m1 = (int) (sc1 >> 4);
+        base = i8_half(w[9]);
+        if (minv) *minv = -i8_half(w[9] >> 16);
+    } else if constexpr (T == 11) {   // Q3_K: two signed scales, no minimum
+#pragma unroll
+        for (int k = 0; k < 8; ++k) q[k] = i8_q3k_codes(w[k], w[8 + k], ib);
+        m0 = (int) (w[16] & 255u) - 32;
+        m1 = (int) (w[16] >> 8) - 32;
+        base = i8_half(w[17]);
     } else if constexpr (T == 14) {   // Q6_K: (4 low bits | 2 high bits << 4) - 32; sub-block ib = 4 h + k: the low bits are the nibble (k >> 1), the high bits are bits 2 k of qh
         const int k4 = ib & 3;
 #pragma unroll
@@ -483,7 +534,7 @@ static_assert(I8Smem<16, 2>::bytes <= I8_SMEM_48K && I8Smem<17, 2>::bytes <= I8_
               I8Smem<21, 2>::bytes <= I8_SMEM_48K && I8Smem<22, 2>::bytes <= I8_SMEM_48K && I8Smem<23, 2>::bytes <= I8_SMEM_48K &&
               I8Smem<29, 2>::bytes <= I8_SMEM_48K && I8Smem<20, 2>::bytes <= I8_SMEM_48K && I8Smem<42, 2>::bytes <= I8_SMEM_48K &&
               I8Smem<6, 2>::bytes <= I8_SMEM_48K && I8Smem<8, 2>::bytes <= I8_SMEM_48K && I8Smem<12, 2>::bytes <= I8_SMEM_48K && I8Smem<13, 2>::bytes <= I8_SMEM_48K &&
-              I8Smem<14, 2>::bytes <= I8_SMEM_48K && I8Smem<7, 2>::bytes <= I8_SMEM_48K,
+              I8Smem<10, 2>::bytes <= I8_SMEM_48K && I8Smem<11, 2>::bytes <= I8_SMEM_48K && I8Smem<14, 2>::bytes <= I8_SMEM_48K && I8Smem<7, 2>::bytes <= I8_SMEM_48K,
               "the TM 2 tile of a covered format must fit 48 KB of shared memory per block");
 
 __global__ void __launch_bounds__(256) i8_tiles_kernel(const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups, int bm,
@@ -529,7 +580,7 @@ __device__ __forceinline__ int i8_row_t(const uint4 (&w)[2], const uint4& rc, co
         s0 = ggml_cuda_dp4a((int) w[1].y, (int) a1.y, s0);
         s0 = ggml_cuda_dp4a((int) w[1].z, (int) a1.z, s0);
         s0 = ggml_cuda_dp4a((int) w[1].w, (int) a1.w, s0);
-        if constexpr (i8_unit_scale(T)) return s0;
+        if constexpr (i8_unit_scale(T) || i8_fold_type(T)) return s0;
         else if constexpr (i8_wide_scale(T)) return s0 * (int) rc.x;
         else return __mul24(s0, (int) rc.x);
     }
@@ -633,6 +684,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
         const int ibs = (st * 4 + wp) & 7;
         i8_pack<T>(r, ibs, w);   // (ib of a 256-value super-block; the K-quants and IQ3_S read it)
         i8_convert<T>(w, grid_rd, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
+        if constexpr (i8_fold_type(T)) base *= (float) m0;
         uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8_LD + wp * 8);
         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
@@ -651,7 +703,15 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
             d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
             d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
             s_ad[b * SM::SZ_D + tid] = __uint_as_float(ar[0]);
-            if constexpr (i8_min_type(T)) {   // d_x * the sum of the block's 32 codes (exact integer sum, then one float multiply)
+            if constexpr (T == 10) {   // Q2_K: two independent 16-value signed activation sums packed as int16x2 in one raw 32-bit word
+                int sum0 = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
+#pragma unroll
+                for (int k = 2; k < 5; ++k) sum0 = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum0);
+                int sum1 = ggml_cuda_dp4a((int) ar[5], 0x01010101, 0);
+#pragma unroll
+                for (int k = 6; k < 9; ++k) sum1 = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum1);
+                ((uint32_t*) s_as)[b * SM::SZ_D + tid] = i8_q2k_pack_sums(sum0, sum1);
+            } else if constexpr (i8_min_type(T)) {   // d_x * the sum of the block's 32 codes (exact integer sum, then one float multiply)
                 int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
 #pragma unroll
                 for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
@@ -706,11 +766,22 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                     const float ax = Db[arow * 4 + blk];
                     const uint4 a0 = *(const uint4*) (Ab + arow * I8_LD + blk * 8);
                     const uint4 a1 = *(const uint4*) (Ab + arow * I8_LD + blk * 8 + 4);
+                    int q2_sum0 = 0, q2_sum1 = 0;
+                    if constexpr (T == 10) {
+                        const uint32_t ps = ((const uint32_t*) Sb)[arow * 4 + blk];
+                        q2_sum0 = i8_q2k_sum0(ps);
+                        q2_sum1 = i8_q2k_sum1(ps);
+                    }
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         const int t = i8_row_t<T>(wv[i], rc[i], a0, a1);
                         acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
-                        if constexpr (i8_min_type(T)) acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[arow * 4 + blk], acc[j][i]);
+                        if constexpr (T == 10) {
+                            const int msum = (int) rc[i].x * q2_sum0 + (int) rc[i].y * q2_sum1;
+                            acc[j][i] = fmaf((float) msum, __uint_as_float(rc[i].w) * ax, acc[j][i]);
+                        } else if constexpr (i8_min_type(T)) {
+                            acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[arow * 4 + blk], acc[j][i]);
+                        }
                     }
                 }
             }
@@ -732,6 +803,12 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                 const float ax = Db[arow * 4 + blk];
                 const uint4 a0 = *(const uint4*) (Ab + arow * I8_LD + blk * 8);
                 const uint4 a1 = *(const uint4*) (Ab + arow * I8_LD + blk * 8 + 4);
+                int q2_sum0 = 0, q2_sum1 = 0;
+                if constexpr (T == 10) {
+                    const uint32_t ps = ((const uint32_t*) Sb)[arow * 4 + blk];
+                    q2_sum0 = i8_q2k_sum0(ps);
+                    q2_sum1 = i8_q2k_sum1(ps);
+                }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     int s0 = i8_dot0((int) wv[i][0].x, (int) a0.x);
@@ -750,12 +827,17 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                         s0 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s0);
-                        if constexpr (i8_unit_scale(T)) t = s0;
+                        if constexpr (i8_unit_scale(T) || i8_fold_type(T)) t = s0;
                         else if constexpr (i8_wide_scale(T)) t = s0 * (int) rc[i].x;
                         else t = __mul24(s0, (int) rc[i].x);
                     }
                     acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
-                    if constexpr (i8_min_type(T)) acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[arow * 4 + blk], acc[j][i]);
+                    if constexpr (T == 10) {
+                        const int msum = (int) rc[i].x * q2_sum0 + (int) rc[i].y * q2_sum1;
+                        acc[j][i] = fmaf((float) msum, __uint_as_float(rc[i].w) * ax, acc[j][i]);
+                    } else if constexpr (i8_min_type(T)) {
+                        acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[arow * 4 + blk], acc[j][i]);
+                    }
                 }
             }
         }
@@ -867,14 +949,33 @@ struct I8BSmem {
     static constexpr int ROWS = (V & 2) ? 64 : 128;
     static constexpr int NB = (V & 8) ? 1 : 2;   // stage buffers (S6-C V & 8: one)
     static constexpr int SZ_W = ROWS * I8B_LD, SZ_A = (V & 1) ? 0 : 128 * I8B_LD, SZ_R = 2 * ROWS * 4, SZ_D = (V & 1) ? 0 : 2 * 128;
-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + NB * SZ_W, o_r = o_a + NB * SZ_A, o_d = o_r + NB * SZ_R, o_src = o_d + NB * SZ_D,
+    static constexpr int SZ_S = i8_min_type(T) ? 2 * 128 : 0;   // E1102: the activation sums of the minimum formats (V 0 only: they have no variant)
+    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + NB * SZ_W, o_r = o_a + NB * SZ_A, o_d = o_r + NB * SZ_R, o_s = o_d + NB * SZ_D, o_src = o_s + NB * SZ_S,
                          total = (o_src + I8B_BM + 3) / 4 * 4;
     static constexpr size_t bytes = (size_t) total * 4;
 };
 // the raw pieces of sub-block `ib` of the block at bp (one load per piece, see i8_load for the stage-uniform form used by the other tiles)
 template <int T>
 __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>]) {
-    if constexpr (T == 23) {
+    if constexpr (T == 12 || T == 13) {   // E1102 (upstream 066ec78ce): as i8_load's Q4_K / Q5_K pieces
+        constexpr uint32_t QS = T == 12 ? 16 : 48;
+        I8P q = bp + QS + 32 * ((uint32_t) ib >> 1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) r[k] = i8_ldw(q + 4 * k);
+        r[8] = i8_ldw(bp); r[9] = i8_ldw(bp + 4); r[10] = i8_ldw(bp + 8); r[11] = i8_ldw(bp + 12);
+        if constexpr (T == 13) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) r[12 + k] = i8_ldw(bp + 16 + 4 * k);
+        }
+    } else if constexpr (T == 14) {
+        const uint32_t h = (uint32_t) ib >> 2, k4 = (uint32_t) ib & 3u;
+        I8P ql = bp + 64 * h + 32 * (k4 & 1u), qh = bp + 128 + 32 * h;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { r[k] = i8_ld32(ql + 4 * k); r[8 + k] = i8_ld32(qh + 4 * k); }
+        r[16] = i8_ld16(bp + 192 + 2 * ib); r[17] = i8_ld16(bp + 208);
+    } else if constexpr (T == 7) {
+        r[0] = i8_ldw(bp + 8); r[1] = i8_ldw(bp + 12); r[2] = i8_ldw(bp + 16); r[3] = i8_ldw(bp + 20); r[4] = i8_ldw(bp + 4); r[5] = i8_ldw(bp);
+    } else if constexpr (T == 23) {
         r[0] = i8_ld32(bp + 8 + 16 * ib); r[1] = i8_ld32(bp + 12 + 16 * ib); r[2] = i8_ld32(bp + 16 + 16 * ib); r[3] = i8_ld32(bp + 20 + 16 * ib);
         r[4] = i8_ld32(bp); r[5] = i8_ld32(bp + 4);
     } else if constexpr (T == 29) {
@@ -920,6 +1021,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     uint32_t* const s_a = smem + SM::o_a;
     uint32_t* const s_r = smem + SM::o_r;
     float* const s_ad = (float*) (smem + SM::o_d);
+    float* const s_as = (float*) (smem + SM::o_s);   // E1102: the minimum formats' d_x * sum of the block's 32 codes
     int* const s_src = (int*) (smem + SM::o_src);
 
     const int ng = *n_groups;
@@ -995,13 +1097,15 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         if (!w_thr) return;
         uint32_t q[8], w[I8NW<T>];
         int m0, m1;
-        float base;
-        i8_pack<T>(r, (2 * st + wp) & 7, w);
-        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base);
+        float base, minv = 0.0f;
+        const int ibs = (2 * st + wp) & 7;
+        i8_pack<T>(r, ibs, w);
+        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
+        if constexpr (i8_fold_type(T)) base *= (float) m0;
         uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8B_LD + wp * 8);
         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
-        *(uint4*) (s_r + b * SM::SZ_R + (wp * ROWS + wr) * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), 0u);
+        *(uint4*) (s_r + b * SM::SZ_R + (wp * ROWS + wr) * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), __float_as_uint(minv));
     };
     auto load_a = [&](int st, uint32_t (&ar)[9]) {
         if constexpr (YS) return;
@@ -1015,6 +1119,12 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
         d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
         s_ad[b * SM::SZ_D + ba * 128 + ea] = __uint_as_float(ar[0]);
+        if constexpr (i8_min_type(T)) {
+            int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
+#pragma unroll
+            for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
+            s_as[b * SM::SZ_S + ba * 128 + ea] = __uint_as_float(ar[0]) * (float) sum;
+        }
     };
 
     float acc[16][NRW];
@@ -1047,6 +1157,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         const uint32_t* const Ab = s_a + b * SM::SZ_A;
         const uint32_t* const Rb = s_r + b * SM::SZ_R;
         const float* const Db = s_ad + b * SM::SZ_D;
+        const float* const Sb = s_as + b * SM::SZ_S;   // (the minimum formats only)
         auto blk_body = [&](int blk) __attribute__((always_inline)) {
             uint4 rc[NRW], wv[NRW][2];
 #pragma unroll
@@ -1090,11 +1201,12 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                         s0 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s0);
-                        if constexpr (i8_unit_scale(T)) t = s0;
+                        if constexpr (i8_unit_scale(T) || i8_fold_type(T)) t = s0;
                         else if constexpr (i8_wide_scale(T)) t = s0 * (int) rc[i].x;
                         else t = __mul24(s0, (int) rc[i].x);
                     }
                     acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
+                    if constexpr (i8_min_type(T)) acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[blk * 128 + e], acc[j][i]);
                 }
             }}
         };
@@ -1275,9 +1387,10 @@ size_t i8_sm(int tm, bool gg = false) {
 size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
     const size_t a = gu == 16 ? i8_sm<16>(tm, gg) : gu == 17 ? i8_sm<17>(tm, gg) : gu == 18 ? i8_sm<18>(tm, gg) : gu == 21 ? i8_sm<21>(tm, gg) : gu == 23 ? i8_sm<23>(tm, gg) :
                      gu == 29 ? i8_sm<29>(tm, gg) : gu == 42 ? i8_sm<42>(tm, gg) : gu == 12 ? i8_sm<12>(tm, gg) : gu == 13 ? i8_sm<13>(tm, gg) : gu == 14 ? i8_sm<14>(tm, gg) :
-                     gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
+                     gu == 10 ? i8_sm<10>(tm, gg) : gu == 11 ? i8_sm<11>(tm, gg) : gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
     const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
-                     dt == 14 ? i8_sm<14>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : i8_sm<42>(tm, gg);
+                     dt == 14 ? i8_sm<14>(tm, gg) : dt == 10 ? i8_sm<10>(tm, gg) : dt == 11 ? i8_sm<11>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 16 ? i8_sm<16>(tm, gg) : dt == 17 ? i8_sm<17>(tm, gg) : dt == 18 ? i8_sm<18>(tm, gg) :
+                     dt == 21 ? i8_sm<21>(tm, gg) : dt == 22 ? i8_sm<22>(tm, gg) : dt == 23 ? i8_sm<23>(tm, gg) : i8_sm<42>(tm, gg);   // (the i-quant downs, #8738)
     return a > b ? a : b;
 }
 int i8_env_int(const char* name, int dflt);
@@ -1328,7 +1441,7 @@ void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }   // the Volta tensor-core form (native_expert_i8 takes tile 5 only on a compute capability 7.0 card)
     }
 #endif
-    if constexpr (i8_tile8_type(T)) {
+    if constexpr (i8_tile8_type(T) || i8_tile8_kq_type(T)) {   // (a K-quant gets tile 8 only from native_expert_i8's STRATA_I8_KQ_TILE8 pick)
         if (tm == 8) { i8b_launch<T, GU>(a, s); return; }
     }
     if (tm <= 2) i8_launch_tm<T, GU, 2>(a, s);

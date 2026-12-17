@@ -707,6 +707,10 @@ const std::vector<Pair>& all_pairs() {
         {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K"},
         // Qwen4-35B-A3B UD-IQ4_XS: IQ4_XS gate/up, Q4_K down (the int8 kernels take it with STRATA_I8_Q4K_DOWN=1)
         {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
+        // GSQ-RCO Q4_K_S (E1102): the other pairs of its 40 layers (Q2_K / Q3_K gate/up with STRATA_EXPERT_I8_KQUANTS)
+        {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, "IQ4_XS / IQ4_XS"}, {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K / Q4_K"},
+        {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, "Q4_K / IQ4_XS"},     {GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, "Q3_K / IQ4_XS"},
+        {GGML_TYPE_Q2_K, GGML_TYPE_IQ4_XS, "Q2_K / IQ4_XS"},     {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, "Q3_K / Q4_K"},
         // NVFP4 (ModelOpt packs: Strata's GPTQ pack, NVIDIA's): NVFP4 gate/up and down, the blob's tail = the per-expert scales
         {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
     return pairs;

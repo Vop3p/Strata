@@ -10134,6 +10134,45 @@ int main(int argc, char** argv) {
             used += b;
             sized.push_back((int64_t) nib::slot_bytes(pr.first));
         }
+        // [claude] E1101: a stage's cache has one slot per profiled pair, so a pack of small blobs (GSQ-RCO Q4_K_S: 6.84 GiB for
+        // CUDA1's 4352 pairs) leaves VRAM free and still cannot lend the largest chunk's buffers (4376 slots at 16384 tokens) - the
+        // request's chunk is halved and the DP read refused.  Rule (native pack, every profiled pair fits, the prompt path borrows):
+        // spare slots of the largest profiled size are added after the pairs until the cache holds the bytes the largest chunk
+        // needs (Prefill::bytes_needed at --prefill-chunk) plus the kept head (g_lend_keep slots) plus 2%, while they fit `room`.
+        // A cache that is already that large, or that `room` cut short of its pairs, is unchanged.
+        // STRATA_STAGE_CACHE_PAD_MIB=N overrides the rule: N MiB of spare slots (0: none).
+        if (native_pack && sized.size() == st.profile.size() && !sized.empty()) {
+            const char* pv = std::getenv("STRATA_STAGE_CACHE_PAD_MIB");
+            const int64_t big = *std::max_element(sized.begin(), sized.end());
+            const int64_t b = strata::core::ExpertCache::slot_stride(big, slot_guard);
+            int64_t pad_cap = 0;
+            int64_t need = 0;
+            if (pv != nullptr) pad_cap = (int64_t) std::atoll(pv) * 1048576;
+            else if (o.prefill_chunk > 0 && pf_borrow) {
+                // counted in slots as the loan is (cache_slots_for at the request): the chunk's bytes over the smallest profiled
+                // slot, plus the kept head, plus 5% (the request's tail and the slots' mixed sizes move the count; E1101: the bytes
+                // alone came out below the 4376 slots the 16K request asked of a 4352-slot cache)
+                need = (int64_t) strata::prefill::Prefill::bytes_needed(g, st.ss, o.prefill_chunk, true);
+                const int64_t small = strata::core::ExpertCache::slot_stride(*std::min_element(sized.begin(), sized.end()), slot_guard);
+                int64_t want_slots = (need + small - 1) / small;
+                want_slots += want_slots / 20 + g_lend_keep;
+                // E1101 (S13): that count is the stage's own read only (4191 slots here) - a DP read also lays the foreign session
+                // (STRATA_DP_LAZY, ~1 GiB) and its staged rows in the loan (4376 slots at the request), sizes this point does not
+                // know.  So the rule does what a cache cut short by `room` already does - it takes the room - up to twice that
+                // count (a small model does not take the whole card).
+                want_slots *= 2;
+                pad_cap = want_slots > (int64_t) sized.size() ? (want_slots - (int64_t) sized.size()) * b : 0;
+                std::fprintf(stderr, "strata generate: stage cache spare slots: CUDA%d rule: up to %lld slots (twice the largest chunk's own loan), the "
+                                     "cache has %zu, room for %lld more\n", st.dev, (long long) want_slots, sized.size(), (long long) ((room - used) / b));
+            }
+            int64_t added = 0, n_add = 0;
+            while (added + b <= pad_cap && used + b <= room) { sized.push_back(big); used += b; added += b; ++n_add; }
+            if (pv != nullptr || n_add > 0 || pad_cap > 0)
+                std::fprintf(stderr, "strata generate: stage cache spare slots: CUDA%d +%lld slots (%.0f MiB) after its %zu profiled pairs, for the "
+                                     "prompt path's loan (%s; the largest chunk needs %.0f MiB)\n", st.dev, (long long) n_add, added / 1048576.0,
+                             st.profile.size(), pv != nullptr ? "STRATA_STAGE_CACHE_PAD_MIB" : pad_cap > added ? "rule, cut by the room" : "rule",
+                             need / 1048576.0);
+        }
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
         // try said.  Nothing changes when the first open works.

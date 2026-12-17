@@ -28,6 +28,12 @@ int main() {
     check(!dkv::split_env_on("off"), "text that is not a number is off");
     check(dkv::split_env_on("1"), "1 is on");
     check(dkv::split_env_on("2"), "any other whole number is on");
+    // [claude] E1117: mode 2
+    check(dkv::split_env_mode(nullptr) == 0 && dkv::split_env_mode("1") == 1 && dkv::split_env_mode("2") == 2, "the mode is the number");
+    check(dkv::split_env_blocks_concurrent(1) && !dkv::split_env_blocks_concurrent(2) && !dkv::split_env_blocks_concurrent(0), "only mode 2 leaves the concurrent read on");
+    check(dkv::split_env_allows(1, true) && dkv::split_env_allows(1, false), "mode 1: every read");
+    check(dkv::split_env_allows(2, false) && !dkv::split_env_allows(2, true), "mode 2: not the concurrent read's chunks");
+    check(!dkv::split_env_allows(0, false), "off is off");
 
     for (const bool env : {false, true})
         for (const bool native : {false, true}) {

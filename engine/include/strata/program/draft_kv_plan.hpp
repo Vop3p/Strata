@@ -26,6 +26,11 @@ inline bool split_env_blocks_concurrent(int mode) { return mode != 0 && mode != 
 /// Does this chunk try E-9?  `concurrent_read`: the chunk belongs to a read on the concurrent path.
 inline bool split_env_allows(int mode, bool concurrent_read) { return mode != 0 && !(mode == 2 && concurrent_read); }
 
+/// [claude] E1120: set by the DP read's wrap (prefill.cpp, STRATA_DP_MTP_ALL) while it calls the drafter's chunk callback
+/// from the OTHER path's thread: E-9 would carve the drafter's stage's scratch region under that stage's chunk in
+/// flight, so such a chunk keeps the drafter's own pass (which does not touch the region).
+inline thread_local bool tls_foreign_path_chunk = false;
+
 struct Plan {
     bool try_batched = false;      ///< call Prefill::draft_kv for this chunk
     const char* why = nullptr;     ///< when `try_batched` is false only because of a missing prerequisite: what is missing

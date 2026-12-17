@@ -123,6 +123,7 @@ bool ple_batch_enabled() {
 
 #include <cuda_runtime.h>
 
+#include "strata/program/draft_kv_plan.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -10458,7 +10459,14 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
         auto orig = b.on_chunk;
         std::shared_ptr<DpLink> link = a.dp_link_;
         const int drafter_dev = b.impl_->device;
-        static const bool hand_over = [] { const char* v = std::getenv("STRATA_SPLIT_MTP_BATCH"); return v != nullptr && std::atoi(v) != 0; }();
+        // [claude] E1120: the hand-over made the other path wait for this one's next chunk boundary (128K: CUDA1's compute
+        // stream waited 1076 ms on its events against 90, prompt -2.6%).  Default now: the other path's chunks keep the
+        // drafter's own pass (draft_kv::tls_foreign_path_chunk), called from their own thread as before; this path's
+        // chunks take E-9.  STRATA_DP_MTP_HANDOVER=1 keeps the hand-over (the A/B).
+        static const bool hand_over = [] {
+            const char* v = std::getenv("STRATA_SPLIT_MTP_BATCH"); const char* h = std::getenv("STRATA_DP_MTP_HANDOVER");
+            return v != nullptr && std::atoi(v) != 0 && h != nullptr && h[0] == '1';
+        }();
         const std::thread::id b_thread = std::this_thread::get_id();   // (b.run_impl runs on this thread, a's on its own)
         if (hand_over) {
             static bool said = false;
@@ -10502,7 +10510,9 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
                 if (aborted()) { e = "prefill DP: the other path stopped (the drafter's chunks)"; return false; }
             }
             const core::OnDevice on(drafter_dev);
+            strata::program::draft_kv::tls_foreign_path_chunk = !on_b;   // (read by generate.cpp's on_chunk, on this thread)
             const bool ok = orig(R, T, p0, e);
+            strata::program::draft_kv::tls_foreign_path_chunk = false;
             ord->next = p0 + T;
             ord->cv.notify_all();
             return ok;

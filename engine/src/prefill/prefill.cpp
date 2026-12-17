@@ -863,7 +863,25 @@ inline int ring_slots(size_t T) {
     // budget the auto scan chose for chunks past the size 0.1.39's rule would have picked (set_ring_budget)
     const int pinned_ring = g_pinned_share >= 0.9 ? (fused_ring() ? 1024 : 384) : 96;
     const bool budget = ring_bytes_on() && g_ring_budget > 0 && (int64_t) T > g_ring_small_max;
-    const int r = v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
+    int r = v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
+    // [claude] E1108c: STRATA_SPLIT_RING_DP=<slots> (opt-in): a layer split's ring override only for chunks of STRATA_SPLIT_RING_DP_MIN tokens
+    // and more (default 8192) - the DP read's layouts, where every expert of the other GPU's layers streams through the ring and 96 slots
+    // (the split's rule when its experts are resident) hold a fifth of a layer: the copy thread stops after 96 blobs until the compute
+    // stream has used them ("wait copy").  The layer-split read's own chunks keep the split's ring, so their loan does not grow.
+    // Staging depth only: nothing computed changes.
+    if (!v && g_ring_override > 0) {
+        static const int dp_ring = [] { const char* e = std::getenv("STRATA_SPLIT_RING_DP"); return e ? std::atoi(e) : 0; }();
+        static const int64_t dp_min = [] { const char* e = std::getenv("STRATA_SPLIT_RING_DP_MIN"); const int64_t t = e ? std::atoll(e) : 0; return t > 0 ? t : (int64_t) 8192; }();
+        if (dp_ring > 0 && (int64_t) T >= dp_min) {
+            static const bool said = [] {
+                std::fprintf(stderr, "strata prefill: STRATA_SPLIT_RING_DP=%d: chunks of %lld tokens and more stream through a %d-slot ring (the "
+                                     "layer split's own chunks keep its %d slots)\n", dp_ring, (long long) dp_min, dp_ring, g_ring_override);
+                return true;
+            }();
+            (void) said;
+            r = dp_ring;
+        }
+    }
     if (v && r == STAGE) return STAGE; // Explicit opt-in to routed-only staging, including large chunks.
     const int big = r < 16 ? 16 : r > ring_cap() ? ring_cap() : r;
     return (int64_t) T >= stream_all_min() ? big : STAGE;

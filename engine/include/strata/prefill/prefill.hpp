@@ -72,6 +72,14 @@ public:
     /// there waits for the device).  Before the read, with nothing of this path in flight.  True: draft_kv will take
     /// such chunks and allocate nothing; false: it would decline (`why`) or the dry batch failed (`err`).
     bool reserve_draft_kv(core::MtpDrafter& mtp, int64_t n, std::string& err, const char** why = nullptr);
+    /// [claude] E1123 (STRATA_DP_MTP_PEER=1): draft_kv for a path on ANOTHER card than the drafter's (the DP read's other
+    /// path): the same products on this path's card, GEMMs and idle scratch, from copies of the drafter's ten tensors
+    /// made here once (~20 MiB), `R_rows` on this card; the K and V rows then go to the drafter's card in batches
+    /// (peer copies into a small staging buffer there) and are appended on the drafter's stream.  So the other path's
+    /// chunks no longer run the drafter's own pass on the drafter's card beside that card's chunk in flight.
+    /// Same returns as draft_kv.
+    bool draft_kv_peer(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                       std::string& err, const char** why = nullptr);
     Prefill();
     ~Prefill();
     Prefill(const Prefill&) = delete;

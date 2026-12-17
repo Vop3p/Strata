@@ -1719,6 +1719,15 @@ struct Prefill::Impl {
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     bool draft_dry = false;                  // [claude] E1119: draft_kv runs one batch on zeros and writes no K/V (reserve_draft_kv)
     int64_t draft_reserved = 0;              // the rows reserve_draft_kv last covered
+    // [claude] E1123 draft_kv_peer: this call is for a drafter on another card; its tensors' copies here, the staging there
+    bool draft_peer = false;
+    struct DraftPeer {
+        const core::MtpDrafter* of = nullptr;
+        void* t[10] = {};                    // ne, fe, nh, fh, hn, dn, up, k, v, kn on this path's card
+        float* stK = nullptr;                // on the drafter's card: kPeerRows x KV each
+        float* stV = nullptr;
+        int dev = -1;                        // the drafter's card
+    } dpeer;
     uint64_t region_bytes = 0;
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
@@ -3024,11 +3033,14 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     if (st.kv_mode != 0 && !(st.kv_mode == 2 && ring_ok))
         return decline(st.kv_mode == 2 ? "the drafter's K/V is a ring and STRATA_MTP_BATCH_RING=0" : "the drafter's K/V mode is not paged/ring");
     if (st.kv_hybrid) return decline("the drafter's K/V is hybrid (kv_hybrid)");
-    if (mtp.device() != m.device) return decline("the drafter is on another device than this prefill path");
+    const bool peer = m.draft_peer;   // [claude] E1123: the drafter is on another card (draft_kv_peer)
+    if (!peer && mtp.device() != m.device) return decline("the drafter is on another device than this prefill path");
+    if (peer && (mtp.device() == m.device || mtp.device() < 0 || m.device < 0)) return decline("draft_kv_peer: the drafter is on this path's card");
     const auto t0 = Clock::now();
     const core::ModelGeometry& g = *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
     constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
+    constexpr int64_t kPeerRows = 4096;   // a peer batch: 2 x 4096 x KV floats of staging on the drafter's card
     const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
     const void* w_fe = mtp.tensor_q8("fc_embedding.weight");
     const float* w_nh = mtp.tensor_f32("pre_fc_norm_hidden.weight");
@@ -3041,6 +3053,44 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     const float* w_kn = mtp.tensor_f32("self_attn.k_norm.weight");
     if (!w_ne || !w_fe || !w_nh || !w_fh || !w_hn || !w_dn || !w_up || !w_k || !w_v || !w_kn)
         return decline("a drafter tensor is missing (Q8_0 projections / norms)");
+    if (peer) {
+        // the ten tensors on this card (once per drafter) and the staging on the drafter's; a Q8_0 matrix is rows x
+        // (cols / 32) blocks of 34 bytes.  A DP read runs with no slot decoding, so allocating on this thread is safe.
+        Impl::DraftPeer& dp = m.dpeer;
+        if (dp.of != &mtp) {
+            if (Nn % 32 != 0) return decline("draft_kv_peer: n_embd is not a multiple of 32");
+            const auto q8b = [](int64_t rows, int64_t cols) { return (size_t) (rows * (cols / 32) * 34); };
+            const void* src[10] = {w_ne, w_fe, w_nh, w_fh, w_hn, w_dn, w_up, w_k, w_v, w_kn};
+            const size_t bytes[10] = {(size_t) Nn * 4, q8b(Nn, Nn), (size_t) HCN * 4, q8b(Nn, Nn), (size_t) HCN * 4,
+                                      (size_t) LR * HCN * 2, (size_t) HCN * LR * 2, q8b(KV, Nn), q8b(KV, Nn),
+                                      (size_t) g.head_dim * 4};
+            bool ok = true;
+            for (int i = 0; i < 10 && ok; ++i) {
+                if (dp.t[i] != nullptr) { cudaFree(dp.t[i]); dp.t[i] = nullptr; }
+                ok = cudaMalloc(&dp.t[i], bytes[i]) == cudaSuccess &&
+                     cudaMemcpyPeer(dp.t[i], m.device, src[i], mtp.device(), bytes[i]) == cudaSuccess;
+            }
+            if (ok && dp.stK == nullptr) {
+                const core::OnDevice on_drafter(mtp.device());
+                ok = cudaMalloc((void**) &dp.stK, (size_t) kPeerRows * KV * 4) == cudaSuccess &&
+                     cudaMalloc((void**) &dp.stV, (size_t) kPeerRows * KV * 4) == cudaSuccess;
+            }
+            if (!ok) {
+                (void) cudaGetLastError();
+                return decline("draft_kv_peer: no memory for the drafter's tensors on this card or the staging on the drafter's");
+            }
+            dp.of = &mtp;
+            dp.dev = mtp.device();
+            std::fprintf(stderr, "strata prefill DP: STRATA_DP_MTP_PEER=1: the other path's chunks build the draft layer's K/V on "
+                                 "CUDA%d (the drafter's ten tensors copied there, %.1f MiB) and send the rows to CUDA%d in batches "
+                                 "of up to %lld\n", m.device,
+                         (double) (bytes[0] + bytes[1] + bytes[2] + bytes[3] + bytes[4] + bytes[5] + bytes[6] + bytes[7] + bytes[8] + bytes[9]) / 1048576.0,
+                         dp.dev, (long long) kPeerRows);
+        }
+        w_ne = (const float*) dp.t[0]; w_fe = dp.t[1]; w_nh = (const float*) dp.t[2]; w_fh = dp.t[3];
+        w_hn = (const float*) dp.t[4]; w_dn = (const uint16_t*) dp.t[5]; w_up = (const uint16_t*) dp.t[6];
+        w_k = dp.t[7]; w_v = dp.t[8]; w_kn = (const float*) dp.t[9];
+    }
     const core::NativeEmbed* nemb = core::native_embed();
     const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
     if (!nemb && (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
@@ -3064,6 +3114,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
     if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
         B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
+    if (peer) B = std::min<int64_t>(B, kPeerRows);
     if (B < 64) return decline("too little scratch for a 64-row batch");
     uint8_t* q = m.region;
     auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
@@ -3168,6 +3219,29 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
         }
         if (dry) break;   // (the appends are kernels on buffers that exist: nothing of the drafter's cache is written)
+        if (peer) {
+            // [claude] E1123: the rows to the drafter's card (pushed on this path's stream), the append there on the
+            // drafter's stream; the staging is this batch's until that append has run
+            if (cudaMemcpyPeerAsync(m.dpeer.stK, m.dpeer.dev, Kc, m.device, (size_t) nb * KV * 4, m.cs) != cudaSuccess ||
+                cudaMemcpyPeerAsync(m.dpeer.stV, m.dpeer.dev, Vc, m.device, (size_t) nb * KV * 4, m.cs) != cudaSuccess ||
+                cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: the draft layer's K/V rows to the drafter's card: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            const core::OnDevice on_drafter(m.dpeer.dev);
+            void* const ds = (void*) mtp.stream();
+            if (st.kv_q4) {
+                strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, m.dpeer.stK, m.dpeer.stV, s, ds, &st.host);
+            } else {
+                kv_append(m.dpeer.stK, m.dpeer.stV, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                          st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, ds, &st.host);
+            }
+            if (cudaStreamSynchronize((cudaStream_t) ds) != cudaSuccess) {
+                err = std::string("prefill: the draft layer's K/V append on the drafter's card: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            continue;
+        }
         if (st.kv_q4) {
             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
         } else {
@@ -3180,12 +3254,20 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         return false;
     }
     if (dry) return true;
-    mtp.ms_prefill += ms_since(t0);
+    if (!peer) mtp.ms_prefill += ms_since(t0);   // (a peer call runs on the other path's thread)
     if (timing)
         std::fprintf(stderr, "strata draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "
                      "the batches %.1f ms, all %.1f ms\n", (long long) n, (long long) cell0, (long long) (cell0 + r0),
                      (long long) B, ms_idle, ms_since(tl0), ms_since(t0));
     return true;
+}
+bool Prefill::draft_kv_peer(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                            std::string& err, const char** why) {
+    Impl& m = *impl_;
+    m.draft_peer = true;
+    const bool ok = draft_kv(mtp, R_rows, next_tokens, n, cell0, err, why);
+    m.draft_peer = false;
+    return ok;
 }
 bool Prefill::reserve_draft_kv(core::MtpDrafter& mtp, int64_t n, std::string& err, const char** why) {
     Impl& m = *impl_;

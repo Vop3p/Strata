@@ -22,9 +22,15 @@ inline bool split_env_on(const char* value) { return value != nullptr && std::at
 /// the concurrent read off.  `1` (and any other number): as before, every read, and no concurrent read.
 inline int split_env_mode(const char* value) { return value != nullptr ? std::atoi(value) : 0; }
 /// Does this value keep the concurrent read off (the batched K/V frees on the read's thread)?  Mode 2 does not.
-inline bool split_env_blocks_concurrent(int mode) { return mode != 0 && mode != 2; }
+/// [claude] E1119: `3`: as 2, and a read on the concurrent path takes E-9 too once its allocations were made before the
+/// read (Prefill::reserve_draft_kv, `reserved`); where they could not be, that read keeps the drafter's own pass.
+inline bool split_env_blocks_concurrent(int mode) { return mode != 0 && mode != 2 && mode != 3; }
 /// Does this chunk try E-9?  `concurrent_read`: the chunk belongs to a read on the concurrent path.
-inline bool split_env_allows(int mode, bool concurrent_read) { return mode != 0 && !(mode == 2 && concurrent_read); }
+inline bool split_env_allows(int mode, bool concurrent_read, bool reserved = false) {
+    if (mode == 0) return false;
+    if (!concurrent_read) return true;
+    return mode == 3 ? reserved : mode != 2;
+}
 
 /// [claude] E1120: set by the DP read's wrap (prefill.cpp, STRATA_DP_MTP_ALL) while it calls the drafter's chunk callback
 /// from the OTHER path's thread: E-9 would carve the drafter's stage's scratch region under that stage's chunk in

@@ -123,6 +123,7 @@ bool ple_batch_enabled() {
 
 #include <cuda_runtime.h>
 
+#include "strata/program/draft_kv_plan.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -1716,6 +1717,17 @@ struct Prefill::Impl {
     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
+    bool draft_dry = false;                  // [claude] E1119: draft_kv runs one batch on zeros and writes no K/V (reserve_draft_kv)
+    int64_t draft_reserved = 0;              // the rows reserve_draft_kv last covered
+    // [claude] E1123 draft_kv_peer: this call is for a drafter on another card; its tensors' copies here, the staging there
+    bool draft_peer = false;
+    struct DraftPeer {
+        const core::MtpDrafter* of = nullptr;
+        void* t[10] = {};                    // ne, fe, nh, fh, hn, dn, up, k, v, kn on this path's card
+        float* stK = nullptr;                // on the drafter's card: kPeerRows x KV each
+        float* stV = nullptr;
+        int dev = -1;                        // the drafter's card
+    } dpeer;
     uint64_t region_bytes = 0;
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
@@ -3021,11 +3033,14 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     if (st.kv_mode != 0 && !(st.kv_mode == 2 && ring_ok))
         return decline(st.kv_mode == 2 ? "the drafter's K/V is a ring and STRATA_MTP_BATCH_RING=0" : "the drafter's K/V mode is not paged/ring");
     if (st.kv_hybrid) return decline("the drafter's K/V is hybrid (kv_hybrid)");
-    if (mtp.device() != m.device) return decline("the drafter is on another device than this prefill path");
+    const bool peer = m.draft_peer;   // [claude] E1123: the drafter is on another card (draft_kv_peer)
+    if (!peer && mtp.device() != m.device) return decline("the drafter is on another device than this prefill path");
+    if (peer && (mtp.device() == m.device || mtp.device() < 0 || m.device < 0)) return decline("draft_kv_peer: the drafter is on this path's card");
     const auto t0 = Clock::now();
     const core::ModelGeometry& g = *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
     constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
+    constexpr int64_t kPeerRows = 4096;   // a peer batch: 2 x 4096 x KV floats of staging on the drafter's card
     const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
     const void* w_fe = mtp.tensor_q8("fc_embedding.weight");
     const float* w_nh = mtp.tensor_f32("pre_fc_norm_hidden.weight");
@@ -3038,13 +3053,52 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     const float* w_kn = mtp.tensor_f32("self_attn.k_norm.weight");
     if (!w_ne || !w_fe || !w_nh || !w_fh || !w_hn || !w_dn || !w_up || !w_k || !w_v || !w_kn)
         return decline("a drafter tensor is missing (Q8_0 projections / norms)");
+    if (peer) {
+        // the ten tensors on this card (once per drafter) and the staging on the drafter's; a Q8_0 matrix is rows x
+        // (cols / 32) blocks of 34 bytes.  A DP read runs with no slot decoding, so allocating on this thread is safe.
+        Impl::DraftPeer& dp = m.dpeer;
+        if (dp.of != &mtp) {
+            if (Nn % 32 != 0) return decline("draft_kv_peer: n_embd is not a multiple of 32");
+            const auto q8b = [](int64_t rows, int64_t cols) { return (size_t) (rows * (cols / 32) * 34); };
+            const void* src[10] = {w_ne, w_fe, w_nh, w_fh, w_hn, w_dn, w_up, w_k, w_v, w_kn};
+            const size_t bytes[10] = {(size_t) Nn * 4, q8b(Nn, Nn), (size_t) HCN * 4, q8b(Nn, Nn), (size_t) HCN * 4,
+                                      (size_t) LR * HCN * 2, (size_t) HCN * LR * 2, q8b(KV, Nn), q8b(KV, Nn),
+                                      (size_t) g.head_dim * 4};
+            bool ok = true;
+            for (int i = 0; i < 10 && ok; ++i) {
+                if (dp.t[i] != nullptr) { cudaFree(dp.t[i]); dp.t[i] = nullptr; }
+                ok = cudaMalloc(&dp.t[i], bytes[i]) == cudaSuccess &&
+                     cudaMemcpyPeer(dp.t[i], m.device, src[i], mtp.device(), bytes[i]) == cudaSuccess;
+            }
+            if (ok && dp.stK == nullptr) {
+                const core::OnDevice on_drafter(mtp.device());
+                ok = cudaMalloc((void**) &dp.stK, (size_t) kPeerRows * KV * 4) == cudaSuccess &&
+                     cudaMalloc((void**) &dp.stV, (size_t) kPeerRows * KV * 4) == cudaSuccess;
+            }
+            if (!ok) {
+                (void) cudaGetLastError();
+                return decline("draft_kv_peer: no memory for the drafter's tensors on this card or the staging on the drafter's");
+            }
+            dp.of = &mtp;
+            dp.dev = mtp.device();
+            std::fprintf(stderr, "strata prefill DP: STRATA_DP_MTP_PEER=1: the other path's chunks build the draft layer's K/V on "
+                                 "CUDA%d (the drafter's ten tensors copied there, %.1f MiB) and send the rows to CUDA%d in batches "
+                                 "of up to %lld\n", m.device,
+                         (double) (bytes[0] + bytes[1] + bytes[2] + bytes[3] + bytes[4] + bytes[5] + bytes[6] + bytes[7] + bytes[8] + bytes[9]) / 1048576.0,
+                         dp.dev, (long long) kPeerRows);
+        }
+        w_ne = (const float*) dp.t[0]; w_fe = dp.t[1]; w_nh = (const float*) dp.t[2]; w_fh = dp.t[3];
+        w_hn = (const float*) dp.t[4]; w_dn = (const uint16_t*) dp.t[5]; w_up = (const uint16_t*) dp.t[6];
+        w_k = dp.t[7]; w_v = dp.t[8]; w_kn = (const float*) dp.t[9];
+    }
     const core::NativeEmbed* nemb = core::native_embed();
     const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
     if (!nemb && (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
                   (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
         return decline("the token embedding is not gatherable on this path");
     // the cells the drafter's window can still reach
-    const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
+    const bool dry = m.draft_dry;   // [claude] E1119 (reserve_draft_kv): the largest batch of an n-row chunk, on zeros
+    const int64_t r0 = dry ? 0 : std::max<int64_t>(0, mtp.first_needed() - cell0);
     if (r0 >= n) return true;
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
@@ -3060,6 +3114,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
     if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
         B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
+    if (peer) B = std::min<int64_t>(B, kPeerRows);
     if (B < 64) return decline("too little scratch for a 64-row batch");
     uint8_t* q = m.region;
     auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
@@ -3112,7 +3167,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     };
     for (int64_t b0 = r0; b0 < n; b0 += B) {
         const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
-        for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = next_tokens[b0 + i];
+        for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = dry ? 0 : next_tokens[b0 + i];
         const int32_t bh[4] = {0, (int32_t) nb, 0, (int32_t) (nb * g.hc)};
         // #1996: bh is on this stack and tk is refilled every pass: both go up through pinned slots
         if (q8 && m.up_ring.h2d(bnd, bh, sizeof bh, m.cs) != cudaSuccess) {
@@ -3139,7 +3194,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         rms_rows(emb, w_ne, nb, Nn, Nn, EPS, m.cs);
         if (!q8) to_f16(emb, en16, nb * Nn, m.cs);
         proj(emb, en16, w_fe, e2, nb, Nn, Nn, 0);
-        cudaMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, cudaMemcpyDeviceToDevice, m.cs);
+        if (dry) cudaMemsetAsync(hn, 0, (size_t) nb * HCN * 4, m.cs);
+        else cudaMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, cudaMemcpyDeviceToDevice, m.cs);
         if (mtp.hnorm_per_stream())   // --mtp-hnorm stream: as the drafter's own pass (mtp.cpp)
             strata::kernels::native_qsa_rms_norm_grouped(hn, w_nh, hn, (int) Nn, (int) g.hc, (int) (nb * g.hc), EPS, m.cs);
         else
@@ -3162,6 +3218,30 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             strata::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
             strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
         }
+        if (dry) break;   // (the appends are kernels on buffers that exist: nothing of the drafter's cache is written)
+        if (peer) {
+            // [claude] E1123: the rows to the drafter's card (pushed on this path's stream), the append there on the
+            // drafter's stream; the staging is this batch's until that append has run
+            if (cudaMemcpyPeerAsync(m.dpeer.stK, m.dpeer.dev, Kc, m.device, (size_t) nb * KV * 4, m.cs) != cudaSuccess ||
+                cudaMemcpyPeerAsync(m.dpeer.stV, m.dpeer.dev, Vc, m.device, (size_t) nb * KV * 4, m.cs) != cudaSuccess ||
+                cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: the draft layer's K/V rows to the drafter's card: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            const core::OnDevice on_drafter(m.dpeer.dev);
+            void* const ds = (void*) mtp.stream();
+            if (st.kv_q4) {
+                strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, m.dpeer.stK, m.dpeer.stV, s, ds, &st.host);
+            } else {
+                kv_append(m.dpeer.stK, m.dpeer.stV, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                          st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, ds, &st.host);
+            }
+            if (cudaStreamSynchronize((cudaStream_t) ds) != cudaSuccess) {
+                err = std::string("prefill: the draft layer's K/V append on the drafter's card: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            continue;
+        }
         if (st.kv_q4) {
             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
         } else {
@@ -3173,12 +3253,33 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    mtp.ms_prefill += ms_since(t0);
+    if (dry) return true;
+    if (!peer) mtp.ms_prefill += ms_since(t0);   // (a peer call runs on the other path's thread)
     if (timing)
         std::fprintf(stderr, "strata draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "
                      "the batches %.1f ms, all %.1f ms\n", (long long) n, (long long) cell0, (long long) (cell0 + r0),
                      (long long) B, ms_idle, ms_since(tl0), ms_since(t0));
     return true;
+}
+bool Prefill::draft_kv_peer(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                            std::string& err, const char** why) {
+    Impl& m = *impl_;
+    m.draft_peer = true;
+    const bool ok = draft_kv(mtp, R_rows, next_tokens, n, cell0, err, why);
+    m.draft_peer = false;
+    return ok;
+}
+bool Prefill::reserve_draft_kv(core::MtpDrafter& mtp, int64_t n, std::string& err, const char** why) {
+    Impl& m = *impl_;
+    if (n <= 0) return false;
+    if (m.draft_reserved >= n) return true;
+    m.draft_dry = true;
+    const char* w = nullptr;
+    const bool ok = draft_kv(mtp, nullptr, nullptr, n, 0, err, &w);
+    m.draft_dry = false;
+    if (why != nullptr) *why = w;
+    if (ok) m.draft_reserved = n;
+    return ok;
 }
 namespace {
 // Layer split: STRATA_PREFILL_HELP=1 lends the idle stage's GPU (opt-in: the helped rows are computed in another MMQ
@@ -10441,28 +10542,87 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
     // them.  The rows of a's chunks are read from a's device (the two cards map each other's memory for DP).
     static const bool dp_mtp_all = [] { const char* v = std::getenv("STRATA_DP_MTP_ALL"); return v != nullptr && v[0] == '1'; }();
     std::function<bool(const float*, int64_t, int64_t, std::string&)> b_chunk_saved;
+    std::function<void(std::future<bool>&)> dp_mtp_drain;   // [claude] E1117 (set with the hand-over below)
     const bool mtp_all = dp_mtp_all && b.on_chunk && !a.on_chunk;
     if (mtp_all) {
-        struct Order { std::mutex mu; std::condition_variable cv; int64_t next = 0; };
+        // [claude] E1117: with STRATA_SPLIT_MTP_BATCH the callback may run the batched draft K/V (Prefill::draft_kv), which
+        // carves its buffers from the drafter's stage's prompt scratch region (b's).  Called from a's thread that would
+        // write the region under b's chunk in flight (measured: target logits change, and i8 kernels fault on the rows
+        // they then read).  So a's chunks are then handed to b's thread, which runs them at its own chunk boundary (its
+        // stream is synchronized there and the region is free) and once more after its last chunk; a waits for the
+        // result, as it waited for its turn before.  Without the variable: a's thread calls it itself, as before.
+        struct Job { const float* R; int64_t T, p0; std::string* e; bool done = false, ok = false; };
+        struct Order { std::mutex mu; std::condition_variable cv; int64_t next = 0; std::vector<Job*> jobs; };
         auto ord = std::make_shared<Order>();
         ord->next = pos0;
         b_chunk_saved = b.on_chunk;
         auto orig = b.on_chunk;
         std::shared_ptr<DpLink> link = a.dp_link_;
         const int drafter_dev = b.impl_->device;
-        auto wrap = [ord, orig, link, drafter_dev](const float* R, int64_t T, int64_t p0, std::string& e) -> bool {
+        // [claude] E1120: the hand-over made the other path wait for this one's next chunk boundary (128K: CUDA1's compute
+        // stream waited 1076 ms on its events against 90, prompt -2.6%).  Default now: the other path's chunks keep the
+        // drafter's own pass (draft_kv::tls_foreign_path_chunk), called from their own thread as before; this path's
+        // chunks take E-9.  STRATA_DP_MTP_HANDOVER=1 keeps the hand-over (the A/B).
+        static const bool hand_over = [] {
+            const char* v = std::getenv("STRATA_SPLIT_MTP_BATCH"); const char* h = std::getenv("STRATA_DP_MTP_HANDOVER");
+            return v != nullptr && std::atoi(v) != 0 && h != nullptr && h[0] == '1';
+        }();
+        const std::thread::id b_thread = std::this_thread::get_id();   // (b.run_impl runs on this thread, a's on its own)
+        if (hand_over) {
+            static bool said = false;
+            if (!said) { said = true; std::fprintf(stderr, "strata prefill DP: STRATA_DP_MTP_ALL beside STRATA_SPLIT_MTP_BATCH: the other path's chunks reach the drafter on the drafter's stage's thread, at its chunk boundaries\n"); }
+        }
+        // (mu held) b's thread: run a's queued chunk that is next in prompt order, if there is one
+        auto run_queued = [ord, orig, drafter_dev]() -> bool {
+            for (Job* j : ord->jobs) {
+                if (j->done || j->p0 != ord->next) continue;
+                const core::OnDevice on(drafter_dev);
+                j->ok = orig(j->R, j->T, j->p0, *j->e);
+                j->done = true;
+                ord->next = j->p0 + j->T;
+                ord->cv.notify_all();
+                return true;
+            }
+            return false;
+        };
+        auto wrap = [ord, orig, link, drafter_dev, b_thread, run_queued](const float* R, int64_t T, int64_t p0, std::string& e) -> bool {
             std::unique_lock<std::mutex> lk(ord->mu);
+            const bool on_b = std::this_thread::get_id() == b_thread;
+            auto aborted = [&] { std::lock_guard<std::mutex> lk2(link->mu); return link->abort; };
+            if (hand_over && !on_b) {   // a's chunk: queued for b's thread
+                Job job{R, T, p0, &e};
+                ord->jobs.push_back(&job);
+                ord->cv.notify_all();
+                while (!job.done) {
+                    ord->cv.wait_for(lk, std::chrono::milliseconds(50));
+                    if (!job.done && aborted()) {
+                        ord->jobs.erase(std::remove(ord->jobs.begin(), ord->jobs.end(), &job), ord->jobs.end());
+                        e = "prefill DP: the other path stopped (the drafter's chunks)";
+                        return false;
+                    }
+                }
+                ord->jobs.erase(std::remove(ord->jobs.begin(), ord->jobs.end(), &job), ord->jobs.end());
+                return job.ok;
+            }
             while (ord->next != p0) {
+                if (hand_over && run_queued()) continue;
                 ord->cv.wait_for(lk, std::chrono::milliseconds(50));
-                bool ab;
-                { std::lock_guard<std::mutex> lk2(link->mu); ab = link->abort; }
-                if (ab) { e = "prefill DP: the other path stopped (the drafter's chunks)"; return false; }
+                if (aborted()) { e = "prefill DP: the other path stopped (the drafter's chunks)"; return false; }
             }
             const core::OnDevice on(drafter_dev);
+            strata::program::draft_kv::tls_foreign_path_chunk = !on_b;   // (read by generate.cpp's on_chunk, on this thread)
             const bool ok = orig(R, T, p0, e);
+            strata::program::draft_kv::tls_foreign_path_chunk = false;
             ord->next = p0 + T;
             ord->cv.notify_all();
             return ok;
+        };
+        dp_mtp_drain = [ord, run_queued, hand_over_ = hand_over](std::future<bool>& fa) {   // after b's last chunk: a's that are still to come
+            if (!hand_over_) return;
+            std::unique_lock<std::mutex> lk(ord->mu);
+            while (fa.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+                if (!run_queued()) ord->cv.wait_for(lk, std::chrono::milliseconds(5));
+            }
         };
         a.on_chunk = wrap;
         b.on_chunk = wrap;
@@ -10482,6 +10642,7 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
         { std::lock_guard<std::mutex> lk(a.dp_link_->mu); a.dp_link_->abort = true; }
         a.dp_link_->cv.notify_all();
     }
+    if (dp_mtp_drain) dp_mtp_drain(fa);
     const bool ok_a = fa.get();
     if (mtp_all) { a.on_chunk = nullptr; b.on_chunk = std::move(b_chunk_saved); }   // [claude] STRATA_DP_MTP_ALL
     if (dpw_timing_env())   // [claude] STRATA_DP_STAGE_TIMING: what each path waited for the other one

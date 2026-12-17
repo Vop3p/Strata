@@ -28,6 +28,12 @@ int main() {
     check(!dkv::split_env_on("off"), "text that is not a number is off");
     check(dkv::split_env_on("1"), "1 is on");
     check(dkv::split_env_on("2"), "any other whole number is on");
+    // [claude] E1117: mode 2
+    check(dkv::split_env_mode(nullptr) == 0 && dkv::split_env_mode("1") == 1 && dkv::split_env_mode("2") == 2, "the mode is the number");
+    check(dkv::split_env_blocks_concurrent(1) && !dkv::split_env_blocks_concurrent(2) && !dkv::split_env_blocks_concurrent(0), "only mode 2 leaves the concurrent read on");
+    check(dkv::split_env_allows(1, true) && dkv::split_env_allows(1, false), "mode 1: every read");
+    check(dkv::split_env_allows(2, false) && !dkv::split_env_allows(2, true), "mode 2: not the concurrent read's chunks");
+    check(!dkv::split_env_allows(0, false), "off is off");
 
     for (const bool env : {false, true})
         for (const bool native : {false, true}) {
@@ -56,6 +62,16 @@ int main() {
             const dkv::Plan p = dkv::plan(false, multi, env, true);
             check(!p.try_batched && p.why == nullptr, "no draft layer: nothing tried, nothing said");
         }
+
+    // [claude] E1119: mode 3 = mode 2 + a concurrent read takes E-9 once its allocations were reserved
+    check(!dkv::split_env_blocks_concurrent(3), "mode 3 keeps the concurrent read");
+    check(dkv::split_env_blocks_concurrent(1), "mode 1 still turns the concurrent read off");
+    check(dkv::split_env_allows(3, false), "mode 3, a read alone: E-9");
+    check(dkv::split_env_allows(3, true, true), "mode 3, concurrent read, reserved: E-9");
+    check(!dkv::split_env_allows(3, true, false), "mode 3, concurrent read, not reserved: the drafter's own pass");
+    check(!dkv::split_env_allows(2, true, true), "mode 2, concurrent read: never E-9");
+    check(dkv::split_env_allows(1, true, false), "mode 1: every chunk");
+    check(!dkv::split_env_allows(0, false, true), "off: never");
 
     std::printf(g_fail == 0 ? "draft_kv_plan_test: all ok\n" : "draft_kv_plan_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;

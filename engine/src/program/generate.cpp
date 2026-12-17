@@ -15171,6 +15171,10 @@ int main(int argc, char** argv) {
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        // [claude] E1117: =2 keeps E-9 off the concurrent read's chunks (see draft_kv_plan.hpp)
+        static const int split_mtp_mode = strata::program::draft_kv::split_env_mode(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        bool conc_read_now = false;   // set around the concurrent read (STRATA_PIPED_CONCURRENT), read by on_chunk
+        int64_t conc_e9_rows = 0;   // [claude] E1119 (=3): the chunk rows this concurrent read's E-9 allocations were made for (0: not made)
         // [claude] STRATA_MTP_PREFILL_TAIL=1 (opt-in, E988): in a DP read that ends the prompt, each GPU's last chunk has its
         // draft layer K/V pass only queued on the drafter's stream (E-4, sync false), so it runs during the refill after the
         // read instead of before it.  The rows it reads (each path's m.R) are in the lent cache slots: the refill copies the
@@ -15204,15 +15208,30 @@ int main(int argc, char** argv) {
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
             bool batched = false;
+            // [claude] E1123 STRATA_DP_MTP_PEER=1: a DP read's other path's chunk (this call is on that path's thread) builds
+            // the K/V on its own card and sends the rows over (Prefill::draft_kv_peer) instead of the drafter's own pass
+            static const bool dp_mtp_peer = [] { const char* v = std::getenv("STRATA_DP_MTP_PEER"); return v != nullptr && v[0] == '1'; }();
+            const bool foreign_chunk = strata::program::draft_kv::tls_foreign_path_chunk;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
-                use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr);
+                use_mtp, multi_gpu, split_mtp_batch && !mtp_first && strata::program::draft_kv::split_env_allows(split_mtp_mode, conc_read_now, T <= conc_e9_rows) &&
+                    (!foreign_chunk || (dp_mtp_peer && stages.size() == 1)),
+                strata::core::native_embed() != nullptr);
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
-                if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                if (dkv.try_batched && foreign_chunk) {
+                    const char* pwhy = nullptr;
+                    batched = sp.draft_kv_peer(mtp, R_rows, nxt.data(), T, p0, e, &pwhy);
+                    static bool said_peer = false;
+                    if (!said_peer && !batched && e.empty()) {
+                        said_peer = true;
+                        std::fprintf(stderr, "strata serve: STRATA_DP_MTP_PEER=1 declined, the drafter's own pass runs for the "
+                                             "other path's chunks: %s\n", pwhy != nullptr ? pwhy : "no reason given");
+                    }
+                } else if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
                 if (multi_gpu) {   // once per process: what this env did
                     static bool said = false;
-                    if (!said && (batched || (e.empty() && why != nullptr))) {
+                    if (!said && !foreign_chunk && (batched || (e.empty() && why != nullptr))) {
                         said = true;
                         if (batched)
                             std::fprintf(stderr, "strata serve: draft layer prompt K/V batched on CUDA%d (E-9 on the layer "
@@ -15222,6 +15241,13 @@ int main(int argc, char** argv) {
                                                  "runs: %s\n", why);
                     }
                 }
+            }
+            {   // [claude] E1125 debug (STRATA_DRAFT_KV_COUNT=1): which way each chunk's draft-layer K/V went
+                static const bool kv_count = [] { const char* v = std::getenv("STRATA_DRAFT_KV_COUNT"); return v != nullptr && v[0] == '1'; }();
+                if (kv_count && use_mtp)
+                    std::fprintf(stderr, "strata draft kv count: %lld rows at %lld: %s%s\n", (long long) T, (long long) p0,
+                                 batched ? (foreign_chunk ? "peer E-9" : "E-9") : "own pass",
+                                 conc_read_now ? " (concurrent read)" : "");
             }
             // [claude] STRATA_MTP_PREFILL_TAIL: a path's last chunk of the read (b's ends it; a's leaves less than its own
             // size, which only the last chunk - the other path's - can be: either plan alternates a, b and ends on b)
@@ -21971,7 +21997,8 @@ int main(int argc, char** argv) {
                     };
                     strata::program::ConcurrentReadSetup s;
                     s.prefill_help = env_on("STRATA_PREFILL_HELP");
-                    s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
+                    s.split_mtp_batch = strata::program::draft_kv::split_env_blocks_concurrent(
+                        strata::program::draft_kv::split_env_mode(std::getenv("STRATA_SPLIT_MTP_BATCH")));   // [claude] E1117: =2 does not
                     s.fs_slots = env_on("STRATA_FS_SLOTS");
                     s.pcie_dma = o.pcie_mode == "dma";
                     // (--remote-expert-opt works only through a helper cache, so without one it does not count)
@@ -22001,6 +22028,26 @@ int main(int argc, char** argv) {
                     // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and
                     // can wait for the device, #31)
                     if (use_mtp && !mtp.reserve_prefill(C, e)) return false;
+                    // [claude] E1119 STRATA_SPLIT_MTP_BATCH=3: E-9's allocations too (the int8 path's activation buffers grow with
+                    // E-9's 4x-row product, its upload slot is the last stage's), so this read's chunks can take E-9
+                    conc_e9_rows = 0;
+                    if (use_mtp && split_mtp_mode == 3 && multi_gpu) {
+                        const char* rwhy = nullptr;
+                        std::string re;
+                        const bool conc_e9_reserved = stages.back()->sp.reserve_draft_kv(mtp, C, re, &rwhy);
+                        if (conc_e9_reserved) conc_e9_rows = C;
+                        static bool said = false;
+                        if (!said) {
+                            said = true;
+                            if (conc_e9_reserved)
+                                std::fprintf(stderr, "strata batch: STRATA_SPLIT_MTP_BATCH=3: the batched draft K/V's buffers reserved "
+                                                     "for chunks of %lld rows; a read beside decoding slots takes E-9\n", (long long) C);
+                            else
+                                std::fprintf(stderr, "strata batch: STRATA_SPLIT_MTP_BATCH=3: the batched draft K/V could not be reserved "
+                                                     "(%s); a read beside decoding slots keeps the drafter's own pass\n",
+                                             !re.empty() ? re.c_str() : rwhy != nullptr ? rwhy : "no reason given");
+                        }
+                    }
                     if (!sp.reserve_uploads(C))
                         std::fprintf(stderr, "strata batch: the prompt path's pinned upload slots could not be "
                                              "reserved (they grow at first use)\n");
@@ -22170,6 +22217,7 @@ int main(int argc, char** argv) {
                         bool read_ok = true;
                         std::string read_err;
                         in_prompt_read = true;
+                        conc_read_now = true;   // [claude] E1117 (STRATA_SPLIT_MTP_BATCH=2)
                         sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
                         share_gate();   // on this thread, before the reader starts
                         std::thread reader([&] {
@@ -22225,6 +22273,7 @@ int main(int argc, char** argv) {
                             seen = in_lines.size();
                         }
                         reader.join();   // (a failed window leaves the read to finish: it is not stopped mid-run)
+                        conc_read_now = false;
                         sp.stop_at_chunk = nullptr;
                         in_prompt_read = false;
                         if (!pump_ok || !pipe_drain()) {

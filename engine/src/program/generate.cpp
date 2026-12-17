@@ -18810,6 +18810,9 @@ int main(int argc, char** argv) {
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        // [claude] E1117: =2 keeps E-9 off the concurrent read's chunks (see draft_kv_plan.hpp)
+        static const int split_mtp_mode = strata::program::draft_kv::split_env_mode(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        bool conc_read_now = false;   // set around the concurrent read (STRATA_PIPED_CONCURRENT), read by on_chunk
         // [claude] STRATA_MTP_PREFILL_TAIL=1 (opt-in, E988): in a DP read that ends the prompt, each GPU's last chunk has its
         // draft layer K/V pass only queued on the drafter's stream (E-4, sync false), so it runs during the refill after the
         // read instead of before it.  The rows it reads (each path's m.R) are in the lent cache slots: the refill copies the
@@ -18844,7 +18847,8 @@ int main(int argc, char** argv) {
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
             bool batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
-                use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr);
+                use_mtp, multi_gpu, split_mtp_batch && !mtp_first && strata::program::draft_kv::split_env_allows(split_mtp_mode, conc_read_now),
+                strata::core::native_embed() != nullptr);
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
@@ -28771,7 +28775,8 @@ int main(int argc, char** argv) {
                     };
                     strata::program::ConcurrentReadSetup s;
                     s.prefill_help = env_on("STRATA_PREFILL_HELP");
-                    s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
+                    s.split_mtp_batch = strata::program::draft_kv::split_env_blocks_concurrent(
+                        strata::program::draft_kv::split_env_mode(std::getenv("STRATA_SPLIT_MTP_BATCH")));   // [claude] E1117: =2 does not
                     s.fs_slots = env_on("STRATA_FS_SLOTS");
                     s.pcie_dma = o.pcie_mode == "dma";
                     // (--remote-expert-opt works only through a helper cache, so without one it does not count)
@@ -28931,6 +28936,7 @@ int main(int argc, char** argv) {
                         std::string read_err;
                         in_prompt_read = true;
                         in_conc_prompt_read = true;
+                        conc_read_now = true;   // [claude] E1117 (STRATA_SPLIT_MTP_BATCH=2)
                         sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
                         share_gate();   // on this thread, before the reader starts
                         std::thread reader([&] {
@@ -28994,6 +29000,7 @@ int main(int argc, char** argv) {
                         }
                         reader.join();   // (a failed window leaves the read to finish: it is not stopped mid-run)
                         in_conc_prompt_read = false;
+                        conc_read_now = false;
                         sp.stop_at_chunk = nullptr;
                         if (!pump_ok || !pipe_drain()) {
                             batch_fatal = true;

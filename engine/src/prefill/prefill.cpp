@@ -12908,28 +12908,78 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
     // them.  The rows of a's chunks are read from a's device (the two cards map each other's memory for DP).
     static const bool dp_mtp_all = [] { const char* v = std::getenv("STRATA_DP_MTP_ALL"); return v != nullptr && v[0] == '1'; }();
     std::function<bool(const float*, int64_t, int64_t, std::string&)> b_chunk_saved;
+    std::function<void(std::future<bool>&)> dp_mtp_drain;   // [claude] E1117 (set with the hand-over below)
     const bool mtp_all = dp_mtp_all && b.on_chunk && !a.on_chunk;
     if (mtp_all) {
-        struct Order { std::mutex mu; std::condition_variable cv; int64_t next = 0; };
+        // [claude] E1117: with STRATA_SPLIT_MTP_BATCH the callback may run the batched draft K/V (Prefill::draft_kv), which
+        // carves its buffers from the drafter's stage's prompt scratch region (b's).  Called from a's thread that would
+        // write the region under b's chunk in flight (measured: target logits change, and i8 kernels fault on the rows
+        // they then read).  So a's chunks are then handed to b's thread, which runs them at its own chunk boundary (its
+        // stream is synchronized there and the region is free) and once more after its last chunk; a waits for the
+        // result, as it waited for its turn before.  Without the variable: a's thread calls it itself, as before.
+        struct Job { const float* R; int64_t T, p0; std::string* e; bool done = false, ok = false; };
+        struct Order { std::mutex mu; std::condition_variable cv; int64_t next = 0; std::vector<Job*> jobs; };
         auto ord = std::make_shared<Order>();
         ord->next = pos0;
         b_chunk_saved = b.on_chunk;
         auto orig = b.on_chunk;
         std::shared_ptr<DpLink> link = a.dp_link_;
         const int drafter_dev = b.impl_->device;
-        auto wrap = [ord, orig, link, drafter_dev](const float* R, int64_t T, int64_t p0, std::string& e) -> bool {
+        static const bool hand_over = [] { const char* v = std::getenv("STRATA_SPLIT_MTP_BATCH"); return v != nullptr && std::atoi(v) != 0; }();
+        const std::thread::id b_thread = std::this_thread::get_id();   // (b.run_impl runs on this thread, a's on its own)
+        if (hand_over) {
+            static bool said = false;
+            if (!said) { said = true; std::fprintf(stderr, "strata prefill DP: STRATA_DP_MTP_ALL beside STRATA_SPLIT_MTP_BATCH: the other path's chunks reach the drafter on the drafter's stage's thread, at its chunk boundaries\n"); }
+        }
+        // (mu held) b's thread: run a's queued chunk that is next in prompt order, if there is one
+        auto run_queued = [ord, orig, drafter_dev]() -> bool {
+            for (Job* j : ord->jobs) {
+                if (j->done || j->p0 != ord->next) continue;
+                const core::OnDevice on(drafter_dev);
+                j->ok = orig(j->R, j->T, j->p0, *j->e);
+                j->done = true;
+                ord->next = j->p0 + j->T;
+                ord->cv.notify_all();
+                return true;
+            }
+            return false;
+        };
+        auto wrap = [ord, orig, link, drafter_dev, b_thread, run_queued](const float* R, int64_t T, int64_t p0, std::string& e) -> bool {
             std::unique_lock<std::mutex> lk(ord->mu);
+            const bool on_b = std::this_thread::get_id() == b_thread;
+            auto aborted = [&] { std::lock_guard<std::mutex> lk2(link->mu); return link->abort; };
+            if (hand_over && !on_b) {   // a's chunk: queued for b's thread
+                Job job{R, T, p0, &e};
+                ord->jobs.push_back(&job);
+                ord->cv.notify_all();
+                while (!job.done) {
+                    ord->cv.wait_for(lk, std::chrono::milliseconds(50));
+                    if (!job.done && aborted()) {
+                        ord->jobs.erase(std::remove(ord->jobs.begin(), ord->jobs.end(), &job), ord->jobs.end());
+                        e = "prefill DP: the other path stopped (the drafter's chunks)";
+                        return false;
+                    }
+                }
+                ord->jobs.erase(std::remove(ord->jobs.begin(), ord->jobs.end(), &job), ord->jobs.end());
+                return job.ok;
+            }
             while (ord->next != p0) {
+                if (hand_over && run_queued()) continue;
                 ord->cv.wait_for(lk, std::chrono::milliseconds(50));
-                bool ab;
-                { std::lock_guard<std::mutex> lk2(link->mu); ab = link->abort; }
-                if (ab) { e = "prefill DP: the other path stopped (the drafter's chunks)"; return false; }
+                if (aborted()) { e = "prefill DP: the other path stopped (the drafter's chunks)"; return false; }
             }
             const core::OnDevice on(drafter_dev);
             const bool ok = orig(R, T, p0, e);
             ord->next = p0 + T;
             ord->cv.notify_all();
             return ok;
+        };
+        dp_mtp_drain = [ord, run_queued, hand_over_ = hand_over](std::future<bool>& fa) {   // after b's last chunk: a's that are still to come
+            if (!hand_over_) return;
+            std::unique_lock<std::mutex> lk(ord->mu);
+            while (fa.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+                if (!run_queued()) ord->cv.wait_for(lk, std::chrono::milliseconds(5));
+            }
         };
         a.on_chunk = wrap;
         b.on_chunk = wrap;
@@ -12949,6 +12999,7 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
         { std::lock_guard<std::mutex> lk(a.dp_link_->mu); a.dp_link_->abort = true; }
         a.dp_link_->cv.notify_all();
     }
+    if (dp_mtp_drain) dp_mtp_drain(fa);
     const bool ok_a = fa.get();
     if (mtp_all) { a.on_chunk = nullptr; b.on_chunk = std::move(b_chunk_saved); }   // [claude] STRATA_DP_MTP_ALL
     if (dpw_timing_env())   // [claude] STRATA_DP_STAGE_TIMING: what each path waited for the other one

@@ -1103,6 +1103,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = std::min(rows, N - r0);
+            strata_dense_i8_time_convert(stream_);   // E1174 STRATA_DENSE_I8_TIMING (debug; no-op when off)
             bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
             f16_inplace(X, scratch_, Y + r0, T, n, K, ldy, true);   // E947: the weight is this call's, in the scratch
         }

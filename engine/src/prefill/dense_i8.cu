@@ -16,11 +16,15 @@
 #include <hip/hip_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -550,6 +554,39 @@ bool strata_dense_i8_upmix_on() {
     return on;
 }
 
+// E1174 STRATA_DENSE_I8_TIMING=1 (debug): per product shape, the time of the weight's conversion (Gemm::bf16), the
+// weight's quantization, the activations' quantization and the GEMM (with split-K's epilogue), from events around each
+// step; every call waits for its last event, so the totals are larger than in a normal read - read them as shares.
+// A line per shape every 640 calls (cumulative).
+bool strata_dense_i8_timing() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_DENSE_I8_TIMING"); return e && e[0] == '1'; }();
+    return on;
+}
+static thread_local hipEvent_t tl_conv_ev = nullptr;
+static thread_local bool tl_conv_set = false;
+void strata_dense_i8_time_convert(void* stream) {
+    if (!strata_dense_i8_timing()) return;
+    if (!tl_conv_ev && hipEventCreate(&tl_conv_ev) != hipSuccess) { tl_conv_ev = nullptr; return; }
+    tl_conv_set = hipEventRecord(tl_conv_ev, (hipStream_t) stream) == hipSuccess;
+}
+namespace {
+struct I8Timer {
+    bool on = false;
+    hipStream_t st = nullptr;
+    std::vector<hipEvent_t> ev;   // [conv?] wq0 wq1 { top_i q_i } end
+    hipEvent_t conv = nullptr;
+    hipEvent_t mark() {
+        hipEvent_t e = nullptr;
+        if (!on || hipEventCreate(&e) != hipSuccess) return nullptr;
+        (void) hipEventRecord(e, st);
+        ev.push_back(e);
+        return e;
+    }
+    static float ms(hipEvent_t a, hipEvent_t b) { float t = 0; return a && b && hipEventElapsedTime(&t, a, b) == hipSuccess ? t : 0.0f; }
+};
+std::mutex g_i8t_mu;
+std::map<std::tuple<long long, long long, long long>, std::array<double, 5>> g_i8t;   // key T-slice-agnostic: (N, K, split)
+}
 // E1173 STRATA_DENSE_I8_SPLITK: =1 splits a product whose tile grid is under one wave of the card (80 CUs) along K so
 // that the grid reaches ~2 blocks a CU, each share at least 8 K steps; =N (2..16) forces N ways on such products.  Off: 1.
 static int dense_i8_splits(int grid, int k_steps) {
@@ -694,13 +731,23 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
         quant(q_src, K, side_q, K, side_s, q_rows, true);
         return true;
     };
+    I8Timer tim;
+    tim.on = strata_dense_i8_timing();
+    tim.st = st;
+    if (tim.on && tl_conv_set) { tim.conv = tl_conv_ev; tl_conv_set = false; }
+    hipEvent_t t_wq0 = tim.mark();
     const bool w_side = side_run((const __half*) W, N);   // before v1 overwrites W in place
     quant((const __half*) W, K, (int8_t*) W, 2 * K, buf.sw, N, v2);
+    hipEvent_t t_wq1 = tim.mark();
+    std::vector<std::pair<hipEvent_t, hipEvent_t>> t_sl;   // (top, after the activations' quantization) per slice
+    int t_split = 1;
     if (w_side) side_compare("weight", (const int8_t*) W, 2 * K, buf.sw, N);
     for (int64_t t0 = 0; t0 < T; t0 += R) {
         const int64_t m = std::min(R, T - t0);
+        hipEvent_t t_top = tim.mark();
         const bool x_side = side_run((const __half*) (X + t0 * K), m);
         quant((const __half*) (X + t0 * K), K, buf.xq, K, buf.sx, m, v2);
+        t_sl.emplace_back(t_top, tim.mark());
         if (x_side) side_compare("act", buf.xq, K, buf.sx, m);
         const int grid = (int) (((m + 127) / 128) * ((N + 127) / 128));
         void* C = f32o ? (void*) (Y + t0 * ldy) : (void*) (reinterpret_cast<__half*>(Y) + t0 * 2 * ldy);
@@ -719,6 +766,7 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
                                       : (mode == 2 ? i8_gemm_f16o<32, 2> : mode == 1 ? i8_gemm_f16o<32, 1> : i8_gemm_f16o<32, 0>);
         const int splits = mode == 2 ? 1 : dense_i8_splits(grid, K / (K % 64 == 0 ? 64 : 32));
         if (splits > 1 && grow((void**) &buf.acc, buf.acc_bytes, m * N * 4, st)) {
+            t_split = splits;
             static std::atomic<bool> said_split{false};
             if (!said_split.exchange(true))
                 std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_SPLITK: a product of %d tiles split %d ways along K (first: "
@@ -758,6 +806,26 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
         }
         hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
                            2 * K / 16, C, ldc, buf.sx, buf.sw, (int) m, (int) N, (int) K, ua);
+    }
+    if (tim.on) {
+        hipEvent_t t_end = tim.mark();
+        if (t_end && hipEventSynchronize(t_end) == hipSuccess) {
+            double part[5] = {tim.conv ? I8Timer::ms(tim.conv, t_wq0) : 0.0, I8Timer::ms(t_wq0, t_wq1), 0.0, 0.0, 1.0};
+            for (size_t i = 0; i < t_sl.size(); ++i) {
+                part[2] += I8Timer::ms(t_sl[i].first, t_sl[i].second);
+                part[3] += I8Timer::ms(t_sl[i].second, i + 1 < t_sl.size() ? t_sl[i + 1].first : t_end);
+            }
+            std::lock_guard<std::mutex> lk(g_i8t_mu);
+            auto& a = g_i8t[{(long long) N, (long long) K, (long long) t_split}];
+            for (int i = 0; i < 5; ++i) a[i] += part[i];
+            if ((long long) a[4] % 640 == 0)
+                std::fprintf(stderr, "strata: STRATA_DENSE_I8_TIMING N=%lld K=%lld split %d: %lld calls, convert %.1f ms, weight quant "
+                                     "%.1f ms, act quant %.1f ms, gemm %.1f ms (cumulative, both cards)\n", (long long) N,
+                             (long long) K, t_split, (long long) a[4], a[0], a[1], a[2], a[3]);
+        } else {
+            (void) hipGetLastError();
+        }
+        for (hipEvent_t e : tim.ev) (void) hipEventDestroy(e);
     }
     return true;
 }

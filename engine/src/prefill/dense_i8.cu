@@ -489,6 +489,41 @@ __global__ __launch_bounds__(256) void quant_rows_v2(const __half* src, int64_t 
         else *reinterpret_cast<int32_t*>(o) = q[0];
     }
 }
+// E1176 STRATA_DENSE_I8_QV3=1: quant_rows_v2's rotated quantization (HB 128, no clipping) with a whole 256-thread block
+// per row: wave w rotates blocks w*PW .. w*PW+PW-1 with the same rot_block and keeps them in registers, so the row is read
+// once instead of twice (v2 re-reads it after the max).  The max is taken over the same values (max is order-free), the
+// scale and pack4 are v2's expressions: the same bytes and scales as v2.  K = 1024 * PW.
+template <int HB, int PW>
+__global__ __launch_bounds__(256) void quant_rows_v3(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int rows) {
+    constexpr int E = HB / 32;
+    __shared__ float red[8];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int64_t r = blockIdx.x;
+    if (r >= rows) return;   // the whole block
+    const __half* s = src + r * lds;
+    float v[PW][E];
+    float m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < PW; ++i) {
+        rot_block<HB>(s, w * PW + i, lane, v[i]);
+#pragma unroll
+        for (int j = 0; j < E; ++j) m = fmaxf(m, fabsf(v[i][j]));
+    }
+    m = qv2_wave_max(m);
+    if (lane == 0) red[w] = m;
+    __syncthreads();
+    m = red[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) m = fmaxf(m, red[i]);
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+    if (threadIdx.x == 0) scale[r] = m / 127.0f;
+    int8_t* d = dst + r * ldd;
+#pragma unroll
+    for (int i = 0; i < PW; ++i) {
+        static_assert(E == 4, "v3 takes HB 128");
+        *reinterpret_cast<int32_t*>(d + (int64_t) (w * PW + i) * HB + lane * E) = pack4(v[i][0], v[i][1], v[i][2], v[i][3], inv);
+    }
+}
 
 
 std::atomic<int64_t> g_check_left{-1}, g_check_idx{0};
@@ -512,6 +547,10 @@ static int dense_i8_rot_block() {   // STRATA_DENSE_I8_ROT_BLOCK=128|256|512 (de
 static int dense_i8_clip() {   // STRATA_DENSE_I8_CLIP=1: per-row clipping search
     static const int c = [] { const char* v = std::getenv("STRATA_DENSE_I8_CLIP"); return v && v[0] == '1' ? 1 : 0; }();
     return c;
+}
+static bool dense_i8_qv3() {   // E1176 STRATA_DENSE_I8_QV3=1: the activations' rotated quantization one block per row, one read
+    static const bool v = [] { const char* e = std::getenv("STRATA_DENSE_I8_QV3"); return e && e[0] == '1'; }();
+    return v;
 }
 static int dense_i8_qv2() {   // STRATA_DENSE_I8_QV2=1: the ROT quantization through quant_rows_v2; =2: v1 kept, v2 run beside it and compared
     static const int q = [] { const char* v = std::getenv("STRATA_DENSE_I8_QV2"); return v ? std::atoi(v) : 0; }();
@@ -792,7 +831,39 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
         const int64_t m = std::min(R, T - t0);
         hipEvent_t t_top = tim.mark();
         const bool x_side = side_run((const __half*) (X + t0 * K), m);
-        quant((const __half*) (X + t0 * K), K, buf.xq, K, buf.sx, m, v2);
+        const int pw3 = v2 && hb == 128 && !clip && dense_i8_qv3() && K % 1024 == 0 ? (int) (K / 1024) : 0;
+        if (pw3 == 1 || pw3 == 2 || pw3 == 4 || pw3 == 8 || pw3 == 12) {
+            static std::atomic<bool> said_v3{false};
+            if (!said_v3.exchange(true))
+                std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_QV3=1: the activations' rotated quantization runs a block per row "
+                                     "and reads it once (first K=%lld)\n", (long long) K);
+            const __half* xs = (const __half*) (X + t0 * K);
+            const auto k3 = pw3 == 1 ? quant_rows_v3<128, 1> : pw3 == 2 ? quant_rows_v3<128, 2> : pw3 == 4 ? quant_rows_v3<128, 4>
+                          : pw3 == 8 ? quant_rows_v3<128, 8> : quant_rows_v3<128, 12>;
+            hipLaunchKernelGGL(k3, dim3((unsigned) m), dim3(256), 0, st, xs, K, buf.xq, K, buf.sx, (int) m);
+            // STRATA_DENSE_I8_QV3_CHECK=N: the first N slices also through v2 into a side buffer, compared byte for byte on the card
+            static std::atomic<int> v3_checks{[] { const char* e = std::getenv("STRATA_DENSE_I8_QV3_CHECK"); return e ? std::atoi(e) : 0; }()};
+            if (v3_checks.fetch_sub(1) > 0 && grow(&buf.chk, buf.chk_bytes, m * K + m * 4 + 64, st)) {
+                int8_t* q2 = static_cast<int8_t*>(buf.chk);
+                float* s2 = reinterpret_cast<float*>(q2 + m * K);
+                unsigned long long* cnt = reinterpret_cast<unsigned long long*>(reinterpret_cast<uintptr_t>(s2 + m + 7) & ~(uintptr_t) 7);
+                quant(xs, K, q2, K, s2, m, true);
+                (void) hipMemsetAsync(cnt, 0, 16, st);
+                hipLaunchKernelGGL(i8_splitk_cmp, dim3((unsigned) ((m * K + 255) / 256)), dim3(256), 0, st, (const uint8_t*) buf.xq, K,
+                                   (const uint8_t*) q2, 1, (int) m, (int) K, cnt);
+                hipLaunchKernelGGL(i8_splitk_cmp, dim3((unsigned) ((m + 255) / 256)), dim3(256), 0, st, (const uint8_t*) buf.sx, m * 4,
+                                   (const uint8_t*) s2, 4, 1, (int) m, cnt + 1);
+                unsigned long long c[2] = {~0ull, ~0ull};
+                const hipError_t e1 = hipMemcpyAsync(c, cnt, 16, hipMemcpyDeviceToHost, st);
+                const hipError_t e2 = hipStreamSynchronize(st);
+                if (e1 != hipSuccess || e2 != hipSuccess) (void) hipGetLastError();
+                std::fprintf(stderr, "strata: STRATA_DENSE_I8_QV3_CHECK K=%lld rows=%lld: %llu of %lld int8 values and %llu of %lld scales "
+                                     "differ from v2%s\n", (long long) K, (long long) m, c[0], (long long) (m * K), c[1], (long long) m,
+                             (e1 != hipSuccess || e2 != hipSuccess) ? " (CHECK FAILED)" : (c[0] || c[1]) ? " (MISMATCH)" : " (bitwise equal)");
+            }
+        } else {
+            quant((const __half*) (X + t0 * K), K, buf.xq, K, buf.sx, m, v2);
+        }
         t_sl.emplace_back(t_top, tim.mark());
         if (x_side) side_compare("act", buf.xq, K, buf.sx, m);
         const int grid = (int) (((m + 127) / 128) * ((N + 127) / 128));

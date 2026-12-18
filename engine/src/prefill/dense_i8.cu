@@ -562,27 +562,55 @@ bool strata_dense_i8_timing() {
     static const bool on = [] { const char* e = std::getenv("STRATA_DENSE_I8_TIMING"); return e && e[0] == '1'; }();
     return on;
 }
-static thread_local hipEvent_t tl_conv_ev = nullptr;
-static thread_local bool tl_conv_set = false;
+// both cards can be driven from one host thread: every event is created on its stream's card, the convert mark is kept
+// per card, and any failure is cleared at once (a sticky error would fail the next kernel's launch check)
+static int i8t_dev(hipStream_t st) {
+    hipDevice_t d = 0;
+    if (hipStreamGetDevice(st, &d) != hipSuccess) { (void) hipGetLastError(); return -1; }
+    return d >= 0 && d < 16 ? (int) d : -1;
+}
+struct I8DevGuard {
+    int prev = -1;
+    explicit I8DevGuard(int d) {
+        int cur = -1;
+        if (d >= 0 && hipGetDevice(&cur) == hipSuccess && cur != d && hipSetDevice(d) == hipSuccess) prev = cur;
+        (void) hipGetLastError();
+    }
+    ~I8DevGuard() { if (prev >= 0) (void) hipSetDevice(prev); }
+};
+static thread_local hipEvent_t tl_conv_ev[16] = {};
+static thread_local bool tl_conv_set[16] = {};
 void strata_dense_i8_time_convert(void* stream) {
     if (!strata_dense_i8_timing()) return;
-    if (!tl_conv_ev && hipEventCreate(&tl_conv_ev) != hipSuccess) { tl_conv_ev = nullptr; return; }
-    tl_conv_set = hipEventRecord(tl_conv_ev, (hipStream_t) stream) == hipSuccess;
+    const int d = i8t_dev((hipStream_t) stream);
+    if (d < 0) return;
+    I8DevGuard g(d);
+    if (!tl_conv_ev[d] && hipEventCreate(&tl_conv_ev[d]) != hipSuccess) { tl_conv_ev[d] = nullptr; (void) hipGetLastError(); return; }
+    tl_conv_set[d] = hipEventRecord(tl_conv_ev[d], (hipStream_t) stream) == hipSuccess;
+    if (!tl_conv_set[d]) (void) hipGetLastError();
 }
 namespace {
 struct I8Timer {
     bool on = false;
+    int dev = -1;
     hipStream_t st = nullptr;
-    std::vector<hipEvent_t> ev;   // [conv?] wq0 wq1 { top_i q_i } end
+    std::vector<hipEvent_t> ev;
     hipEvent_t conv = nullptr;
     hipEvent_t mark() {
+        if (!on) return nullptr;
+        I8DevGuard g(dev);
         hipEvent_t e = nullptr;
-        if (!on || hipEventCreate(&e) != hipSuccess) return nullptr;
-        (void) hipEventRecord(e, st);
+        if (hipEventCreate(&e) != hipSuccess) { (void) hipGetLastError(); return nullptr; }
         ev.push_back(e);
+        if (hipEventRecord(e, st) != hipSuccess) { (void) hipGetLastError(); return nullptr; }
         return e;
     }
-    static float ms(hipEvent_t a, hipEvent_t b) { float t = 0; return a && b && hipEventElapsedTime(&t, a, b) == hipSuccess ? t : 0.0f; }
+    static float ms(hipEvent_t a, hipEvent_t b) {
+        float t = 0;
+        if (!a || !b) return 0.0f;
+        if (hipEventElapsedTime(&t, a, b) != hipSuccess) { (void) hipGetLastError(); return 0.0f; }
+        return t;
+    }
 };
 std::mutex g_i8t_mu;
 std::map<std::tuple<long long, long long, long long>, std::array<double, 5>> g_i8t;   // key T-slice-agnostic: (N, K, split)
@@ -734,7 +762,9 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
     I8Timer tim;
     tim.on = strata_dense_i8_timing();
     tim.st = st;
-    if (tim.on && tl_conv_set) { tim.conv = tl_conv_ev; tl_conv_set = false; }
+    if (tim.on) tim.dev = i8t_dev(st);
+    if (tim.on && tim.dev >= 0 && tl_conv_set[tim.dev]) { tim.conv = tl_conv_ev[tim.dev]; tl_conv_set[tim.dev] = false; }
+    if (tim.on && tim.dev < 0) tim.on = false;
     hipEvent_t t_wq0 = tim.mark();
     const bool w_side = side_run((const __half*) W, N);   // before v1 overwrites W in place
     quant((const __half*) W, K, (int8_t*) W, 2 * K, buf.sw, N, v2);
@@ -825,7 +855,9 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
         } else {
             (void) hipGetLastError();
         }
+        I8DevGuard g(tim.dev);
         for (hipEvent_t e : tim.ev) (void) hipEventDestroy(e);
+        (void) hipGetLastError();
     }
     return true;
 }

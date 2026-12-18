@@ -41,7 +41,10 @@ __device__ __forceinline__ uint16_t um_hf_sat(float f) { return um_hf(isnan(f) ?
 // holding the FP16-rounded value widened - what widen_rows_f16 would leave, without the FP16 pass over Y.
 // MODE 2 (E957, STRATA_DENSE_I8_UPMIX=1): the hyper-connection up projection; tile column j is stream j % 4 of model dim
 // 32 bn + j / 4 (weight row (j % 4) n_embd + 32 bn + j / 4), and the epilogue is gr_mix_r (StrataUpmixArgs); C unused.
-template <int BK, int MODE = 0>
+// SPLIT (E1173, STRATA_DENSE_I8_SPLITK): blockIdx.y takes an even share of the K steps and atomically adds its int32 sums
+// into Cv (int32, row stride ldc); i8_splitk_epi then applies MODE 0/1's epilogue.  The int32 total is the same whatever
+// the order, so the output is the unsplit kernel's bit for bit.  MODE 2 is never split.
+template <int BK, int MODE = 0, bool SPLIT = false>
 __attribute__((amdgpu_waves_per_eu(6, 8))) __launch_bounds__(256) __global__
 void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __restrict__ B, int64_t ldb16,
                   void* __restrict__ Cv, int64_t ldc, const float* __restrict__ scale_a,
@@ -108,15 +111,22 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
 
     const int num_k = K / BK;
     if (num_k == 0) return;
-    load_gmem(0);
+    int ks_begin = 0, ks_end = num_k;
+    if constexpr (SPLIT) {
+        const int per = (num_k + (int) gridDim.y - 1) / (int) gridDim.y;
+        ks_begin = (int) blockIdx.y * per;
+        ks_end = min(num_k, ks_begin + per);
+        if (ks_begin >= ks_end) return;
+    }
+    load_gmem(ks_begin);
     store_lds(0);
     __syncthreads();
     const int a_off0 = ty * 4, a_off1 = ty * 4 + 64;
     const int b_off0 = tx * 4, b_off1 = tx * 4 + 64;
     int buf = 0;
-    for (int ks = 0; ks < num_k; ++ks) {
+    for (int ks = ks_begin; ks < ks_end; ++ks) {
         const int next_buf = buf ^ 1;
-        if (ks + 1 < num_k) load_gmem(ks + 1);
+        if (ks + 1 < ks_end) load_gmem(ks + 1);
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll 1
         for (int kk = 0; kk < BK4; ++kk) {
@@ -133,7 +143,7 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
                 for (int j = 0; j < 8; ++j) acc[i][j] = sdot4(a[i], b[j], acc[i][j]);
             __builtin_amdgcn_sched_barrier(0);
         }
-        if (ks + 1 < num_k) {
+        if (ks + 1 < ks_end) {
             store_lds(next_buf);
             __syncthreads();
             buf = next_buf;
@@ -144,6 +154,18 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
                          block_m + a_off1 + 0, block_m + a_off1 + 1, block_m + a_off1 + 2, block_m + a_off1 + 3};
     const int cols[8] = {block_n + b_off0 + 0, block_n + b_off0 + 1, block_n + b_off0 + 2, block_n + b_off0 + 3,
                          block_n + b_off1 + 0, block_n + b_off1 + 1, block_n + b_off1 + 2, block_n + b_off1 + 3};
+    if constexpr (SPLIT) {
+        static_assert(MODE != 2, "the upmix epilogue is not split");
+        int32_t* const Ci = static_cast<int32_t*>(Cv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (rows[i] >= M) continue;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (cols[j] < N) atomicAdd(&Ci[(int64_t) rows[i] * ldc + cols[j]], acc[i][j]);
+        }
+        return;
+    }
     float sb[8];
     if constexpr (MODE == 2) {
 #pragma unroll
@@ -192,6 +214,20 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
             }
         }
     }
+}
+
+// E1173: MODE 0/1's epilogue over the split products' int32 sums (the same expression, so the same bits)
+template <int MODE>
+__launch_bounds__(256) __global__ void i8_splitk_epi(const int32_t* __restrict__ acc, void* __restrict__ Cv, int64_t ldc,
+                                                     const float* __restrict__ scale_a, const float* __restrict__ scale_b,
+                                                     int M, int N) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= (int64_t) M * N) return;
+    const int r = (int) (i / N), c = (int) (i % N);
+    const float sa = scale_a[r], sb = scale_b[c];
+    const __half h = __float2half((float) acc[i] * (sa * sb));
+    if constexpr (MODE == 1) static_cast<float*>(Cv)[(int64_t) r * ldc + c] = __half2float(h);
+    else static_cast<__half*>(Cv)[(int64_t) r * ldc + c] = h;
 }
 
 __device__ __forceinline__ float block_max256(float m, float* red) {
@@ -500,6 +536,16 @@ bool strata_dense_i8_upmix_on() {
     return on;
 }
 
+// E1173 STRATA_DENSE_I8_SPLITK: =1 splits a product whose tile grid is under one wave of the card (80 CUs) along K so
+// that the grid reaches ~2 blocks a CU, each share at least 8 K steps; =N (2..16) forces N ways on such products.  Off: 1.
+static int dense_i8_splits(int grid, int k_steps) {
+    static const int v = [] { const char* e = std::getenv("STRATA_DENSE_I8_SPLITK"); return e ? std::atoi(e) : 0; }();
+    if (v <= 0 || grid >= 80) return 1;
+    int s = v == 1 ? (160 + grid - 1) / grid : std::min(v, 16);
+    s = std::min(s, k_steps / 8);
+    return s > 1 ? s : 1;
+}
+
 bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                           StrataDenseI8Buf& buf, void* stream, bool f32o, const StrataUpmixArgs* upmix) {
     if (upmix && (upmix->n_embd <= 0 || N != 4 * upmix->n_embd || upmix->n_embd % 32 != 0)) return false;
@@ -657,6 +703,41 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
         const int mode = upmix ? 2 : f32o ? 1 : 0;
         const auto kern = K % 64 == 0 ? (mode == 2 ? i8_gemm_f16o<64, 2> : mode == 1 ? i8_gemm_f16o<64, 1> : i8_gemm_f16o<64, 0>)
                                       : (mode == 2 ? i8_gemm_f16o<32, 2> : mode == 1 ? i8_gemm_f16o<32, 1> : i8_gemm_f16o<32, 0>);
+        const int splits = mode == 2 ? 1 : dense_i8_splits(grid, K / (K % 64 == 0 ? 64 : 32));
+        if (splits > 1 && grow((void**) &buf.acc, buf.acc_bytes, m * N * 4, st)) {
+            static std::atomic<bool> said_split{false};
+            if (!said_split.exchange(true))
+                std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_SPLITK: a product of %d tiles split %d ways along K (first: "
+                                     "T=%lld N=%lld K=%lld; int32 sums, the same bits)\n", grid, splits, (long long) m,
+                             (long long) N, (long long) K);
+            const auto ksplit = K % 64 == 0 ? (mode == 1 ? i8_gemm_f16o<64, 1, true> : i8_gemm_f16o<64, 0, true>)
+                                            : (mode == 1 ? i8_gemm_f16o<32, 1, true> : i8_gemm_f16o<32, 0, true>);
+            (void) hipMemsetAsync(buf.acc, 0, (size_t) (m * N * 4), st);
+            hipLaunchKernelGGL(ksplit, dim3(grid, splits), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
+                               2 * K / 16, (void*) buf.acc, (int64_t) N, buf.sx, buf.sw, (int) m, (int) N, (int) K, StrataUpmixArgs{});
+            const unsigned eg = (unsigned) ((m * N + 255) / 256);
+            if (mode == 1) hipLaunchKernelGGL(i8_splitk_epi<1>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, buf.sx, buf.sw, (int) m, (int) N);
+            else hipLaunchKernelGGL(i8_splitk_epi<0>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, buf.sx, buf.sw, (int) m, (int) N);
+            // STRATA_DENSE_I8_SPLITK_CHECK=N: the first N split products again unsplit into a side buffer, compared byte for byte
+            static std::atomic<int> split_checks{[] { const char* e = std::getenv("STRATA_DENSE_I8_SPLITK_CHECK"); return e ? std::atoi(e) : 0; }()};
+            const int64_t esz = mode == 1 ? 4 : 2;
+            if (split_checks.fetch_sub(1) > 0 && grow(&buf.chk, buf.chk_bytes, m * N * esz, st)) {
+                hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
+                                   2 * K / 16, buf.chk, (int64_t) N, buf.sx, buf.sw, (int) m, (int) N, (int) K, ua);
+                (void) hipStreamSynchronize(st);
+                std::vector<uint8_t> got((size_t) (m * N * esz)), ref((size_t) (m * N * esz));
+                const hipError_t e1 = hipMemcpy2D(got.data(), (size_t) (N * esz), C, (size_t) (ldc * esz), (size_t) (N * esz),
+                                                  (size_t) m, hipMemcpyDeviceToHost);
+                const hipError_t e2 = hipMemcpy(ref.data(), buf.chk, ref.size(), hipMemcpyDeviceToHost);
+                size_t diff = 0;
+                for (size_t i = 0; i < got.size(); i += (size_t) esz) diff += std::memcmp(&got[i], &ref[i], (size_t) esz) != 0;
+                std::fprintf(stderr, "strata: STRATA_DENSE_I8_SPLITK_CHECK T=%lld N=%lld K=%lld split %d (mode %d): %zu of %lld "
+                                     "outputs differ from the unsplit kernel%s\n", (long long) m, (long long) N, (long long) K,
+                             splits, mode, diff, (long long) (m * N),
+                             (e1 != hipSuccess || e2 != hipSuccess) ? " (COPY FAILED)" : diff ? " (MISMATCH)" : " (bitwise equal)");
+            }
+            continue;
+        }
         hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
                            2 * K / 16, C, ldc, buf.sx, buf.sw, (int) m, (int) N, (int) K, ua);
     }

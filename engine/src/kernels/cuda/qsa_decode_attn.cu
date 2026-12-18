@@ -1779,12 +1779,14 @@ __device__ __forceinline__ int r2_idot(uint32_t a, uint32_t b, int c) {
 #endif
 }
 // q [n_q][n_head][256] f32 -> int16 (same layout), per (query, head) times 2^(15 - e), max|q| < 2^e (E1156)
+// E1167: with q16lo, also the rounding remainder times 2^15 (|lo| <= 2^14): q = (hi + lo 2^-15) 2^(e - 15) to ~2^-30
 __global__ void __launch_bounds__(256) q_to_i16_rdna2_kernel(const float* __restrict__ q, int16_t* __restrict__ q16,
-                                                             int n_kv_heads) {
+                                                             int n_kv_heads, int16_t* __restrict__ q16lo = nullptr) {
     __shared__ float wmax[G][8];
     const size_t off = ((size_t) blockIdx.x * n_kv_heads + blockIdx.y) * G * HD;
     q += off;
     q16 += off;
+    if (q16lo != nullptr) q16lo += off;
     const int t = threadIdx.x;
     float v[G];
 #pragma unroll
@@ -1801,7 +1803,10 @@ __global__ void __launch_bounds__(256) q_to_i16_rdna2_kernel(const float* __rest
         for (int w = 0; w < 8; ++w) m = fmaxf(m, wmax[i][w]);
         int e = 0;
         if (m > 0.0f) frexpf(m, &e);
-        q16[i * HD + t] = (int16_t) r2_qi16(v[i] * ldexpf(1.0f, 15 - e));
+        const float x = v[i] * ldexpf(1.0f, 15 - e);
+        const int hi = r2_qi16(x);
+        q16[i * HD + t] = (int16_t) hi;
+        if (q16lo != nullptr) q16lo[i * HD + t] = (int16_t) __float2int_rn((x - (float) hi) * 32768.0f);   // x - hi exact (Sterbenz)
     }
 }
 
@@ -1830,8 +1835,9 @@ __global__ void __launch_bounds__(256) q_to_f16_rdna2_kernel(const float* __rest
 
 // E1157: PV 0 = p and v as #10118 (FP16 p, FP16 code x scale); 1 = p times 2^14 before its FP16 rounding (no
 // subnormal weights; the sum carries the same factor); 2 = v exact codes, the V scale folded into p in FP32 and rounded
-// once (p x scale x 2^10), the sum in FP32
-template <bool QI16 = false, int PV = 0>
+// once (p x scale x 2^10), the sum in FP32; E1165 PV 3 = PV 2 with p x scale split into an FP16 high and low part, a
+// second dot2 for the low part (p's rounding nearly gone: the measure of what p's FP16 rounding costs)
+template <bool QI16 = false, int PV = 0, bool QLO = false>   // E1167 QLO: q's int16 low part, a second sdot2 set
 // E1156: QI16 held to 5 waves per SIMD (<= 204 VGPRs); mode 3 (QI16 false) keeps no such bound
 __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ? 5 : 1))) prompt_attn_rdna2_kernel(const float* __restrict__ q,
                                                                 const uint32_t* __restrict__ q16, QsaAttnPools p,
@@ -1842,13 +1848,16 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
 #if STRATA_PA_RDNA2
     __shared__ __align__(16) int8_t kst[RCH * RKS];   // half of the chunk's K codes, one row per cell
     __shared__ __align__(16) uint32_t ps[RCH / 2][G]; // p of cells (2j, 2j+1) per head, an FP16 pair
-    __shared__ __align__(16) uint32_t ps4[PV == 2 ? 4 : 1][RCH / 2][G];   // E1157 PV 2: p x V scale per 64-dim group
+    __shared__ __align__(16) uint32_t ps4[PV >= 2 ? 4 : 1][RCH / 2][G];   // E1157 PV 2: p x V scale per 64-dim group
+    __shared__ __align__(16) uint32_t ps4lo[PV == 3 ? 4 : 1][RCH / 2][G]; // E1165 PV 3: its FP16 rounding remainder
     __shared__ uint32_t vsc[4][RCH / 2];              // V scales of cells (2j, 2j+1) per 64-dim group, an FP16 pair
     __shared__ long long srow[RCH];                   // pool row per cell, -1: none (past n, or a page not resident)
     const int qi = blockIdx.x, kvh = blockIdx.y, lane = threadIdx.x;
     const size_t qoff = (size_t) qi * n_kv_heads * G * HD + (size_t) kvh * G * HD;
     q += qoff;
     q16 += qoff / 2;
+    // E1167: the low parts follow all the high parts in the same buffer (n_q = gridDim.x)
+    const uint32_t* q16lo = q16 - qoff / 2 + ((size_t) gridDim.x * n_kv_heads * G * HD) / 2 + qoff / 2;
     attn += qoff;
     ids += (size_t) qi * cap;
     const int n = steps[(size_t) qi * kStepCount + kStepWidth];
@@ -1957,9 +1966,9 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
                 r2_sync();
             }
             if constexpr (QI16) {   // E1156: exact integer q.k per 64-dim group, then the group's scale in FP32
-                int ip[G];
+                int ip[G], il[G];
 #pragma unroll
-                for (int h = 0; h < G; ++h) ip[h] = 0;
+                for (int h = 0; h < G; ++h) ip[h] = il[h] = 0;
 #pragma unroll 1
                 for (int s8 = 0; s8 < 8; ++s8) {
                     const int d0 = g * 64 + s8 * 8;
@@ -1978,12 +1987,24 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
                         a = r2_idot(qv.z, k2, a);
                         a = r2_idot(qv.w, k3, a);
                         ip[h] = a;
+                        if constexpr (QLO) {
+                            const uint4 ql = *reinterpret_cast<const uint4*>(q16lo + h * (HD / 2) + d0 / 2);
+                            int b = il[h];
+                            b = r2_idot(ql.x, k0, b);
+                            b = r2_idot(ql.y, k1, b);
+                            b = r2_idot(ql.z, k2, b);
+                            b = r2_idot(ql.w, k3, b);
+                            il[h] = b;
+                        }
                     }
                 }
                 const uint32_t sbi = (g < 2 ? ksr.x : ksr.y) >> (16 * (g & 1));
                 const float ksi = __half2float(__ushort_as_half((unsigned short) (sbi & 0xffffu)));
 #pragma unroll
-                for (int h = 0; h < G; ++h) sc[h] = fmaf((float) ip[h], ksi, sc[h]);
+                for (int h = 0; h < G; ++h) {
+                    if constexpr (QLO) sc[h] = fmaf(fmaf((float) il[h], 1.0f / 32768.0f, (float) ip[h]), ksi, sc[h]);
+                    else sc[h] = fmaf((float) ip[h], ksi, sc[h]);
+                }
             } else {
             float part[G];
 #pragma unroll
@@ -2034,6 +2055,18 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
                 reinterpret_cast<_Float16*>(&ps4[1][0][0])[at] = (_Float16) (pk * __half2float(__ushort_as_half((unsigned short) (vsr.x >> 16))));
                 reinterpret_cast<_Float16*>(&ps4[2][0][0])[at] = (_Float16) (pk * __half2float(__ushort_as_half((unsigned short) (vsr.y & 0xffffu))));
                 reinterpret_cast<_Float16*>(&ps4[3][0][0])[at] = (_Float16) (pk * __half2float(__ushort_as_half((unsigned short) (vsr.y >> 16))));
+            } else if constexpr (PV == 3) {   // E1165: high and low FP16 parts of p x scale x 2^10
+                lsum[h] = fmaf(lsum[h], a, pr);
+                const int at = ((lane >> 1) * G + h) * 2 + (lane & 1);
+                const float pk = pr * 1024.0f;
+                const uint32_t vw[4] = {vsr.x & 0xffffu, vsr.x >> 16, vsr.y & 0xffffu, vsr.y >> 16};
+#pragma unroll
+                for (int g4 = 0; g4 < 4; ++g4) {
+                    const float x = pk * __half2float(__ushort_as_half((unsigned short) vw[g4]));
+                    const _Float16 hi = (_Float16) x;
+                    reinterpret_cast<_Float16*>(&ps4[g4][0][0])[at] = hi;
+                    reinterpret_cast<_Float16*>(&ps4lo[g4][0][0])[at] = (_Float16) (x - (float) hi);
+                }
             } else {
             const _Float16 p16 = (_Float16) pr;
             lsum[h] = fmaf(lsum[h], a, (float) p16);
@@ -2056,7 +2089,7 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const uint32_t sel = 0x0c000c00u | (uint32_t) k | ((uint32_t) (4 + k) << 16);
-                if constexpr (PV == 2) {   // exact codes: the scale is in p
+                if constexpr (PV >= 2) {   // exact codes: the scale is in p
                     v8[k] = r2_codes(b.x, a.x, sel);
                     v8[4 + k] = r2_codes(b.y, a.y, sel);
                 } else {
@@ -2067,7 +2100,7 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
             // the G heads' p pairs of this cell pair: 16-byte reads when G is a multiple of 4 (Flash-Next 12, q4_lite 8)
             uint32_t pw[G];
             if constexpr (G % 4 == 0) {
-                const uint4* pp = reinterpret_cast<const uint4*>(PV == 2 ? &ps4[PV == 2 ? grp : 0][j][0] : &ps[j][0]);
+                const uint4* pp = reinterpret_cast<const uint4*>(PV >= 2 ? &ps4[PV >= 2 ? grp : 0][j][0] : &ps[j][0]);
 #pragma unroll
                 for (int q4 = 0; q4 < G / 4; ++q4) {
                     const uint4 pq = pp[q4];
@@ -2078,12 +2111,24 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
                 }
             } else {
 #pragma unroll
-                for (int h = 0; h < G; ++h) pw[h] = PV == 2 ? ps4[PV == 2 ? grp : 0][j][h] : ps[j][h];
+                for (int h = 0; h < G; ++h) pw[h] = PV >= 2 ? ps4[PV >= 2 ? grp : 0][j][h] : ps[j][h];
             }
 #pragma unroll
             for (int h = 0; h < G; ++h)
 #pragma unroll
                 for (int k = 0; k < 8; ++k) acc[h][k] = r2_dot(pw[h], v8[k], acc[h][k]);
+            if constexpr (PV == 3) {   // E1165: the low parts, same codes
+                const uint4* pl = reinterpret_cast<const uint4*>(&ps4lo[grp][j][0]);
+#pragma unroll
+                for (int q4 = 0; q4 < G / 4; ++q4) {
+                    const uint4 pq = pl[q4];
+                    const uint32_t lw[4] = {pq.x, pq.y, pq.z, pq.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) acc[4 * q4 + i][k] = r2_dot(lw[i], v8[k], acc[4 * q4 + i][k]);
+                }
+            }
         };
 #pragma unroll 1
         for (int j = 0; j < RCH / 2; j += 2) {
@@ -2100,7 +2145,7 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
 #pragma unroll
     for (int h = 0; h < G; ++h) {
         const float l = r2_sum(lsum[h]);
-        const float inv = l > 0.0f ? (PV == 2 ? 1.0f / 1024.0f : 1.0f) / l : 0.0f;
+        const float inv = l > 0.0f ? (PV >= 2 ? 1.0f / 1024.0f : 1.0f) / l : 0.0f;
         float4* dst = reinterpret_cast<float4*>(attn + h * HD + lane * 8);
         dst[0] = make_float4(acc[h][0] * inv, acc[h][1] * inv, acc[h][2] * inv, acc[h][3] * inv);
         dst[1] = make_float4(acc[h][4] * inv, acc[h][5] * inv, acc[h][6] * inv, acc[h][7] * inv);
@@ -2168,9 +2213,9 @@ bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int3
                            size_t q16_bytes) {
 #if defined(STRATA_ATTN_PRE75_BUILT) && defined(__HIPCC__)
     static const int mode = [] { const char* v = std::getenv("STRATA_PROMPT_ATTN_RDNA2"); return v == nullptr ? 0 : std::atoi(v); }();
-    if ((mode < 1 || mode > 6) || n_q <= 0 || !pre75_attn()) {
+    if ((mode < 1 || mode > 9) || n_q <= 0 || !pre75_attn()) {
         static bool said0 = false;   // S6-A: the dot4 switch is nested in this one
-        if (!said0 && pa_dot4::g_force < 0 && pa_dot4::env_on() && (mode < 1 || mode > 6)) {
+        if (!said0 && pa_dot4::g_force < 0 && pa_dot4::env_on() && (mode < 1 || mode > 9)) {
             said0 = true;
             std::fprintf(stderr, "strata prefill: STRATA_PA_DOT4=1 ignored: it replaces STRATA_PROMPT_ATTN_RDNA2=1's kernel, which is off\n");
         }
@@ -2200,19 +2245,24 @@ bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int3
     }
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) n_q);
     if (mode >= 3) {   // E1153 (3), E1156 (4), E1157 (5, 6): #10118's kernel, one wave32 per (query, KV head), dot2 in both phases; Q as FP16 scratch
-        const size_t need = (size_t) n_q * (size_t) s.n_head * HD * sizeof(_Float16);
+        const size_t need = (size_t) n_q * (size_t) s.n_head * HD * sizeof(_Float16) * (mode >= 8 ? 2 : 1);   // E1167: + q low parts
         void* buf = q16_scratch != nullptr && q16_bytes >= need ? q16_scratch : pa_own_q16(need);   // E1161
         if (buf == nullptr) return false;
         static bool said3 = false;
         if (mode == 3 && !said3) { said3 = true; std::fprintf(stderr, "strata prefill: STRATA_PROMPT_ATTN_RDNA2=3: the prompt's attention runs one wave32 per (query, KV head), q.k and p.v on v_dot2_f32_f16 (E1153, the kernel of upstream PR #10118; FP16-rounded q, p and v, not bitwise)\n"); }
         const dim3 grid3((unsigned) n_q, (unsigned) s.n_head_kv);
         static bool said4 = false;
-        if (mode >= 5 && !said4) std::fprintf(stderr, "strata prefill: STRATA_PROMPT_ATTN_RDNA2=%d: mode 4 plus E1157 (5 = p x 2^14 before FP16, 6 = V scale folded into p, exact V codes)\n", mode);
+        if (mode >= 5 && !said4) std::fprintf(stderr, "strata prefill: STRATA_PROMPT_ATTN_RDNA2=%d: mode 4 plus E1157 (5 = p x 2^14 before FP16, 6 = V scale folded into p, exact V codes; E1165 7 = 6 with p x scale as FP16 high + low parts; E1167 8 = 7 with q as two int16 parts, 9 = 6 with q as two int16 parts)\n", mode);
         if (mode >= 4 && !said4) { said4 = true; std::fprintf(stderr, "strata prefill: STRATA_PROMPT_ATTN_RDNA2=4: mode 3's kernel with q as int16 per (query, head) and q.k on v_dot2_i32_i16 (E1156; FP16-rounded p and v, not bitwise)\n"); }
         if (mode >= 4) {
-            pa_w32::q_to_i16_rdna2_kernel<<<grid3, 256, 0, (cudaStream_t) stream>>>(q, (int16_t*) buf, (int) s.n_head_kv);
+            const bool qlo = mode >= 8;   // E1167
+            pa_w32::q_to_i16_rdna2_kernel<<<grid3, 256, 0, (cudaStream_t) stream>>>(
+                q, (int16_t*) buf, (int) s.n_head_kv, qlo ? (int16_t*) buf + (size_t) n_q * s.n_head * HD : nullptr);
             auto* kern = mode == 5 ? pa_w32::prompt_attn_rdna2_kernel<true, 1>
-                       : mode == 6 ? pa_w32::prompt_attn_rdna2_kernel<true, 2> : pa_w32::prompt_attn_rdna2_kernel<true, 0>;
+                       : mode == 6 ? pa_w32::prompt_attn_rdna2_kernel<true, 2>
+                       : mode == 7 ? pa_w32::prompt_attn_rdna2_kernel<true, 3>
+                       : mode == 8 ? pa_w32::prompt_attn_rdna2_kernel<true, 3, true>
+                       : mode == 9 ? pa_w32::prompt_attn_rdna2_kernel<true, 2, true> : pa_w32::prompt_attn_rdna2_kernel<true, 0>;
             kern<<<grid3, pa_w32::RCH, 0, (cudaStream_t) stream>>>(
                 q, (const uint32_t*) buf, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                 1.4426950408889634f / sqrtf((float) HD), attn, (int) cap);

@@ -1761,6 +1761,7 @@ struct Prefill::Impl {
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
     uint16_t* attn_h = nullptr;
+    int16_t* q_lo = nullptr;   // STRATA_QSA_PROMPT_RDNA2=2 only: q's int16 low part (the high part is staged in attn_h)
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
     PinnedUpload steps_up;
@@ -2163,6 +2164,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<float>(T * kKvW, ok); a.take<float>(T * kKvW, ok); a.take<float>(T * kQFull, ok); a.take<float>(T * kQW, ok);
     a.take<float>(T * kIdxK, ok); a.take<float>(T * kIdxQW, ok); a.take<float>(T * kQW, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+    if (strata::kernels::qsa_prompt_attn_rdna2_x2_requested()) a.take<int16_t>(T * kQW, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
@@ -3244,6 +3246,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Kc = b.take<float>(T * kKvW, ok); m.Vc = b.take<float>(T * kKvW, ok); m.Qf = b.take<float>(T * kQFull, ok);
         m.q = b.take<float>(T * kQW, ok); m.idx_raw = b.take<float>(T * kIdxK, ok); m.q_idx = b.take<float>(T * kIdxQW, ok);
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+        m.q_lo = strata::kernels::qsa_prompt_attn_rdna2_x2_requested() ? b.take<int16_t>(T * kQW, ok) : nullptr;
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
@@ -6776,9 +6779,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
                     // queries a batch in the same scratch; any refusal or launch failure runs the loop below
                     // RDNA2 (gfx103x, int8 KV; STRATA_QSA_PROMPT_RDNA2=0 off): the packed-FP16 kernel, q in FP16 staged in
-                    // m.attn_h (written only by gate_attn below)
+                    // m.attn_h (written only by gate_attn below); =2: q's int16 high part there, its low part in m.q_lo
                     const bool rdna2_attn = !gated && !old_attn &&
-                                            strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, pools, m.sel_ids, m.steps_dev,
+                                            strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, m.q_lo, pools, m.sel_ids, m.steps_dev,
                                                                                    m.cap, s, m.attn, T, m.cs);
                     if (!gated && !rdna2_attn &&
                         (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
@@ -11697,7 +11700,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                                         m.Qf, m.attn_h, ZV, T, cs, &qsa_o_bf16);
                         // RDNA2 (gfx103x, int8 KV; STRATA_QSA_PROMPT_RDNA2=0 off): as in run_impl, q in FP16 staged in m.attn_h
                         const bool rdna2_attn = !gated && !old_attn &&
-                                                strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, pools, m.sel_ids, m.steps_dev,
+                                                strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, m.q_lo, pools, m.sel_ids, m.steps_dev,
                                                                                        m.cap, s, m.attn, T, cs);
                         if (!gated && !rdna2_attn &&
                             (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,

@@ -9,7 +9,8 @@
 // then times both over a prompt chunk (the old one in batches of 32, as prefill.cpp calls it).
 // HIP builds (S6): the same checks for the RDNA4 matrix-core kernel (STRATA_HIP_WMMA); on gfx103x for the RDNA2
 // packed-FP16 kernel (qsa_prompt_attn_rdna2), whose q, p and v take one FP16 rounding each, so its bounds are FP16-level
-// (2e-3 of the output scale) instead of FP32-level; skipped (77) on other AMD cards.
+// (2e-3 of the output scale) instead of FP32-level; with STRATA_QSA_PROMPT_RDNA2=2 its two-part variant, held to the
+// FP32-level bounds above; skipped (77) on other AMD cards.
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -206,7 +207,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     const float* d_q = up(q);
     float *d_old = nullptr, *d_new = nullptr, *scratch = nullptr;
     uint16_t* d_q16 = nullptr;
+    int16_t* d_qlo = nullptr;   // STRATA_QSA_PROMPT_RDNA2=2: q's low int16 part
+    const bool x2 = g_rdna2 && k::qsa_prompt_attn_rdna2_x2_requested();
     ck(cudaMalloc(&d_q16, nq * NH * HD * 2), "malloc");
+    if (x2) ck(cudaMalloc(&d_qlo, nq * NH * HD * 2), "malloc");
     const int64_t batch = 32;
     ck(cudaMalloc(&d_old, nq * NH * HD * 4), "malloc");
     ck(cudaMalloc(&d_new, nq * NH * HD * 4), "malloc");
@@ -219,7 +223,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     // int8 KV: v2 here, and the opt-in INT8-MMA kernel (STRATA_PROMPT_ATTN_IMMA) checked and timed below beside it
     if (fmt == 1) k::qsa_prompt_attn_set_imma(0);
     auto new_run = [&]() {
-        if (g_rdna2 ? !k::qsa_prompt_attn_rdna2(d_q, d_q16, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)
+        if (g_rdna2 ? !k::qsa_prompt_attn_rdna2(d_q, d_q16, d_qlo, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)
                     : !k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)) {
             std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
             std::exit(2);
@@ -400,8 +404,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         cudaFree(d_o16);
         cudaFree((void*) d_qf);
     }
-    const bool ok1 = (g_rdna2 ? err_new <= 2e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale)) && ok_im && ok_gate;
-    const bool ok2 = diff <= (g_rdna2 ? 2e-3 : 1e-4) * scale;
+    const bool fp16_bounds = g_rdna2 && !x2;   // the packed-FP16 kernel: FP16-level bounds; its =2 variant: main's
+    const bool ok1 = (fp16_bounds ? err_new <= 2e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale)) && ok_im && ok_gate;
+    const bool ok2 = diff <= (fp16_bounds ? 2e-3 : 1e-4) * scale;
     uint64_t sum = 1469598103934665603ull;   // the new kernel's output bits: two builds of it compare by this
     for (float f : nw) {
         uint32_t b;
@@ -415,6 +420,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
     cudaFree(d_q16);
+    if (d_qlo) cudaFree(d_qlo);
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);

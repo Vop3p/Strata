@@ -67,7 +67,12 @@ bool qsa_prompt_attn_matrix_cores_gfx12();
 /// (query, KV head) with an online softmax - see the kernel's comment. q, p and v take one FP16 rounding each, the sums
 /// are FP32. `q16` is caller scratch of n_q * n_head * head_dim halves (overwritten with q in FP16). Returns false
 /// (nothing launched) on another target, another KV format or geometry, or with STRATA_QSA_PROMPT_RDNA2=0.
-bool qsa_prompt_attn_rdna2(const float* q, uint16_t* q16, const QsaAttnPools& pools, const int32_t* ids,
+/// With STRATA_QSA_PROMPT_RDNA2=2 and a non-null `q_lo` (another n_q * n_head * head_dim int16) the same layout runs with
+/// q as two int16 parts on v_dot2_i32_i16 and p x V scale as two FP16 parts against the exact V codes: error against
+/// FP64 within 4x the old kernel's (FP32 level) instead of FP16 level, at about two thirds of the speed.
+bool qsa_prompt_attn_rdna2(const float* q, uint16_t* q16, int16_t* q_lo, const QsaAttnPools& pools, const int32_t* ids,
                            const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+/// STRATA_QSA_PROMPT_RDNA2=2 is set (HIP builds): the prompt path allocates `q_lo` for qsa_prompt_attn_rdna2. No device query.
+bool qsa_prompt_attn_rdna2_x2_requested();
 
 }  // namespace strata::kernels

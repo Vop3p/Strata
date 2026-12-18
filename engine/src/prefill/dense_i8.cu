@@ -557,7 +557,7 @@ bool strata_dense_i8_upmix_on() {
 // E1174 STRATA_DENSE_I8_TIMING=1 (debug): per product shape, the time of the weight's conversion (Gemm::bf16), the
 // weight's quantization, the activations' quantization and the GEMM (with split-K's epilogue), from events around each
 // step; every call waits for its last event, so the totals are larger than in a normal read - read them as shares.
-// A line per shape every 640 calls (cumulative).
+// A line per shape every 40 calls (cumulative; a 16K chunk is one call).
 bool strata_dense_i8_timing() {
     static const bool on = [] { const char* e = std::getenv("STRATA_DENSE_I8_TIMING"); return e && e[0] == '1'; }();
     return on;
@@ -864,7 +864,7 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
             std::lock_guard<std::mutex> lk(g_i8t_mu);
             auto& a = g_i8t[{(long long) N, (long long) K, (long long) t_split}];
             for (int i = 0; i < 5; ++i) a[i] += part[i];
-            if ((long long) a[4] % 640 == 0)
+            if ((long long) a[4] % 40 == 0)
                 std::fprintf(stderr, "strata: STRATA_DENSE_I8_TIMING N=%lld K=%lld split %d: %lld calls, convert %.1f ms, weight quant "
                                      "%.1f ms, act quant %.1f ms, gemm %.1f ms (cumulative, both cards)\n", (long long) N,
                              (long long) K, t_split, (long long) a[4], a[0], a[1], a[2], a[3]);

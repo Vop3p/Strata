@@ -566,7 +566,17 @@ bool strata_dense_i8_timing() {
 // per card, and any failure is cleared at once (a sticky error would fail the next kernel's launch check)
 static int i8t_dev(hipStream_t st) {
     hipDevice_t d = 0;
-    if (hipStreamGetDevice(st, &d) != hipSuccess) { (void) hipGetLastError(); return -1; }
+    const hipError_t e = hipStreamGetDevice(st, &d);
+    if (e != hipSuccess) {   // fall back on the current card (the callers set it before launching on st)
+        (void) hipGetLastError();
+        int cur = -1;
+        if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = -1; }
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "strata: STRATA_DENSE_I8_TIMING: hipStreamGetDevice(%p) failed (%s); using the current card %d\n",
+                         (void*) st, hipGetErrorString(e), cur);
+        d = cur;
+    }
     return d >= 0 && d < 16 ? (int) d : -1;
 }
 struct I8DevGuard {
@@ -764,6 +774,12 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
     tim.st = st;
     if (tim.on) tim.dev = i8t_dev(st);
     if (tim.on && tim.dev >= 0 && tl_conv_set[tim.dev]) { tim.conv = tl_conv_ev[tim.dev]; tl_conv_set[tim.dev] = false; }
+    if (tim.on) {
+        static std::atomic<int> said_dev{0};
+        if (said_dev.fetch_add(1) < 2)
+            std::fprintf(stderr, "strata: STRATA_DENSE_I8_TIMING: product N=%lld K=%lld T=%lld on card %d (stream %p)%s\n", (long long) N,
+                         (long long) K, (long long) T, tim.dev, (void*) st, tim.dev < 0 ? ": no card, not timed" : "");
+    }
     if (tim.on && tim.dev < 0) tim.on = false;
     hipEvent_t t_wq0 = tim.mark();
     const bool w_side = side_run((const __half*) W, N);   // before v1 overwrites W in place
@@ -853,7 +869,12 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
                                      "%.1f ms, act quant %.1f ms, gemm %.1f ms (cumulative, both cards)\n", (long long) N,
                              (long long) K, t_split, (long long) a[4], a[0], a[1], a[2], a[3]);
         } else {
-            (void) hipGetLastError();
+            const hipError_t e = hipGetLastError();
+            static std::atomic<int> said_fail{0};
+            if (said_fail.fetch_add(1) < 3)
+                std::fprintf(stderr, "strata: STRATA_DENSE_I8_TIMING: N=%lld K=%lld card %d: the end event %s (%s); %zu events\n",
+                             (long long) N, (long long) K, tim.dev, t_end ? "did not synchronize" : "was not recorded",
+                             hipGetErrorString(e), tim.ev.size());
         }
         I8DevGuard g(tim.dev);
         for (hipEvent_t e : tim.ev) (void) hipEventDestroy(e);

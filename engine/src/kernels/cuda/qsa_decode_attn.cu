@@ -3512,6 +3512,25 @@ __global__ void row_err_kernel(const float* __restrict__ a, const float* __restr
 // STRATA_PROMPT_ATTN_RDNA2=1: a prompt's attention on gfx103x without the decode path's split and merge (see
 // attn_prompt_rdna2_kernel).  True when it ran; false (the caller keeps its path) when it does not apply here.
 // S6-A: with STRATA_PA_DOT4=1 as well, the dot4 kernel (pa_dot4) runs in its place where it applies.
+#if defined(STRATA_ATTN_PRE75_BUILT) && defined(__HIPCC__)
+namespace {
+// E1161: the FP16 / int16 q of modes 2..6 when the caller passes no scratch of that size (the engine passes its own m.q16;
+// the parity test passes none): one buffer per device, since both cards' prompt reads call in at once (layer split, DP)
+void* pa_own_q16(size_t need) {
+    static void* own[16] = {};
+    static size_t own_bytes[16] = {};
+    int dv = 0;
+    if (cudaGetDevice(&dv) != cudaSuccess || dv < 0 || dv >= 16) { (void) cudaGetLastError(); return nullptr; }
+    if (own_bytes[dv] < need) {
+        if (own[dv]) (void) cudaFree(own[dv]);
+        own[dv] = nullptr; own_bytes[dv] = 0;
+        if (cudaMalloc(&own[dv], need) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+        own_bytes[dv] = need;
+    }
+    return own[dv];
+}
+}  // namespace
+#endif
 bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* q16_scratch,
                            size_t q16_bytes) {
@@ -3550,18 +3569,8 @@ bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int3
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) n_q);
     if (mode >= 3) {   // E1153 (3), E1156 (4), E1157 (5, 6): #10118's kernel, one wave32 per (query, KV head), dot2 in both phases; Q as FP16 scratch
         const size_t need = (size_t) n_q * (size_t) s.n_head * HD * sizeof(_Float16);
-        static void* own3 = nullptr;
-        static size_t own3_bytes = 0;
-        void* buf = q16_scratch;
-        if (buf == nullptr || q16_bytes < need) {
-            if (own3_bytes < need) {
-                if (own3) cudaFree(own3);
-                own3 = nullptr; own3_bytes = 0;
-                if (cudaMalloc(&own3, need) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-                own3_bytes = need;
-            }
-            buf = own3;
-        }
+        void* buf = q16_scratch != nullptr && q16_bytes >= need ? q16_scratch : pa_own_q16(need);   // E1161
+        if (buf == nullptr) return false;
         static bool said3 = false;
         if (mode == 3 && !said3) { said3 = true; std::fprintf(stderr, "strata prefill: STRATA_PROMPT_ATTN_RDNA2=3: the prompt's attention runs one wave32 per (query, KV head), q.k and p.v on v_dot2_f32_f16 (E1153, the kernel of upstream PR #10118; FP16-rounded q, p and v, not bitwise)\n"); }
         const dim3 grid3((unsigned) n_q, (unsigned) s.n_head_kv);
@@ -3593,10 +3602,15 @@ bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int3
             if (dev >= 0 && dev < 16) {
                 if (refn[dev] < nel) {
                     if (refb[dev]) cudaFree(refb[dev]);
-                    cudaMalloc(&refb[dev], nel * sizeof(float));
-                    refn[dev] = nel;
+                    refb[dev] = nullptr; refn[dev] = 0;
+                    if (cudaMalloc(&refb[dev], nel * sizeof(float)) != cudaSuccess) { (void) cudaGetLastError(); refb[dev] = nullptr; }
+                    else refn[dev] = nel;
                 }
-                if (!outb[dev]) cudaMalloc(&outb[dev], 4 * sizeof(unsigned));
+                if (!outb[dev] && cudaMalloc(&outb[dev], 4 * sizeof(unsigned)) != cudaSuccess) { (void) cudaGetLastError(); outb[dev] = nullptr; }
+                if (!refb[dev] || !outb[dev]) {   // E1160: an unchecked failed allocation here wrote through a null pointer
+                    std::fprintf(stderr, "strata pa_cmp: dev %d call %lld n_q %lld skipped (no VRAM for the reference)\n", dev, calls[dev]++, (long long) n_q);
+                    return true;
+                }
                 cudaMemsetAsync(outb[dev], 0, 4 * sizeof(unsigned), (cudaStream_t) stream);
                 attn_prompt_rdna2_kernel<8, true><<<grid, THREADS, 0, (cudaStream_t) stream>>>(
                     q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, 1.0f / sqrtf((float) HD), refb[dev], (int) cap);
@@ -3613,18 +3627,8 @@ bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int3
         }
     } else if (mode == 2) {   // E702: Q as FP16 in the caller's scratch (or a buffer kept here), then the dot2 score phase
         const size_t need = (size_t) n_q * (size_t) s.n_head * HD * sizeof(_Float16);
-        static void* own = nullptr;
-        static size_t own_bytes = 0;
-        void* buf = q16_scratch;
-        if (buf == nullptr || q16_bytes < need) {
-            if (own_bytes < need) {
-                if (own) cudaFree(own);
-                own = nullptr; own_bytes = 0;
-                if (cudaMalloc(&own, need) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-                own_bytes = need;
-            }
-            buf = own;
-        }
+        void* buf = q16_scratch != nullptr && q16_bytes >= need ? q16_scratch : pa_own_q16(need);   // E1161
+        if (buf == nullptr) return false;
         static bool said2 = false;
         if (!said2) { said2 = true; std::fprintf(stderr, "strata prefill: STRATA_PROMPT_ATTN_RDNA2=2: the score phase reads K through LDS and FP16 Q with dot2 (E702)\n"); }
         const long long n = (long long) n_q * s.n_head * HD;

@@ -230,6 +230,20 @@ __launch_bounds__(256) __global__ void i8_splitk_epi(const int32_t* __restrict__
     else static_cast<__half*>(Cv)[(int64_t) r * ldc + c] = h;
 }
 
+// STRATA_DENSE_I8_SPLITK_CHECK: counts the outputs whose bytes differ (C strided, ldc_bytes; ref dense)
+__launch_bounds__(256) __global__ void i8_splitk_cmp(const uint8_t* __restrict__ C, int64_t ldc_bytes,
+                                                     const uint8_t* __restrict__ ref, int esz, int M, int N,
+                                                     unsigned long long* __restrict__ count) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= (int64_t) M * N) return;
+    const int r = (int) (i / N), c = (int) (i % N);
+    const uint8_t* a = C + (int64_t) r * ldc_bytes + (int64_t) c * esz;
+    const uint8_t* b = ref + i * esz;
+    bool d = false;
+    for (int e = 0; e < esz; ++e) d |= a[e] != b[e];
+    if (d) atomicAdd(count, 1ull);
+}
+
 __device__ __forceinline__ float block_max256(float m, float* red) {
     const int tid = threadIdx.x;
     red[tid] = m;
@@ -724,17 +738,21 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
             if (split_checks.fetch_sub(1) > 0 && grow(&buf.chk, buf.chk_bytes, m * N * esz, st)) {
                 hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
                                    2 * K / 16, buf.chk, (int64_t) N, buf.sx, buf.sw, (int) m, (int) N, (int) K, ua);
-                (void) hipStreamSynchronize(st);
-                std::vector<uint8_t> got((size_t) (m * N * esz)), ref((size_t) (m * N * esz));
-                const hipError_t e1 = hipMemcpy2D(got.data(), (size_t) (N * esz), C, (size_t) (ldc * esz), (size_t) (N * esz),
-                                                  (size_t) m, hipMemcpyDeviceToHost);
-                const hipError_t e2 = hipMemcpy(ref.data(), buf.chk, ref.size(), hipMemcpyDeviceToHost);
-                size_t diff = 0;
-                for (size_t i = 0; i < got.size(); i += (size_t) esz) diff += std::memcmp(&got[i], &ref[i], (size_t) esz) != 0;
-                std::fprintf(stderr, "strata: STRATA_DENSE_I8_SPLITK_CHECK T=%lld N=%lld K=%lld split %d (mode %d): %zu of %lld "
+                // compared on the card (C may be a strided slice of a VMM-mapped buffer that a 2D host copy refuses);
+                // only the count comes back.  A failure is reported and cleared so it cannot fail a later launch check.
+                unsigned long long* cnt = reinterpret_cast<unsigned long long*>(buf.acc);   // acc is spent by now
+                (void) hipMemsetAsync(cnt, 0, 8, st);
+                const unsigned cg = (unsigned) ((m * N + 255) / 256);
+                hipLaunchKernelGGL(i8_splitk_cmp, dim3(cg), dim3(256), 0, st, (const uint8_t*) C, ldc * esz,
+                                   (const uint8_t*) buf.chk, (int) esz, (int) m, (int) N, cnt);
+                unsigned long long diff = ~0ull;
+                const hipError_t e1 = hipMemcpyAsync(&diff, cnt, 8, hipMemcpyDeviceToHost, st);
+                const hipError_t e2 = hipStreamSynchronize(st);
+                if (e1 != hipSuccess || e2 != hipSuccess) (void) hipGetLastError();
+                std::fprintf(stderr, "strata: STRATA_DENSE_I8_SPLITK_CHECK T=%lld N=%lld K=%lld split %d (mode %d): %llu of %lld "
                                      "outputs differ from the unsplit kernel%s\n", (long long) m, (long long) N, (long long) K,
                              splits, mode, diff, (long long) (m * N),
-                             (e1 != hipSuccess || e2 != hipSuccess) ? " (COPY FAILED)" : diff ? " (MISMATCH)" : " (bitwise equal)");
+                             (e1 != hipSuccess || e2 != hipSuccess) ? " (CHECK FAILED)" : diff ? " (MISMATCH)" : " (bitwise equal)");
             }
             continue;
         }

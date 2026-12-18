@@ -1239,13 +1239,13 @@ inline bool cvec_fuse() {
 // S23 (opt-in STRATA_PF_PAD=1 with STRATA_PF_GEMM=1): the FP16 activations of the two K 6144 projections (ssm_out's
 // y_h, attn_output's attn_h) with row stride 6144 + 64, so the GEMM's rows do not camp on the memory channels (the
 // 4 KB-multiple stride; Gemm::native pads the weight the same way).  Same bits.
-// E1161: STRATA_PROMPT_ATTN_RDNA2=2..6 need the prompt's q as FP16 / int16 (n_q x n_head x head_dim halves); it gets a buffer of
+// E1161: STRATA_PROMPT_ATTN_RDNA2=2..9 need the prompt's q as FP16 / int16 (n_q x n_head x head_dim halves); it gets a buffer of
 // its own at the end of the QSA set (m.q16).  It used to borrow the GDN qkv buffer, which is the same memory as m.Kc / m.Vc /
 // m.Qf (the a / b / c sets all start at the region's base): a chunk over half the arena's T wrote into m.Qf's gate, which
 // gate_attn reads after the attention.
-inline bool pa_q16_needed() {
+inline int pa_q16_needed() {   // halves of T x kQW to keep: 0, 1, or 2 (E1167)
 #if defined(STRATA_USE_HIP)
-    static const bool v = [] { const char* e = std::getenv("STRATA_PROMPT_ATTN_RDNA2"); const int m = e ? std::atoi(e) : 0; return m >= 2 && m <= 6; }();
+    static const int v = [] { const char* e = std::getenv("STRATA_PROMPT_ATTN_RDNA2"); const int m = e ? std::atoi(e) : 0; return m >= 2 && m <= 9 ? (m >= 8 ? 2 : 1) : 0; }();   // E1167: 8 / 9 add q's int16 low parts
     return v;
 #else
     return false;
@@ -2231,7 +2231,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
-    if (pa_q16_needed()) a.take<uint16_t>(T * kQW, ok);   // E1161: m.q16
+    if (pa_q16_needed()) a.take<uint16_t>(T * kQW * pa_q16_needed(), ok);   // E1161: m.q16 (E1167: x2 for modes 8 / 9)
     return a.used;
 }
 // Step 2b: which layers' experts go through MMQ (both weight types covered; the Strata Q2_0 pack always - its blob
@@ -3328,7 +3328,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
-        m.q16 = pa_q16_needed() ? b.take<uint16_t>(T * kQW, ok) : nullptr;   // E1161 (qsa_set_bytes takes it last too)
+        m.q16 = pa_q16_needed() ? b.take<uint16_t>(T * kQW * pa_q16_needed(), ok) : nullptr;   // E1161 (qsa_set_bytes takes it last too)
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
@@ -7013,7 +7013,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_USE_HIP)
                     const bool rdna2_attn = !old_attn && strata::kernels::qsa_prompt_attn_rdna2(m.q, pools, m.sel_ids, m.steps_dev,
                                                                                                m.cap, s, m.attn, T, m.cs,
-                                                                                               m.q16, m.q16 ? (size_t) T * kQW * sizeof(uint16_t) : 0);   // E1161: its own buffer (not m.qkv: that overlaps m.Qf)
+                                                                                               m.q16, m.q16 ? (size_t) T * kQW * sizeof(uint16_t) * pa_q16_needed() : 0);   // E1161: its own buffer (not m.qkv: that overlaps m.Qf)
 #else
                     const bool rdna2_attn = false;   // HIP only (the CUDA, SYCL and Metal builds never reference it)
 #endif

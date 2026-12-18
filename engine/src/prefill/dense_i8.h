@@ -43,6 +43,10 @@ int strata_dense_i8_mode();
 /// holding the reference for the first T' rows, compared after the product.  False (nothing changed, W intact): shape not taken
 /// or no memory - the caller runs its FP16 GEMM.
 /// f32o (E956): Y gets FP32 rows (stride ldy) holding the FP16-rounded outputs widened, instead of FP16 (stride 2 * ldy halves).
+// E1174 STRATA_DENSE_I8_TIMING=1 (debug): Gemm::bf16 marks where the weight's BF16 -> FP16 conversion starts; the
+// next strata_dense_i8_f16o on this host thread charges it as "convert"
+void strata_dense_i8_time_convert(void* stream);
+bool strata_dense_i8_timing();
 bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                           StrataDenseI8Buf& buf, void* stream, bool f32o = false, const StrataUpmixArgs* upmix = nullptr);
 /// STRATA_DENSE_I8_F32O=1 (E956; prints its line once).

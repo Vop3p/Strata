@@ -299,8 +299,29 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
 namespace {
 // STRATA_DP_MIN: the tokens from which a prompt segment is read on both GPUs (default 8000; a segment must also
 // split into balanced chunks whose last one has kDpMinLast tokens, see dp_takes)
+// [claude] E1183 STRATA_DP_MIN_LAST=N (opt-in, 512..4224, multiple of 256): the shortest last chunk.  kDpMinLast's reason (only the drafter's GPU
+// writes draft cells) is gone with STRATA_DP_MTP_PEER=1 on a two-card split - the other card builds its chunks' draft K/V and sends them
+// (draft_kv_peer) - so a shorter last chunk lets 4K-8K prompts take DP.  Only honoured with STRATA_DP_MTP_PEER=1; it also lowers
+// STRATA_DP_MIN's floor from 4096 to 2 * N.
+int64_t dp_min_last_env() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_DP_MIN_LAST");
+        const char* p = std::getenv("STRATA_DP_MTP_PEER");
+        if (e == nullptr || p == nullptr || p[0] != '1') return (int64_t) 0;
+        const int64_t n = std::atoll(e);
+        if (n < 512 || n > 4224 || n % 256 != 0) return (int64_t) 0;
+        std::fprintf(stderr, "strata serve: STRATA_DP_MIN_LAST=%lld: a DP read's last chunk may be %lld tokens (not 4224; the other card's "
+                             "chunks build their draft K/V with STRATA_DP_MTP_PEER=1)\n", (long long) n, (long long) n);
+        return n;
+    }();
+    return v;
+}
 int64_t dp_min_tokens() {
-    static const int64_t v = [] { const char* e = std::getenv("STRATA_DP_MIN"); return e ? std::max<int64_t>(4096, std::atoll(e)) : (int64_t) 8000; }();
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_DP_MIN");
+        const int64_t floor = dp_min_last_env() > 0 ? 2 * dp_min_last_env() : (int64_t) 4096;
+        return e ? std::max<int64_t>(floor, std::atoll(e)) : (int64_t) 8000;
+    }();
     return v;
 }
 // the DP plan's chunk for a segment of n tokens (Prefill::run_dp: an even number of balanced chunks, multiples of 256)
@@ -313,7 +334,8 @@ int64_t dp_step_for(int64_t n, int64_t cap) {
 // Only that GPU's chunks reach the drafter (its on_chunk), so after a DP read the draft layer's cells of the other
 // GPU's chunks are not written; the drafts are verified (the tokens are the target's), only their acceptance can
 // change where --mtp-window reaches back past the last chunk.
-constexpr int64_t kDpMinLast = 4224;
+constexpr int64_t kDpMinLastDefault = 4224;
+#define kDpMinLast (dp_min_last_env() > 0 ? dp_min_last_env() : kDpMinLastDefault)
 // a segment the DP plan takes: two or more balanced chunks, the last of at least kDpMinLast tokens (the last chunk is
 // what remains after the full steps: 8441 tokens would plan 4352 + 4089 - refused, the layer pipeline reads it)
 bool dp_takes(int64_t n, int64_t cap) {

@@ -442,13 +442,45 @@ public:
         stage_limits.admit = limits.admit;
         SavedConversation image;
         bool ok = true;
+        // [claude] E1202 step 0: STRATA_SPILL_TRACE times each part's read; STRATA_SPILL_READ_PAR=1 reads the parts
+        // (one file per GPU stage) at the same time, one thread each, instead of one after the other
+        static const bool rtrace = [] { const char* v = std::getenv("STRATA_SPILL_TRACE"); return v != nullptr && v[0] == '1'; }();
+        static const bool rpar = [] { const char* v = std::getenv("STRATA_SPILL_READ_PAR"); return v != nullptr && v[0] == '1'; }();
+        std::vector<SavedConversation> parts(e.parts);
+        std::vector<size_t> got(e.parts, 0);
+        std::vector<double> ms(e.parts, 0.0);
+        std::vector<std::string> errs(e.parts);
+        std::vector<char> oks(e.parts, 0);
+        const auto t_all = std::chrono::steady_clock::now();
+        auto read_part = [&](size_t k) {
+            const auto t0 = std::chrono::steady_clock::now();
+            oks[k] = session_file_read(ns_.file_for(serial, k).string(), id, parts[k], got[k], errs[k], k ? stage_limits : limits) ? 1 : 0;
+            ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        if (rpar && e.parts > 1) {
+            std::vector<std::thread> th;
+            for (size_t k = 1; k < e.parts; ++k) th.emplace_back(read_part, k);
+            read_part(0);
+            for (auto& t : th) t.join();
+        } else {
+            for (size_t k = 0; k < e.parts; ++k) { read_part(k); if (!oks[k]) break; }
+        }
         for (size_t k = 0; k < e.parts; ++k) {
-            SavedConversation part;
-            size_t read = 0;
-            ok = session_file_read(ns_.file_for(serial, k).string(), id, part, read, error, k ? stage_limits : limits);
-            if (!ok) break;
-            if (k == 0) image = std::move(part);
-            else image.stage_images.push_back(std::move(part));
+            if (!oks[k]) { ok = false; error = errs[k].empty() ? "a part did not read back" : errs[k]; break; }
+            if (k == 0) image = std::move(parts[k]);
+            else image.stage_images.push_back(std::move(parts[k]));
+        }
+        if (rtrace) {
+            std::string each;
+            for (size_t k = 0; k < e.parts; ++k) {
+                char b[96];
+                std::snprintf(b, sizeof b, " part %zu: %zu MiB in %.1f ms (%.2f GB/s)%s;", k, got[k] >> 20, ms[k],
+                              ms[k] > 0 ? (double) got[k] / ms[k] / 1e6 : 0.0, oks[k] ? "" : " FAILED");
+                each += b;
+            }
+            std::fprintf(stderr, "strata spilltrace: read serial %llu, %zu parts%s in %.1f ms:%s\n", (unsigned long long) serial,
+                         e.parts, rpar && e.parts > 1 ? " in parallel" : "",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all).count(), each.c_str());
         }
         if (!keep) {
             remove_files(e);

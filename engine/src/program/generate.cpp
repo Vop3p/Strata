@@ -20149,6 +20149,21 @@ int main(int argc, char** argv) {
                         from_live = false;
                     }
             }
+            // STRATA_CACHE_FORK_TRACE (diagnostic, opt-in): where this prompt leaves the live conversation and where the
+            // checkpoints are, so a client that rewrites its history (the fallback rereads of E1200) can be located
+            static const bool fork_trace = [] { const char* v = std::getenv("STRATA_CACHE_FORK_TRACE"); return v != nullptr && v[0] == '1'; }();
+            if (fork_trace) {
+                size_t common = 0;
+                const size_t lim = std::min(live.size(), ids.size());
+                while (common < lim && live[common] == ids[common]) ++common;
+                std::vector<long long> lens;
+                for (const ConvCheckpoint& c : checks) lens.push_back((long long) c.ids.size());
+                std::sort(lens.begin(), lens.end());
+                std::string ls;
+                for (long long L : lens) ls += " " + std::to_string(L);
+                std::fprintf(stderr, "strata serve: fork trace: prompt %zu, live %zu, common with live %zu, resume %lld (%s), checkpoints [%s ]\n",
+                             ids.size(), live.size(), common, (long long) resume, from_live ? "live" : "checkpoint", ls.c_str());
+            }
             // STRATA_SLOT_CKPT_MOVE: a turn checkpoint a batch admission moved into its slot is still one of the main
             // session's while the main session holds its tokens (the cells below it are the ones it was taken over):
             // it is restored there as one of `checks` would be (lent_slot: the slot that keeps it).  moved_in: the length

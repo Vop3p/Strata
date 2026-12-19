@@ -541,12 +541,14 @@ public:
         std::vector<std::string> errs(np);
         std::vector<SessionStatus> sts(np);
         std::vector<char> oks(np, 0);
+        std::vector<SessionReadTiming> split(np);
         const auto t_all = std::chrono::steady_clock::now();
         auto read_part = [&](size_t k) {
             const auto t0 = std::chrono::steady_clock::now();
             const auto& bound = k == 0 ? limits : (later ? (*later)[k - 1] : unbounded);
             oks[k] = session_file_read(ns_.file_for(serial, k).string(), part_id(e, id, k), parts[k], got[k], errs[k], bound, &sts[k]) ? 1 : 0;
             ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            split[k] = session_last_read_timing();   // (this thread's: read_part may run on its own thread)
         };
         if (rpar && np > 1) {
             std::vector<std::thread> th;
@@ -572,9 +574,10 @@ public:
         if (rtrace) {
             std::string each;
             for (size_t k = 0; k < np; ++k) {
-                char b[96];
-                std::snprintf(b, sizeof b, " part %zu: %zu MiB in %.1f ms (%.2f GB/s)%s;", k, got[k] >> 20, ms[k],
-                              ms[k] > 0 ? (double) got[k] / ms[k] / 1e6 : 0.0, oks[k] ? "" : " FAILED");
+                char b[192];
+                std::snprintf(b, sizeof b, " part %zu: %zu MiB in %.1f ms (%.2f GB/s; disk %.1f, copy %.1f, hash %.1f)%s;", k,
+                              got[k] >> 20, ms[k], ms[k] > 0 ? (double) got[k] / ms[k] / 1e6 : 0.0, split[k].disk_ms,
+                              split[k].copy_ms, split[k].hash_ms, oks[k] ? "" : " FAILED");
                 each += b;
             }
             std::fprintf(stderr, "strata spilltrace: read serial %llu, %zu parts%s in %.1f ms:%s\n", (unsigned long long) serial,

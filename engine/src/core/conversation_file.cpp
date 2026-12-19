@@ -17,6 +17,18 @@
 #include <random>
 #include <string>
 #include <system_error>
+
+// [claude] E1057: STRATA_SPILL_TRACE=1 - one stderr line per session file written: where the time went (temp file, payload =
+// write syscalls + hash/copy, flush, publish).  Read-only timing; the default path is unchanged.
+static bool spill_trace_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_SPILL_TRACE"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+// [claude] E1218: the read side of the trace, per thread (each GPU stage's file may be read on its own thread)
+static thread_local strata::core::SessionReadTiming g_read_timing;
+static double trace_ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -594,10 +606,18 @@ public:
     SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
     bool read(void* p, size_t n) {
         uint8_t* d = static_cast<uint8_t*>(p);
+        const bool tr = spill_trace_on();
         while (n) {
-            if (at_ == have_ && !fill()) return false;
+            if (at_ == have_) {
+                const auto t0 = tr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const bool ok = fill();
+                if (tr) g_read_timing.disk_ms += trace_ms_since(t0);
+                if (!ok) return false;
+            }
             const size_t c = std::min(n, have_ - at_);
+            const auto t1 = tr && c >= 65536 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::memcpy(d, buf_.get() + at_, c);
+            if (tr && c >= 65536) g_read_timing.copy_ms += trace_ms_since(t1);
             at_ += c; d += c; n -= c;
         }
         return true;
@@ -729,7 +749,13 @@ struct In {
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
         if (c && !f->read(p, c)) { kind = f->kind(); return fail("read error: " + f->error()); }
-        hash.update(p, c);
+        if (c >= 65536 && spill_trace_on()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            hash.update(p, c);
+            g_read_timing.hash_ms += trace_ms_since(t0);
+        } else {
+            hash.update(p, c);
+        }
         left -= c;
         return true;
     }
@@ -1357,6 +1383,7 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
                        size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus* status) {
     SessionStatus st;
     bool ok = false;
+    g_read_timing = {};
     try {
         ok = read_impl(path, id, image, bytes, error, limits, st);
     } catch (const std::bad_alloc&) {
@@ -1367,5 +1394,7 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
     if (status) *status = st;
     return ok;
 }
+
+SessionReadTiming session_last_read_timing() { return g_read_timing; }
 
 } // namespace strata::core

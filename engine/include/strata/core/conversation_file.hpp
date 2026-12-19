@@ -254,6 +254,10 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes);
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
+// [claude] E1218: STRATA_SPILL_TRACE=1 - where this thread's last session_file_read spent its time (ms): waiting on
+// the file (read syscalls), copying out of the read block, hashing.  Zero when the trace is off.
+struct SessionReadTiming { double disk_ms = 0, copy_ms = 0, hash_ms = 0; };
+SessionReadTiming session_last_read_timing();
 
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC

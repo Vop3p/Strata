@@ -21601,6 +21601,24 @@ int main(int argc, char** argv) {
                     }
                     want = conc_read_chunk;
                 }
+                // [claude] E1204 STRATA_DP_LOAN_STEP=1 (opt-in): a read the DP path takes lends the DP plan's chunk, not the configured
+                // one.  run_dp_ex cuts the segment into an even number of balanced chunks of dp_step_for(n) tokens (16K: 8192), but the
+                // loan was laid out for min(--prefill, tokens) (16384), so on 2x RX 6900 XT each card gave its cache ~2000 more slots
+                // than the read used, and refilled them after it (~245 ms per read, E1197).  dp_step_for does not fall as n falls, so the
+                // whole segment's step is at least the step of what DP reads after its head: the plan still fits the loan.
+                static const bool dp_loan_step = [] { const char* v = std::getenv("STRATA_DP_LOAN_STEP"); return v != nullptr && v[0] == '1'; }();
+                if (dp_loan_step && dp_room_want && exact <= 0) {
+                    const int64_t step = dp_step_for(tokens, o.prefill_chunk);
+                    if (step > 0 && step < want) {
+                        static int said = 0;
+                        if (said < 3) {
+                            ++said;
+                            std::fprintf(stderr, "strata serve: STRATA_DP_LOAN_STEP: a DP read of %lld tokens lends a %lld-token chunk's "
+                                                 "buffers (its plan's chunk, not %lld)\n", (long long) tokens, (long long) step, (long long) want);
+                        }
+                        want = step;
+                    }
+                }
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;

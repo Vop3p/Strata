@@ -29901,6 +29901,40 @@ int main(int argc, char** argv) {
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
                 // another, and the loan decides which experts are read in place: bits)
+                // [claude] E1198 STRATA_DP_HEAD_WIN=1 (opt-in): a part the DP prompt path will take reads its head (the few
+                // tokens up to the next K/V block boundary, dp_head) through the verify windows here, before the loan,
+                // instead of on the layer pipeline inside run(): E1197 measured that head (3 tokens) at ~200 ms on the
+                // two-stage pipeline against ~17 ms for the 4-token tail in the windows.  Not bitwise (the windows'
+                // decode kernels instead of the prompt path's); the head then takes no CPU share either.
+                static const bool dp_head_win = [] { const char* v = std::getenv("STRATA_DP_HEAD_WIN"); return v != nullptr && v[0] == '1'; }();
+                if (!win && dp_head_win && dp_on && !batch_on() && req_imgs.empty()) {
+                    const int64_t h = dp_head(at);
+                    if (h > 0 && h < to - at && dp_takes(to - at - h, o.prefill_chunk) && windows_ok(at, at + h)) {
+                        static bool said = false;
+                        if (!said) {
+                            said = true;
+                            std::fprintf(stderr, "strata serve: STRATA_DP_HEAD_WIN: the DP read's head (%lld tokens) goes "
+                                                 "through the verify windows\n", (long long) h);
+                        }
+                        if (!refill(err, true)) {
+                            std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                            return 1;
+                        }
+                        const auto th = Clock::now();
+                        pp_exact = false;
+                        if (!read_windows(at, at + h, err)) {
+                            if (stop_req.load() && !batch_fatal) { cancelled = true; break; }
+                            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        pp_exact = true;
+                        if (trace)
+                            std::fprintf(stderr, "strata trace: read %lld tokens (DP head, windows) in %.1f ms\n", (long long) h,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - th).count());
+                        at += h;
+                    }
+                }
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
                 if (!win && !lend(to - at, err, plan_lend)) {

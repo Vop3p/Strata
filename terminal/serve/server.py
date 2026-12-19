@@ -3373,6 +3373,12 @@ class StrataEngine:
         """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can take
         a while; ENGINE_QUIT_WAIT_S), then terminate (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises
         EngineStuck when it still runs after all three."""
+        # Server shutdown can overlap POST /unload. Let the first caller finish writing
+        # the cache and closing the pipes before another caller checks the process.
+        with self.__dict__.setdefault("_close_lock", threading.Lock()):
+            self._close_process()
+
+    def _close_process(self):
         if self.proc is None:
             return
         try:

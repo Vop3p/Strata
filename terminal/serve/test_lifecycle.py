@@ -3,10 +3,12 @@ import json
 import io
 import os
 import subprocess
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent import futures
 from pathlib import Path
 from unittest import mock
 
@@ -72,6 +74,41 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=t) for t in (300, 5, 20)])
         proc.terminate.assert_called_once()
         proc.kill.assert_called_once()
+        self.assertIsNone(engine.proc)
+
+    def test_server_close_waits_for_a_persistent_unload_in_progress(self):
+        engine = StrataEngine("missing-executable", ["--conversation-spill-persist"], lazy=True)
+        proc = mock.Mock(stdin=io.StringIO(), stdout=io.StringIO())
+        proc.returncode = None
+        proc.poll.side_effect = lambda: proc.returncode
+        waiting, release, second = threading.Event(), threading.Event(), threading.Event()
+
+        def wait(timeout):
+            waiting.set()
+            self.assertTrue(release.wait(5))
+            proc.returncode = 0
+
+        def stop():
+            second.set()
+            engine.close()
+
+        proc.wait.side_effect = wait
+        engine.proc = proc
+        with futures.ThreadPoolExecutor(max_workers=2) as pool:
+            unloading = pool.submit(engine.unload)
+            try:
+                self.assertTrue(waiting.wait(5))
+                closing = pool.submit(stop)
+                self.assertTrue(second.wait(5))
+                with self.assertRaises(futures.TimeoutError):
+                    closing.result(timeout=0.1)
+            finally:
+                release.set()
+            unloading.result(timeout=5)
+            closing.result(timeout=5)
+        proc.wait.assert_called_once_with(timeout=300)
+        proc.terminate.assert_not_called()
+        proc.kill.assert_not_called()
         self.assertIsNone(engine.proc)
 
     def test_close_cleans_up_after_a_broken_stdin_pipe(self):

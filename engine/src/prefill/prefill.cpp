@@ -4195,8 +4195,9 @@ inline bool hc_qf_run(Gemm& gm, int device, float* R, const float* bo, float* in
         ran = true;
     }
     if (ok) {
-        if (bo) gr_write(Rc, bo, ic, HC, Tc, cs);
-        gr_norm_rs(Rc, wn, EPS, rsr, xr, Tc, cs, nullptr, D, false);
+        // the passes this one replaces: the fused write + norm (its own sum order) or the norm alone
+        if (bo) gr_write_norm_rs(Rc, bo, ic, HC, wn, EPS, rsr, xr, Tc, cs, nullptr, D, false);
+        else gr_norm_rs(Rc, wn, EPS, rsr, xr, Tc, cs, nullptr, D, false);
         ::strata_dense_i8_quant_ref(xr, Tc, D, qr, sr, cs);
         ok = bf16_proj(gm, wi, xr, injr, Tc, "hc inject (STRATA_HC_QF_CHECK reference)", err, 0, nullptr, 0, cs, false);
     }

@@ -328,6 +328,16 @@ int main() {
         for (int i = 0; i < 40; ++i) { slow.saw_prompt(2000, 2000.0); slow.saw_write(264000000, 130.0); slow.saw_read(264000000, 250.0); }
         check(slow.worth(2000, 264000000), "on a slower card a 2K conversation is worth the disk");
         check(!c.worth(0, 1) && !slow.worth(0, 1), "an empty conversation never is");
+        // STRATA_SPILL_READ_GAIN: the read side, with this machine's E1216 speeds (6,000 prompt tokens per ms read at 6 tokens
+        // per ms; a 131K image of 1,808 MiB read back in 1,785 ms, a 4K one of 243 MiB in 258 ms)
+        SpillCost r;
+        for (int i = 0; i < 40; ++i) { r.saw_prompt(32768, 5461.0); r.saw_read(1895825408ull, 1785.0); }
+        check(r.read_ms(1895825408ull) > 1784.0 && r.read_ms(1895825408ull) < 1786.0, "the read time converges to the measured one");
+        check(!r.read_worth(13, 1895825408ull), "13 more tokens are not worth reading a 131K image (2 ms against 1.8 s)");
+        check(!r.read_worth(4000, 1895825408ull), "4K more are not either (670 ms against 1.25 x 1.8 s)");
+        check(r.read_worth(131067, 1895825408ull), "the whole 131K is (21.8 s against 1.8 s)");
+        check(r.read_worth(4091, 254803968ull), "a 4K image for its 4K is (680 ms against 1.25 x 240 ms)");
+        check(!r.read_worth(0, 1) && !r.read_worth(-5, 1), "no gain never is");
     }
     {   // 2c: the background writer
         using namespace std::chrono_literals;

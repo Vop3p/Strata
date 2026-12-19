@@ -163,6 +163,11 @@ struct SpillCost {
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
     bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    /// STRATA_SPILL_READ_GAIN: the read side of the same rule.  An entry gives `gain` tokens more than the best start RAM has;
+    /// reading its `bytes` back must cost less than re-reading those tokens (a 30-token request once read a 131K conversation,
+    /// 1.9 s, to use 13 of its tokens).  The image is read whole, so its cost is all of its bytes, not the gain's share.
+    double read_ms(uint64_t bytes) const { return (double) bytes / read_bytes_per_ms; }
+    bool read_worth(int64_t gain, uint64_t bytes) const { return gain > 0 && reread_ms(gain) > kMargin * read_ms(bytes); }
 };
 
 /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the

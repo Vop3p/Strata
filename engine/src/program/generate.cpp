@@ -374,6 +374,7 @@ bool under_wddm() {
 // #620 #486: " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
 // How many cache slots a prompt-path loan leaves behind (128 on a card with room; a card too short for that lends against 16, see the cache sizing).
 static int64_t g_lend_keep = 128;
+static int64_t g_auto_cache_reserve_b = -1;   // [claude] E1182b: what the auto cache sizing kept free (reserve + late allocations), for STRATA_MAIN_CACHE_PAD
 
 // May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
 static bool spill_discrete_gpu() {
@@ -9458,6 +9459,7 @@ int main(int argc, char** argv) {
         // Not on a card that could not keep min_slots after it, and not under STRATA_DEFAULTS=026 (the v0.2.6 sizing).
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() || vcal0 >= 0 ? 0 : strata::core::kLateAllocMib);
+        g_auto_cache_reserve_b = reserve + (auto_slots.late_priced ? (strata::core::kLateAllocMib << 20) : 0);
         int64_t slots = auto_slots.slots;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
@@ -9719,12 +9721,16 @@ int main(int argc, char** argv) {
                 want_slots *= 2;
                 pad_cap = want_slots > (int64_t) sized_slots.size() ? (want_slots - (int64_t) sized_slots.size()) * bs : 0;
             }
+            // E1182b: the room is what the auto sizing kept free, not only the reserve: without STRATA_VRAM_CALIB the late allocations (the drafter's
+            // bind, cuBLAS / lazily loaded modules, kLateAllocMib) came after the cache and the padded card ended at 202 MiB (LOW)
+            const uint64_t keep_all = std::max<uint64_t>((uint64_t) keep_free, g_auto_cache_reserve_b > 0 ? (uint64_t) g_auto_cache_reserve_b : 0);
+            const uint64_t pad_room = free_b > keep_all ? (uint64_t) free_b - keep_all : 0;
             int64_t added = 0, n_add = 0;
-            while (added + bs <= pad_cap && used + (uint64_t) bs <= (uint64_t) free_room) { sized_slots.push_back(big); used += (uint64_t) bs; added += bs; ++n_add; }
+            while (added + bs <= pad_cap && used + (uint64_t) bs <= pad_room) { sized_slots.push_back(big); used += (uint64_t) bs; added += bs; ++n_add; }
             std::fprintf(stderr, "strata generate: STRATA_MAIN_CACHE_PAD: CUDA0 +%lld spare slots (%.0f MiB) after its %zu profiled pairs, for the "
                                  "prompt path's loan (%s; the largest chunk needs %.0f MiB; %.0f MiB of room was left)\n", (long long) n_add,
                          added / 1048576.0, profile.size(), mv > 1 ? "MiB asked" : pad_cap > added ? "rule, cut by the room" : "rule",
-                         need / 1048576.0, ((double) free_room - (double) (used - (uint64_t) added)) / 1048576.0);
+                         need / 1048576.0, ((double) pad_room - (double) (used - (uint64_t) added)) / 1048576.0);
         }
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).

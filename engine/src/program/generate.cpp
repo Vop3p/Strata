@@ -17994,7 +17994,7 @@ int main(int argc, char** argv) {
         // evictions wait for the writer, so the memory they free shows up in the reading.
         std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> spill_writer;
         if (spill.enabled()) {
-            spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "evicted from RAM, written in the background"); },
+            spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "background writer"); },
                                  [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
                 if (spill_ready(v, "evicted from RAM")) spill_writer->push(std::move(v));
@@ -18086,6 +18086,9 @@ int main(int argc, char** argv) {
             });
         };
         pool_topup();   // the first request's checkpoints find the pool full
+        // At graceful shutdown a captured session can go directly to the writer. Putting it into the RAM
+        // cache first would evict another history or lose it when the only slot is pinned.
+        std::function<void(strata::core::SavedConversation&&)> spill_at_exit;
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
@@ -18339,6 +18342,10 @@ int main(int argc, char** argv) {
                             std::move(stage_reuse[k]), &reused_bytes))
                         return false;
                     image.stage_images.push_back(std::move(part));
+                }
+                if (spill_at_exit) {
+                    spill_at_exit(std::move(image));
+                    return true;
                 }
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
@@ -22189,6 +22196,9 @@ int main(int argc, char** argv) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
+#ifdef STRATA_WITH_LOOP
+                                 (!spill_at_exit || loop_key_cached == 0) &&
+#endif
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
             if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
             if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
@@ -33408,15 +33418,74 @@ int main(int argc, char** argv) {
             }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
-        if (spill.persistent() && spill_writer) {   // --conversation-spill-persist: every conversation goes to the SSD tier first
+        if (spill.persistent() && spill_writer) {
+            // No further commands can be admitted. Settle the split's deferred commits before reading any
+            // completed slot. An active, partial, co-read or image slot cannot provide a reusable reply.
             const auto t0 = Clock::now();
-            park_current(0);
-            while (conversations.evict_oldest()) {}   // (each through the evict sink to the background writer; pinned ones stay)
-            spill_writer->wait_idle();
-            spill_reclaim();
-            std::fprintf(stderr, "strata serve: conversation cache: saved for the next start in %.1f s; on SSD %zu, %llu MiB\n",
-                         std::chrono::duration<double>(Clock::now() - t0).count(), spill.size(),
-                         (unsigned long long) (spill.bytes() >> 20));
+            const auto deadline = t0 + std::chrono::seconds(270);   // leave time for teardown inside the server's 300 s
+            if (piped && !pipe_drain()) return 1;
+            strata::core::conversation_checkpoint_join(nullptr);
+            strata::core::conversation_park_join();
+            size_t pending = 0, saved = 0, skipped = 0, failed = 0, covered = 0;
+            uint64_t bytes = 0;
+            auto drain = [&](bool previous) {
+                if (!spill_writer->wait_idle_until(deadline)) {
+                    // A join could hang indefinitely. Only complete, published groups survive this exit.
+                    std::fprintf(stderr, "strata serve: conversation cache: shutdown writer timed out, saved=%zu failed=%zu\n",
+                                 saved, failed + 1);
+                    std::fflush(stderr);
+                    std::_Exit(2);
+                }
+                for (auto& d : spill_writer->take_done()) {
+                    if (previous) ++pending;
+                    if (!d.serial) { ++failed; continue; }
+                    if (const auto e = spill.find(d.serial)) { ++saved; bytes += e->charge(); }
+                    else ++covered;   // already replaced or evicted while the writer drained
+                }
+            };
+            drain(true);
+            spill_at_exit = [&](strata::core::SavedConversation&& image) {
+                if (spill.covers(image)) { ++covered; return; }
+                if (Clock::now() >= deadline || !spill_ready(image, "shutdown")) { ++skipped; return; }
+                spill_writer->push(std::move(image));
+                drain(false);   // release each image on the owning thread before capturing another
+            };
+            // All borrow guards are out of scope. Take each of the initial entries exactly once, including
+            // pinned roots, without asking the regular pressure-eviction path to discard them.
+            conversations.unguard();
+            const size_t parked = conversations.size();
+            for (size_t i = 0; i < parked; ++i) {
+                auto image = conversations.take(0);
+                spill_at_exit(std::move(image));
+            }
+            auto capture = [&](auto save) {
+                const size_t before = saved + skipped + failed + covered;
+                if (Clock::now() < deadline) {
+                    try {
+                        if (!save()) {
+                            std::fprintf(stderr, "strata serve: conversation cache: shutdown snapshot failed (%s)\n", err.c_str());
+                            err.clear();
+                            ++failed;
+                        }
+                    } catch (const std::bad_alloc&) {
+                        ++failed;
+                    }
+                }
+                if (saved + skipped + failed + covered == before) ++skipped;
+            };
+            for (size_t b = 0; b < bs.size(); ++b) {
+                const auto& sl = bs[b];
+                if (sl.active || sl.partial || sl.co_pending || sl.img || sl.tainted) { ++skipped; continue; }
+                if (sl.cached && !sl.ids.empty()) capture([&] { park_slot((int) b); return true; });
+            }
+            if (live_ok && !live.empty()) capture([&] { return park_current(0); });
+            spill_at_exit = {};
+            std::fprintf(stderr, "strata serve: conversation cache: shutdown pending=%zu parked=%zu saved=%zu skipped=%zu "
+                         "failed=%zu covered=%zu bytes=%llu elapsed_ms=%.1f, on SSD %zu entries, %llu bytes "
+                         "(run totals: replaced=%zu evicted=%zu)\n",
+                         pending, parked, saved, skipped, failed, covered, (unsigned long long) bytes,
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), spill.size(),
+                         (unsigned long long) spill.bytes(), spill.replaced(), spill.evicted());
         }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope

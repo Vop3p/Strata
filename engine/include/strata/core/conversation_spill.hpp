@@ -20,6 +20,7 @@
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <cstdint>
@@ -303,6 +304,7 @@ public:
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
+        replaced_ = evicted_ = 0;
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
@@ -315,6 +317,19 @@ public:
     bool enabled() const { std::lock_guard<std::mutex> lk(mu_); return enabled_locked(); }
     size_t size() const { std::lock_guard<std::mutex> lk(mu_); return entries_.size(); }
     uint64_t bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.used; }
+    size_t replaced() const { std::lock_guard<std::mutex> lk(mu_); return replaced_; }
+    size_t evicted() const { std::lock_guard<std::mutex> lk(mu_); return evicted_; }
+    /// At shutdown a slot can hold the completed reply to the prompt still in the main session.
+    bool covers(const SavedConversation& image) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& e : entries_) {
+#ifdef STRATA_WITH_LOOP
+            if (e.loop_key != image.loop_key) continue;
+#endif
+            if (e.cvec == image.cvec && conversation_covers(e.live, image.live.ids, image.live.imgs)) return true;
+        }
+        return false;
+    }
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
     /// the entry `serial` (a copy), if it is still listed
@@ -396,6 +411,7 @@ public:
                 }
                 if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
                 drop_locked(victim);
+                ++evicted_;
             }
         }
         bool ok = true;
@@ -433,7 +449,7 @@ public:
         budget_.finish(need, entries_.back().charge());
         if (serial_out) *serial_out = serial;
         for (size_t i = entries_.size() - 1; i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
+            if (superseded_by(entries_[i], image)) { drop_locked(i); ++replaced_; }
         return true;
     }
 
@@ -802,6 +818,7 @@ private:
     SpillBudget budget_;
     std::vector<Entry> entries_;
     uint64_t next_serial_ = 1, tick_ = 0;
+    size_t replaced_ = 0, evicted_ = 0;
 };
 
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same
@@ -866,6 +883,10 @@ public:
     void wait_idle() {
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
+    }
+    bool wait_idle_until(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lk(mu_);
+        return cv_.wait_until(lk, deadline, [&] { return queue_.empty() && !busy_; });
     }
     bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !busy_; }
     /// the written ones, to free or reuse on this thread

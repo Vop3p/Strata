@@ -348,8 +348,10 @@ int main() {
             int held = 0;
             w.for_each_held([&](const int&) { ++held; });
             check(held == 2 && !w.idle(), "the queued one and the one in flight are held");
+            check(!w.wait_idle_until(std::chrono::steady_clock::now() + 10ms), "a stalled writer has a bounded wait");
             gate.release();
             t.join();
+            check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s), "an unblocked writer drains before the deadline");
             w.wait_idle();
             check(third_in.load() && w.idle(), "the queue drains");
             auto done = w.take_done();
@@ -526,6 +528,7 @@ int main() {
                   "restart after interruption removes only unlisted parts and temporaries");
             check(!sp.put(two, id, err) && sp.size() == 1 && sp.budget().reserved == 0, "no space for a second copy");
             SavedConversation back;
+            check(sp.covers(one) && !sp.covers(two), "only a saved continuation covers the shorter state");
             check(sp.take_serial(serial, id, {}, back, err) && back.live.ids == one.live.ids &&
                   back.stage_images[0].live.gdn == one.stage_images[0].live.gdn, "old entry survives all failed replacements");
             sp.close();

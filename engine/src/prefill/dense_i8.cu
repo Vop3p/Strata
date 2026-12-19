@@ -675,7 +675,8 @@ static int dense_i8_splits(int grid, int k_steps) {
 }
 
 bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                          StrataDenseI8Buf& buf, void* stream, bool f32o, const StrataUpmixArgs* upmix) {
+                          StrataDenseI8Buf& buf, void* stream, bool f32o, const StrataUpmixArgs* upmix,
+                          const StrataDenseI8Act* pre) {
     if (upmix && (upmix->n_embd <= 0 || N != 4 * upmix->n_embd || upmix->n_embd % 32 != 0)) return false;
     const hipStream_t st = (hipStream_t) stream;
     static std::atomic<bool> said{false}, said_skip{false};
@@ -830,9 +831,14 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
     for (int64_t t0 = 0; t0 < T; t0 += R) {
         const int64_t m = std::min(R, T - t0);
         hipEvent_t t_top = tim.mark();
-        const bool x_side = side_run((const __half*) (X + t0 * K), m);
+        const bool x_side = !pre && side_run((const __half*) (X + t0 * K), m);
         const int pw3 = v2 && hb == 128 && !clip && dense_i8_qv3() && K % 1024 == 0 ? (int) (K / 1024) : 0;
-        if (pw3 == 1 || pw3 == 2 || pw3 == 4 || pw3 == 8 || pw3 == 12) {
+        if (pre) {   // E1178: rotated and quantized by the caller (quant_rows_v2's bytes); X is not read
+            static std::atomic<bool> said_pre{false};
+            if (!said_pre.exchange(true))
+                std::fprintf(stderr, "prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by the caller "
+                                     "(first T=%lld N=%lld K=%lld)\n", (long long) T, (long long) N, (long long) K);
+        } else if (pw3 == 1 || pw3 == 2 || pw3 == 4 || pw3 == 8 || pw3 == 12) {
             static std::atomic<bool> said_v3{false};
             if (!said_v3.exchange(true))
                 std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_QV3=1: the activations' rotated quantization runs a block per row "
@@ -866,6 +872,8 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
         }
         t_sl.emplace_back(t_top, tim.mark());
         if (x_side) side_compare("act", buf.xq, K, buf.sx, m);
+        int8_t* const xa = pre ? const_cast<int8_t*>(pre->xq) + t0 * K : buf.xq;   // this slice's int8 activations
+        float* const sa = pre ? const_cast<float*>(pre->sx) + t0 : buf.sx;
         const int grid = (int) (((m + 127) / 128) * ((N + 127) / 128));
         void* C = f32o ? (void*) (Y + t0 * ldy) : (void*) (reinterpret_cast<__half*>(Y) + t0 * 2 * ldy);
         const int64_t ldc = f32o ? ldy : 2 * ldy;
@@ -892,17 +900,17 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
             const auto ksplit = K % 64 == 0 ? (mode == 1 ? i8_gemm_f16o<64, 1, true> : i8_gemm_f16o<64, 0, true>)
                                             : (mode == 1 ? i8_gemm_f16o<32, 1, true> : i8_gemm_f16o<32, 0, true>);
             (void) hipMemsetAsync(buf.acc, 0, (size_t) (m * N * 4), st);
-            hipLaunchKernelGGL(ksplit, dim3(grid, splits), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
-                               2 * K / 16, (void*) buf.acc, (int64_t) N, buf.sx, buf.sw, (int) m, (int) N, (int) K, StrataUpmixArgs{});
+            hipLaunchKernelGGL(ksplit, dim3(grid, splits), dim3(256), 0, st, xa, K / 16, (const int8_t*) W,
+                               2 * K / 16, (void*) buf.acc, (int64_t) N, sa, buf.sw, (int) m, (int) N, (int) K, StrataUpmixArgs{});
             const unsigned eg = (unsigned) ((m * N + 255) / 256);
-            if (mode == 1) hipLaunchKernelGGL(i8_splitk_epi<1>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, buf.sx, buf.sw, (int) m, (int) N);
-            else hipLaunchKernelGGL(i8_splitk_epi<0>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, buf.sx, buf.sw, (int) m, (int) N);
+            if (mode == 1) hipLaunchKernelGGL(i8_splitk_epi<1>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, sa, buf.sw, (int) m, (int) N);
+            else hipLaunchKernelGGL(i8_splitk_epi<0>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, sa, buf.sw, (int) m, (int) N);
             // STRATA_DENSE_I8_SPLITK_CHECK=N: the first N split products again unsplit into a side buffer, compared byte for byte
             static std::atomic<int> split_checks{[] { const char* e = std::getenv("STRATA_DENSE_I8_SPLITK_CHECK"); return e ? std::atoi(e) : 0; }()};
             const int64_t esz = mode == 1 ? 4 : 2;
             if (split_checks.fetch_sub(1) > 0 && grow(&buf.chk, buf.chk_bytes, m * N * esz, st)) {
-                hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
-                                   2 * K / 16, buf.chk, (int64_t) N, buf.sx, buf.sw, (int) m, (int) N, (int) K, ua);
+                hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, xa, K / 16, (const int8_t*) W,
+                                   2 * K / 16, buf.chk, (int64_t) N, sa, buf.sw, (int) m, (int) N, (int) K, ua);
                 // compared on the card (C may be a strided slice of a VMM-mapped buffer that a 2D host copy refuses);
                 // only the count comes back.  A failure is reported and cleared so it cannot fail a later launch check.
                 unsigned long long* cnt = reinterpret_cast<unsigned long long*>(buf.acc);   // acc is spent by now
@@ -921,8 +929,8 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
             }
             continue;
         }
-        hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
-                           2 * K / 16, C, ldc, buf.sx, buf.sw, (int) m, (int) N, (int) K, ua);
+        hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, xa, K / 16, (const int8_t*) W,
+                           2 * K / 16, C, ldc, sa, buf.sw, (int) m, (int) N, (int) K, ua);
     }
     if (tim.on) {
         hipEvent_t t_end = tim.mark();
@@ -1015,4 +1023,28 @@ void strata_dense_i8_free(StrataDenseI8Buf& buf) {
     if (buf.sw) (void) hipFree(buf.sw);
     if (buf.ref) (void) hipFree(buf.ref);
     buf = StrataDenseI8Buf{};
+}
+
+// E1178 (STRATA_HC_QF): the conditions under which strata_dense_i8_f16o quantizes a product's activations with
+// quant_rows_v2 at 128-value blocks without clipping (the bytes a caller may produce itself)
+bool strata_dense_i8_preq_ok(int64_t T, int64_t N, int64_t K) {
+    if (strata_dense_i8_mode() != 1 || !dense_i8_rot() || dense_i8_qv2() != 1 || dense_i8_clip() != 0) return false;
+    if (T < 128 || N < 64 || K % 128 != 0 || K > 12288) return false;
+    int hb = dense_i8_rot_block();
+    for (; hb > 128 && K % hb != 0; hb >>= 1) {}
+    if (hb != 128) return false;
+    if (const char* e = std::getenv("STRATA_DENSE_I8_MIN_N"); e && N < std::atoll(e)) return false;
+    if (const char* e = std::getenv("STRATA_DENSE_I8_SKIP_K"))
+        for (const char* p = e; *p;) {
+            char* q = nullptr;
+            const long long k = std::strtoll(p, &q, 10);
+            if (q == p) break;
+            if (k == K) return false;
+            p = (*q == ',') ? q + 1 : q;
+        }
+    return true;
+}
+void strata_dense_i8_quant_ref(const uint16_t* X, int64_t rows, int64_t K, int8_t* q, float* s, void* stream) {
+    hipLaunchKernelGGL((quant_rows_v2<128, false>), dim3((unsigned) ((rows + 7) / 8)), dim3(256), 0, (hipStream_t) stream,
+                       (const __half*) X, K, q, K, s, (int) K, (int) rows);
 }

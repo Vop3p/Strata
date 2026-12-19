@@ -111,6 +111,14 @@
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm120_series.hpp"
 
+// E1178 STRATA_HC_QF (dense_i8.cu, global scope)
+#if defined(STRATA_USE_HIP)
+bool strata_dense_i8_preq_ok(int64_t T, int64_t N, int64_t K);
+void strata_dense_i8_quant_ref(const uint16_t* X, int64_t rows, int64_t K, int8_t* q, float* s, void* stream);
+#else
+inline bool strata_dense_i8_preq_ok(int64_t, int64_t, int64_t) { return false; }
+inline void strata_dense_i8_quant_ref(const uint16_t*, int64_t, int64_t, int8_t*, float*, void*) {}
+#endif
 namespace strata::kernels {   // the P100 class rule's entry point (iq_kernels.cu; Metal: stubs_i8.cpp); declared here so that no kernel object's header changes
 bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default gives way to the FP16 path from stream_all_min() tokens up (Tesla P100, build without MMQ)
 }  // namespace strata::kernels
@@ -1180,6 +1188,20 @@ inline bool pf_dm16() {
 // as its epilogue (Gemm::upmix_once); a product that does not take that path leaves `gated` to the mix as before
 inline bool dense_i8_upmix_req() {
     static const bool v = [] { const char* e = std::getenv("STRATA_DENSE_I8_UPMIX"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+// E1178 (opt-in STRATA_HC_QF=1, HIP, with STRATA_DENSE_I8=1 + ROT + QV2): the hyper-connection read's norm writes the
+// down projection's int8 activations (quant_rows_v2's bytes, into xn16's space) and the inject projection itself
+// (gr_norm_qf); xn16 is not written.  STRATA_HC_QF_CHECK=N: the first N such passes are compared on their first 512
+// tokens with gr_norm_rs (+ gr_write) + quant_rows_v2 + the FP16 inject GEMM.
+inline bool hc_qf_env() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_HC_QF");
+        const bool on = e != nullptr && e[0] == '1' && std::getenv("STRATA_DENSE_I8_CHECK") == nullptr;   // the check reads X
+        if (on) std::fprintf(stderr, "strata: STRATA_HC_QF=1: the hyper-connection read's norm quantizes the down projection's "
+                                     "activations and runs the inject projection itself (xn16 not written)\n");
+        return on;
+    }();
     return v;
 }
 inline bool hc_upmix() {
@@ -4706,6 +4728,93 @@ inline void swiglu_hq(const float* GU, float* H, void* Hq, int64_t nr, bool inte
 
 // STRATA_F16_NOWIDEN_CHECK=N: on the first N mixes that read FP16, the up projection again the default way (widened)
 // and the default mix, `mixed` compared bit for bit (the values written are the same, so nothing else changes)
+// E1178: whether this half's hyper-connection read can take STRATA_HC_QF (the down projection on the int8 path with
+// quant_rows_v2's quantization of an unpadded FP16 xn16, the inject a resident BF16 D x 4)
+inline bool hc_qf_ok(bool f16_io, const uint16_t* xn16_lo, int64_t T, int64_t ldx, bool xf16, const core::WeightRef* wd,
+                     const core::WeightRef* wi) {
+    if (!hc_qf_env() || !f16_io || gr_unfused() || xn16_lo != nullptr || ldx != D || xf16) return false;
+    if (!wd || wd->q8_scale != nullptr || wd->ne0 != D || wd->ne1 <= 0) return false;
+    if (!wi || wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->q8_scale != nullptr || wi->ne0 != D || wi->ne1 != HC) return false;
+    return ::strata_dense_i8_preq_ok(T, wd->ne1, D);
+}
+// E1178: gr_norm_qf into xn16's space (int8 T x D, then T scales), with STRATA_HC_QF_CHECK's comparison
+inline bool hc_qf_run(Gemm& gm, int device, float* R, const float* bo, float* inj, const float* wn, const core::WeightRef* wi,
+                      float* grs, uint16_t* xn16, int64_t T, cudaStream_t cs, std::string& err) {
+    int8_t* qx = reinterpret_cast<int8_t*>(xn16);
+    float* qs = reinterpret_cast<float*>(qx + T * D);
+    static std::atomic<int> left{[] { const char* e = std::getenv("STRATA_HC_QF_CHECK"); return e ? std::atoi(e) : 0; }()};
+    if (left.load() <= 0 || left.fetch_sub(1) <= 0)
+        return gr_norm_qf(R, bo, inj, HC, wn, EPS, grs, qx, qs, (const uint16_t*) wi->data, inj, T, cs);
+    // the check: the first Tc tokens against the passes it replaces, on this stage's device
+    const int64_t Tc = std::min<int64_t>(T, 512);
+    int old_dev = -1;
+    cudaGetDevice(&old_dev);
+    cudaSetDevice(device);
+    float *Rc = nullptr, *ic = nullptr, *rsr = nullptr, *sr = nullptr, *injr = nullptr;
+    uint16_t *xd = nullptr, *xr = nullptr;
+    int8_t* qr = nullptr;
+    bool ran = false;   // gr_norm_qf ran (R written): never twice
+    bool ok = cudaMalloc(&Rc, (size_t) Tc * D * 4) == cudaSuccess && cudaMalloc(&ic, (size_t) Tc * HC * 4) == cudaSuccess &&
+              cudaMalloc(&rsr, (size_t) Tc * HC * 4) == cudaSuccess && cudaMalloc(&sr, (size_t) Tc * 4) == cudaSuccess &&
+              cudaMalloc(&injr, (size_t) Tc * HC * 4) == cudaSuccess && cudaMalloc(&xd, (size_t) Tc * D * 2) == cudaSuccess &&
+              cudaMalloc(&xr, (size_t) Tc * D * 2) == cudaSuccess && cudaMalloc(&qr, (size_t) Tc * D) == cudaSuccess;
+    if (ok) {
+        cudaMemcpyAsync(Rc, R, (size_t) Tc * D * 4, cudaMemcpyDeviceToDevice, cs);     // R before the write
+        cudaMemcpyAsync(ic, inj, (size_t) Tc * HC * 4, cudaMemcpyDeviceToDevice, cs);  // this half's inject (the write's)
+        ok = gr_norm_qf(R, bo, inj, HC, wn, EPS, grs, qx, qs, (const uint16_t*) wi->data, inj, T, cs, xd, Tc);
+        ran = true;
+    }
+    if (ok) {
+        if (bo) gr_write(Rc, bo, ic, HC, Tc, cs);
+        gr_norm_rs(Rc, wn, EPS, rsr, xr, Tc, cs, nullptr, D, false);
+        ::strata_dense_i8_quant_ref(xr, Tc, D, qr, sr, cs);
+        ok = bf16_proj(gm, wi, xr, injr, Tc, "hc inject (STRATA_HC_QF_CHECK reference)", err, 0, nullptr, 0, cs, false);
+    }
+    if (ok) {
+        std::vector<float> ra((size_t) Tc * D), rb((size_t) Tc * D), sa((size_t) Tc * HC), sb((size_t) Tc * HC),
+            qa((size_t) Tc), qb((size_t) Tc), ia((size_t) Tc * HC), ib((size_t) Tc * HC);
+        std::vector<uint16_t> xa((size_t) Tc * D), xb((size_t) Tc * D);
+        std::vector<int8_t> ba((size_t) Tc * D), bb((size_t) Tc * D);
+        cudaMemcpyAsync(ra.data(), R, ra.size() * 4, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(rb.data(), Rc, rb.size() * 4, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(sa.data(), grs, sa.size() * 4, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(sb.data(), rsr, sb.size() * 4, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(xa.data(), xd, xa.size() * 2, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(xb.data(), xr, xb.size() * 2, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(ba.data(), qx, ba.size(), cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(bb.data(), qr, bb.size(), cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(qa.data(), qs, qa.size() * 4, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(qb.data(), sr, qb.size() * 4, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(ia.data(), inj, ia.size() * 4, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(ib.data(), injr, ib.size() * 4, cudaMemcpyDeviceToHost, cs);
+        ok = cudaStreamSynchronize(cs) == cudaSuccess;
+        size_t inj_diff = 0;
+        double inj_max = 0.0, inj_ref = 0.0;
+        for (size_t i = 0; i < ia.size(); ++i) {
+            inj_diff += ia[i] != ib[i];
+            inj_max = std::max(inj_max, (double) std::fabs(ia[i] - ib[i]));
+            inj_ref = std::max(inj_ref, (double) std::fabs(ib[i]));
+        }
+        std::fprintf(stderr, "strata: STRATA_HC_QF_CHECK dev %d T=%lld (first %lld tokens%s): R %s, rs %s, FP16 image %s, int8 %s, "
+                             "scales %s; inject %zu of %zu differ (max |diff| %.3e, max |ref| %.3e)%s\n",
+                     device, (long long) T, (long long) Tc, bo ? ", with the write" : "",
+                     std::memcmp(ra.data(), rb.data(), ra.size() * 4) ? "DIFFERS" : "identical",
+                     std::memcmp(sa.data(), sb.data(), sa.size() * 4) ? "DIFFERS" : "identical",
+                     std::memcmp(xa.data(), xb.data(), xa.size() * 2) ? "DIFFERS" : "identical",
+                     std::memcmp(ba.data(), bb.data(), ba.size()) ? "DIFFERS" : "identical",
+                     std::memcmp(qa.data(), qb.data(), qa.size() * 4) ? "DIFFERS" : "identical",
+                     inj_diff, ia.size(), inj_max, inj_ref, ok ? "" : " (CHECK FAILED)");
+    } else {
+        std::fprintf(stderr, "strata: STRATA_HC_QF_CHECK could not run (%s)\n", err.empty() ? "no device memory" : err.c_str());
+        err.clear();
+        ok = ran || gr_norm_qf(R, bo, inj, HC, wn, EPS, grs, qx, qs, (const uint16_t*) wi->data, inj, T, cs);
+    }
+    cudaStreamSynchronize(cs);
+    for (void* p : {(void*) Rc, (void*) ic, (void*) rsr, (void*) sr, (void*) injr, (void*) xd, (void*) xr, (void*) qr})
+        if (p) cudaFree(p);
+    cudaSetDevice(old_dev);
+    return ok;
+}
 inline bool f16_nowiden_check(Gemm& gm, const core::WeightRef* wu, const uint16_t* lo16, float* gated, const float* R,
                               const float* grs, const float* wn, float* mixed, uint16_t* mixed_bf, uint16_t* mixed_h,
                               uint16_t* mixed_bf_lo, int64_t T, const std::string& su, std::string& err, void* cs) {
@@ -5991,6 +6100,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                             ;
 #endif
+        bool qf_pre = false;   // E1178: ... as gr_norm_qf (the int8 activations in xn16's space and inj, no xn16)
         // #579 #613 (opt-in diagnosis, STRATA_PF_STEP_SYNC=1): the compute and copy streams are waited for after each
         // step named below, a step that took over 250 ms is logged, and a stall's report names the step it is in.
         // Slower (a sync per step); the bytes are the same.
@@ -6151,6 +6261,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 xn_fp8_ready = false;
 #endif
+                qf_pre = false;
             }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
             if (r16_ok && !r16_live && ((ple_on && l == 1) || (!ple_on && l == LB)) &&
@@ -6200,6 +6311,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                     consumed = std::max(consumed, seq_start[sidx + 1]);
 #else
+                    qf_pre = false;
                     consumed = std::max(consumed, seq_start[(size_t) l + 1]);
 #endif
                     give_back(consumed);
@@ -6226,6 +6338,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
+                // E1178 STRATA_HC_QF: the norm writes the down projection's int8 activations and inj (no xn16)
+                bool qf = !r16_live && hc_qf_ok(m.f16_io, m.xn16_lo, T, ldx, xf16, wd, wi);
                 if (gr_unfused()) {
                     gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
                     inj_ready = false;
@@ -6233,21 +6347,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     xn_fp8_ready = false;
 #endif
                 } else if (!normed) {
+                    if (qf && !hc_qf_run(m.gemm, m.device, m.R, nullptr, inj_cur, (const float*) wn->data, wi, m.grs, m.xn16, T, m.cs, err)) qf = false;
+                    if (!qf) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     if (r16_live) gr_norm_rs_r16(m.R16, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, ldx, xf16);
                     else
 #endif
                     if (use_r16 && !m.xn16_lo) gr_norm_rs_rb16(m.Rb16, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, ldx, xf16);
                     else gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                    }   // (!qf)
                     inj_ready = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     xn_fp8_ready = false;
 #endif
+                } else if (qf_pre && !qf) {   // the write took gr_norm_qf, this read cannot: xn16 from the written R (the same bits)
+                    gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                } else if (!qf_pre) {
+                    qf = false;   // xn16 was written
                 }
                 normed = false;
 #ifdef STRATA_RTX30_CUDA
                 m.gemm.invalidate_x_cache();   // New HC read (m.xn16 / m.lo16): invalidate any prior half's quantized X cache
 #endif  // STRATA_RTX30_CUDA
+                qf_pre = false;
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
@@ -6290,13 +6412,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     hdown_silu = gr_norm_down_silu_r16(m.Rb16, m.grs, (const float*) wn->data, (const uint16_t*) wd->data,
                                                        m.lo16, T, m.cs);
                 }
-                if (!hdown_silu && !hcd && !hdown && !m.xn16_lo && !m.lo16_lo && !xf16 && wd->q8_scale == nullptr &&
+                if (!hdown_silu && !qf && !hcd && !hdown && !m.xn16_lo && !m.lo16_lo && !xf16 && wd->q8_scale == nullptr &&
                     wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR) {
                     hdown_silu = gr_down_silu(m.xn16, ldx, (const uint16_t*) wd->data, m.lo16, T, m.cs);
                 }
 #endif
                 if (!hdown_silu) {
+                    if (qf) m.gemm.act_i8_once(reinterpret_cast<const int8_t*>(m.xn16),
+                                               reinterpret_cast<const float*>(reinterpret_cast<const int8_t*>(m.xn16) + T * D));
                     if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                    if (qf && !m.gemm.take_act_i8_used()) {   // the product did not take the int8 path: xn16 after all, and again
+                        static std::atomic<bool> said{false};
+                        if (!said.exchange(true))
+                            std::fprintf(stderr, "strata: STRATA_HC_QF: a down projection left the int8 path (T=%lld); that read runs as before\n", (long long) T);
+                        qf = false;
+                        gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                        if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                    }
                     gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 }
                 pt.mark(kPfHcUp, cs);
@@ -6419,7 +6551,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
 #endif
-                if (!hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd && !inj_ready && !qf && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 inj_ready = false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
@@ -9800,7 +9932,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           T, m.cs, m.xn16_lo, ldx, xf16);
                     normed = true;
                 } else if (wnn) {
-                    bool wrote = false;
+                    // E1178 STRATA_HC_QF: the next half's read as gr_norm_qf when that read can take it
+                    bool qfw = false;
+                    if (hc_qf_env() && !r16_live && !use_r16 && !(half == 1 && moe_combine_deferred)) {   // (a deferred MoE combine has not written bo yet)
+                        const core::LayerView vn(*m.wt, nl);
+                        const char* np = half == 0 ? "hc_ffn_" : "hc_attn_";
+                        const core::WeightRef* nwd = need(vn, (std::string(np) + "down.weight").c_str(), err);
+                        const core::WeightRef* nwi = need(vn, (std::string(np) + "inject.weight").c_str(), err);
+                        if (!nwd || !nwi) return false;
+                        qfw = hc_qf_ok(m.f16_io, m.xn16_lo, T, ldx, xf16, nwd, nwi) &&
+                              hc_qf_run(m.gemm, m.device, m.R, m.bo, inj_cur, (const float*) wnn->data, nwi, m.grs, m.xn16, T, m.cs, err);
+                    }
+                    if (qfw) inj_ready = true;   // gr_norm_qf wrote the next half's inj into inj_cur in place
+                    bool wrote = qfw;
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     float* const R_dst = use_r16 ? reinterpret_cast<float*>(m.Rb16) : m.R;
                     uint16_t* xn16_wr = m.xn16;
@@ -9814,6 +9958,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
 #endif
+                    if (wrote) {
+                        // E1178: gr_norm_qf took this write
+                    } else
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
                     if (r16_live) {
                         const bool want_xnfp8 = xn_fp8_fits && win != nullptr && ldx == D && !m.xn16_lo && !xf16 &&
@@ -9959,6 +10106,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          m.xn16_lo, ldx, xf16, use_r16);
                     }
                     normed = true;
+                    qf_pre = qfw;
                 } else {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     if (r16_live) gr_write_r16(m.R16, m.bo, inj_cur, HC, T, m.cs);

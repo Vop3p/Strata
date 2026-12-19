@@ -3872,6 +3872,11 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     Alloc o;
     o.count_only = true;
     if (owned_pages) o.granule = 2ull << 20;
+    // [claude] E1181 STRATA_LOAN_TRACE=1 (diagnostic, no behaviour change): the figure's parts in MiB, once per (chunk, tail, owned)
+    static const bool loan_tr = [] { const char* e = std::getenv("STRATA_LOAN_TRACE"); return e != nullptr && e[0] == '1'; }();
+    uint64_t lt[12] = {};
+    int lti = 0;
+    auto lmark = [&] { if (lti < 12) lt[lti++] = o.used; };
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     if (gemm_dequant_side()) o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);   // STRATA_DEQUANT_SIDE: the second scratch
@@ -3888,6 +3893,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
         f(T * N); f(T * D); f(T * D);
     }
+    lmark();   // 0: scratch + emb/R/grs
     const bool hcr = pf_hc_region();
     if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
@@ -3896,13 +3902,16 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
+    lmark();   // 1: the per-token rows
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
+    lmark();   // 2: the shared set (max of gdn / qsa / moe / hc)
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
+    lmark();   // 3: the dequant buffers
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         const size_t ids_rows = mmq_ids_rows(T);
@@ -3920,18 +3929,36 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
         if (ids_rows == 0) ok = false;
         o.take<int32_t>(ids_rows, ok);   // ids_identity (OWN-I8, a build without MMQ buffers)
     }
+    lmark();   // 4: mmq / ids
     if (owned_pages) {
         if (stage_slots(T) > 0) o.take<uint8_t>((size_t) stage_slots(T) * (size_t) MAXBLOB(), ok);   // one allocation
     } else {
         for (int i = 0; i < stage_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     }
+    lmark();   // 5: the streamed ring
     f(T * N);
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
+    lmark();   // 6: the KV staging pools (and the tail rows)
     if (const uint64_t room = dp_room_of(&ss)) {   // [claude] STRATA_DP_LAZY (carve's last take)
         o.take<uint8_t>((size_t) room, ok);
         if (const uint64_t wroom = dpw_room_of(&ss)) o.take<uint8_t>((size_t) wroom, ok);   // [claude] E722
+    }
+    lmark();   // 7: the DP room
+    if (loan_tr) {
+        static std::mutex mu;
+        static std::set<std::tuple<int64_t, int64_t, bool, uint64_t>> said;
+        std::lock_guard<std::mutex> lk(mu);
+        if (said.insert({chunk, tail, owned_pages, o.used}).second) {
+            auto mb = [&](int a, int b) { return (double) (lt[b] - (a < 0 ? 0 : lt[a])) / 1048576.0; };
+            std::fprintf(stderr, "strata loan trace: chunk %lld tail %lld%s: total %.0f MiB = scratch+emb/R %.0f, rows %.0f, set %.0f "
+                                 "(gdn %.0f qsa %.0f moe %.0f), dequant %.0f, mmq/ids %.0f, ring %.0f (%d slots), kv stage+tail rows %.0f, dp room %.0f\n",
+                         (long long) chunk, (long long) tail, owned_pages ? " (owned)" : "", o.used / 1048576.0, mb(-1, 0), mb(0, 1), mb(1, 2),
+                         gdn_set_bytes(T) / 1048576.0, qsa_set_bytes(T, cap, max_blocks, 256, 32, s) / 1048576.0,
+                         moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail) / 1048576.0, mb(2, 3), mb(3, 4), mb(4, 5),
+                         stage_slots(T), mb(5, 6), mb(6, 7));
+        }
     }
     return o.used + (8u << 20);   // alignment slack
 }

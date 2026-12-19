@@ -256,7 +256,7 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
                        SessionStatus* status = nullptr);
 // [claude] E1218: STRATA_SPILL_TRACE=1 - where this thread's last session_file_read spent its time (ms): waiting on
 // the file (read syscalls), copying out of the read block, hashing.  Zero when the trace is off.
-struct SessionReadTiming { double disk_ms = 0, copy_ms = 0, hash_ms = 0; };
+struct SessionReadTiming { double disk_ms = 0, copy_ms = 0, hash_ms = 0, alloc_ms = 0; };   // alloc: sizing the K/V buffers
 SessionReadTiming session_last_read_timing();
 
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can

@@ -311,7 +311,16 @@ int64_t dp_min_last_env() {
         if (e == nullptr || p == nullptr || p[0] != '1') return (int64_t) 0;
         const int64_t n = std::atoll(e);
         if (n < 512 || n > 4224 || n % 256 != 0) return (int64_t) 0;
-        std::fprintf(stderr, "strata serve: STRATA_DP_MIN_LAST=%lld: a DP read's last chunk may be %lld tokens (not 4224; the other card's "
+        // [claude] E1208: disabled.  6K prompts read as 2 x 3072 gave non-finite logits (#879) in the first window after the DP read
+        // in 13 of 37 reads (with or without STRATA_DP_LOAN_STEP), sometimes again after the re-read; the 4224 floor has a reason
+        // beyond the drafter that is not understood yet.  Set STRATA_DP_MIN_LAST_UNSAFE=1 to run it anyway (for that investigation).
+        const char* u = std::getenv("STRATA_DP_MIN_LAST_UNSAFE");
+        if (u == nullptr || u[0] != '1') {
+            std::fprintf(stderr, "strata serve: STRATA_DP_MIN_LAST=%lld ignored: a DP last chunk under 4224 tokens gives non-finite logits "
+                                 "(E1208); the last chunk stays at 4224 or more\n", (long long) n);
+            return (int64_t) 0;
+        }
+        std::fprintf(stderr, "strata serve: STRATA_DP_MIN_LAST=%lld (UNSAFE, E1208): a DP read's last chunk may be %lld tokens (not 4224; the other card's "
                              "chunks build their draft K/V with STRATA_DP_MTP_PEER=1)\n", (long long) n, (long long) n);
         return n;
     }();

@@ -480,10 +480,10 @@ public:
         if (rtrace) {
             std::string each;
             for (size_t k = 0; k < e.parts; ++k) {
-                char b[192];
-                std::snprintf(b, sizeof b, " part %zu: %zu MiB in %.1f ms (%.2f GB/s; disk %.1f, copy %.1f, hash %.1f)%s;", k,
+                char b[224];
+                std::snprintf(b, sizeof b, " part %zu: %zu MiB in %.1f ms (%.2f GB/s; disk %.1f, copy %.1f, hash %.1f, alloc %.1f)%s;", k,
                               got[k] >> 20, ms[k], ms[k] > 0 ? (double) got[k] / ms[k] / 1e6 : 0.0, split[k].disk_ms,
-                              split[k].copy_ms, split[k].hash_ms, oks[k] ? "" : " FAILED");
+                              split[k].copy_ms, split[k].hash_ms, split[k].alloc_ms, oks[k] ? "" : " FAILED");
                 each += b;
             }
             std::fprintf(stderr, "strata spilltrace: read serial %llu, %zu parts%s in %.1f ms:%s\n", (unsigned long long) serial,

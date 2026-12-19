@@ -780,7 +780,14 @@ struct In {
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
         b = {};
-        b.resize((size_t) n);
+        // [claude] E1219: STRATA_SPILL_READ_NOZERO=1 - the buffer is not zero-filled first: every byte is read into it below, and
+        // a read that fails discards the whole parsed image (session_file_read leaves `image` unchanged)
+        static const bool nozero = [] { const char* v = std::getenv("STRATA_SPILL_READ_NOZERO"); return v != nullptr && v[0] == '1'; }();
+        const bool tr = spill_trace_on();
+        const auto t0 = tr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (nozero) b.resize_for_overwrite((size_t) n);
+        else b.resize((size_t) n);
+        if (tr) g_read_timing.alloc_ms += trace_ms_since(t0);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
 };

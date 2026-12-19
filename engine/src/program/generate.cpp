@@ -232,6 +232,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <string>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
@@ -21351,6 +21352,35 @@ int main(int argc, char** argv) {
                 for (const auto& [i, slot] : p.lent)
                     srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
+                // [claude] E1186 STRATA_REFILL_VERIFY=1 (diagnostic, slow: reads every resident slot of this card back): after the refill has
+                // landed, every (layer, expert) of this participant's layers that the residency table puts in a slot is compared byte for byte
+                // with its host blob - a slot the loan wrote (prompt buffers, a DP read's foreign session) and the refill did not restore shows here
+                static const bool refill_verify = [] { const char* v = std::getenv("STRATA_REFILL_VERIFY"); return v != nullptr && v[0] == '1'; }();
+                if (refill_verify) {
+                    const auto t_v = Clock::now();
+                    int64_t checked = 0, differ = 0, differ_lent = 0;
+                    std::string first;
+                    std::unordered_set<int32_t> lent_slots;
+                    for (const auto& [i, slot] : p.lent) lent_slots.insert(slot);
+                    for (int64_t l = p.lb; l < p.le; ++l)
+                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                            const int32_t slot = host_res[(size_t) (l * g.n_expert + ex)];
+                            if (slot < 0 || slot >= p.cache->slots()) continue;
+                            const uint8_t* b = srcp->blob_stable(l, ex);
+                            if (b == nullptr) continue;
+                            std::string ve;
+                            ++checked;
+                            if (!p.cache->verify_slot(slot, b, ve, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l))) {
+                                ++differ;
+                                if (lent_slots.count(slot)) ++differ_lent;
+                                if (first.empty()) first = "layer " + std::to_string(l) + " expert " + std::to_string(ex) + " slot " + std::to_string(slot) + ": " + ve;
+                            }
+                        }
+                    std::fprintf(stderr, "strata trace: REFILL_VERIFY CUDA%d layers [%lld, %lld): %lld resident slots checked, %lld differ (%lld of them lent, %zu lent) "
+                                         "in %.0f ms%s%s\n", p.dev, (long long) p.lb, (long long) p.le, (long long) checked, (long long) differ,
+                                 (long long) differ_lent, p.lent.size(), std::chrono::duration<double, std::milli>(Clock::now() - t_v).count(),
+                                 first.empty() ? "" : "; first: ", first.c_str());
+                }
                 p.lent.clear();
                 p.lent_chunk = 0;
                 return true;

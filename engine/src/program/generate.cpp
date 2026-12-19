@@ -311,7 +311,16 @@ int64_t dp_min_last_env() {
         if (e == nullptr || p == nullptr || p[0] != '1') return (int64_t) 0;
         const int64_t n = std::atoll(e);
         if (n < 512 || n > 4224 || n % 256 != 0) return (int64_t) 0;
-        std::fprintf(stderr, "strata serve: STRATA_DP_MIN_LAST=%lld: a DP read's last chunk may be %lld tokens (not 4224; the other card's "
+        // [claude] E1208: disabled.  6K prompts read as 2 x 3072 gave non-finite logits (#879) in the first window after the DP read
+        // in 13 of 37 reads (with or without STRATA_DP_LOAN_STEP), sometimes again after the re-read; the 4224 floor has a reason
+        // beyond the drafter that is not understood yet.  Set STRATA_DP_MIN_LAST_UNSAFE=1 to run it anyway (for that investigation).
+        const char* u = std::getenv("STRATA_DP_MIN_LAST_UNSAFE");
+        if (u == nullptr || u[0] != '1') {
+            std::fprintf(stderr, "strata serve: STRATA_DP_MIN_LAST=%lld ignored: a DP last chunk under 4224 tokens gives non-finite logits "
+                                 "(E1208); the last chunk stays at 4224 or more\n", (long long) n);
+            return (int64_t) 0;
+        }
+        std::fprintf(stderr, "strata serve: STRATA_DP_MIN_LAST=%lld (UNSAFE, E1208): a DP read's last chunk may be %lld tokens (not 4224; the other card's "
                              "chunks build their draft K/V with STRATA_DP_MTP_PEER=1)\n", (long long) n, (long long) n);
         return n;
     }();
@@ -14968,6 +14977,7 @@ int main(int argc, char** argv) {
                 return true;
             }
         };
+        auto& park_current_body_guarded = park_current;   // [claude] E1212: the request's park_current shadows this one
         // --conversation-spill-persist: the live conversation - the one the next request most likely continues, never parked
         // while it does - written to the SSD tier as it stands (a snapshot held only for the write, then freed; the session
         // itself is not touched), so an idle unload, a stop or a reboot does not lose it.  Once per state: a conversation
@@ -14996,6 +15006,57 @@ int main(int argc, char** argv) {
                 }
                 if (!spill_done.count(key)) spill_done[key] = UINT64_MAX;   // (refused or failed: not tried again in this state)
                 return true;
+            };
+        }
+        // [claude] E1212 STRATA_PARK_IDLE_MS=N (opt-in; 1..600000): no request for N ms - park the live conversation now, as
+        // the next request would if it switches (park_current: the session is only read; the retained K/V goes into the
+        // image as at any park).  The request then skips its park when the live state is the one parked and the image is
+        // still in the cache; a request that CONTINUES the live conversation (from_live, no park) takes the image back out
+        // and retains its K/V, so the park after it copies only what changed (as after a restore).  A switch's park
+        // (E1198: 94-307 ms before the prompt is read) moves into the gap between requests (median 1.1 s, E1205).
+        static const int park_idle_ms = [] {
+            const char* v = std::getenv("STRATA_PARK_IDLE_MS");
+            const int x = v != nullptr ? std::atoi(v) : 0;
+            return x > 0 && x <= 600000 ? x : 0;
+        }();
+        uint64_t idle_park_key = 0, idle_park_serial = 0;
+        auto live_state_key = [&]() -> uint64_t {
+            uint64_t k = 1469598103934665603ull;
+            for (const int32_t t : live) { k ^= (uint32_t) t; k *= 1099511628211ull; }
+            for (const ConvCheckpoint& c : checks) { k ^= (uint64_t) c.ids.size() + 0x9e37u; k *= 1099511628211ull; }
+            return k ^ (uint64_t) live.size() ^ ((uint64_t) live_imgs.size() << 48) ^ ((uint64_t) (cvec_cached ? 1 : 0) << 63);
+        };
+        auto idle_image_valid = [&]() -> bool {
+            return park_idle_ms > 0 && idle_park_serial != 0 && live_ok && !live.empty() && idle_park_key == live_state_key() &&
+                   conversations.index_of(idle_park_serial) != SIZE_MAX;
+        };
+        std::function<void()> park_idle;
+        if (park_idle_ms > 0) {
+            static std::atomic<int> said{1};
+            if (said.fetch_sub(1) > 0)
+                std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS=%d: after %d ms without a request the live conversation is parked; "
+                                     "a request that switches skips its park, one that continues takes the image back as its retained K/V\n",
+                             park_idle_ms, park_idle_ms);
+            park_idle = [&]() {
+                if (!conversations.enabled() || !live_ok || live.empty() || !conversations.wants((int64_t) live.size())) return;
+                const uint64_t key = live_state_key();
+                if (key == idle_park_key) return;   // (this state was parked, or tried, already)
+                idle_park_key = key;
+                idle_park_serial = 0;
+                const size_t n0 = conversations.size();
+                const uint64_t last0 = n0 > 0 ? conversations.serial_at(n0 - 1) : 0;
+                const auto t0 = Clock::now();
+                if (!park_current(0)) {
+                    std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS: the idle park failed (%s); the next request parks as before\n", err.c_str());
+                    err.clear();
+                    return;
+                }
+                const size_t n1 = conversations.size();
+                const uint64_t last1 = n1 > 0 ? conversations.serial_at(n1 - 1) : 0;
+                if (last1 != 0 && last1 != last0) idle_park_serial = last1;
+                std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS: idle park of the live conversation (%zu tokens) in %.1f ms (%s)\n",
+                             live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                             idle_park_serial != 0 ? "held for the next request" : "not kept");
             };
         }
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
@@ -16604,6 +16665,12 @@ int main(int argc, char** argv) {
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             const auto ready = [&] { return !in_lines.empty() || in_eof; };
+            // [claude] E1212 STRATA_PARK_IDLE_MS: the switch's park, done while nothing is asked
+            if (park_idle && !in_cv.wait_for(lk, std::chrono::milliseconds(park_idle_ms), ready)) {
+                lk.unlock();
+                park_idle();
+                lk.lock();
+            }
             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
             // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
             while (spill_persist_one && o.conversation_spill_idle_s > 0 &&
@@ -20140,6 +20207,7 @@ int main(int argc, char** argv) {
             }
             int64_t resume = 0;
             bool from_live = false;
+            bool restored_image = false;   // STRATA_CKPT_AT_RESTORE: a parked or SSD image was restored for this request
             if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
@@ -20147,6 +20215,21 @@ int main(int argc, char** argv) {
                         resume = (int64_t) c.ids.size();
                         from_live = false;
                     }
+            }
+            // STRATA_CACHE_FORK_TRACE (diagnostic, opt-in): where this prompt leaves the live conversation and where the
+            // checkpoints are, so a client that rewrites its history (the fallback rereads of E1200) can be located
+            static const bool fork_trace = [] { const char* v = std::getenv("STRATA_CACHE_FORK_TRACE"); return v != nullptr && v[0] == '1'; }();
+            if (fork_trace) {
+                size_t common = 0;
+                const size_t lim = std::min(live.size(), ids.size());
+                while (common < lim && live[common] == ids[common]) ++common;
+                std::vector<long long> lens;
+                for (const ConvCheckpoint& c : checks) lens.push_back((long long) c.ids.size());
+                std::sort(lens.begin(), lens.end());
+                std::string ls;
+                for (long long L : lens) ls += " " + std::to_string(L);
+                std::fprintf(stderr, "strata serve: fork trace: prompt %zu, live %zu, common with live %zu, resume %lld (%s), checkpoints [%s ]\n",
+                             ids.size(), live.size(), common, (long long) resume, from_live ? "live" : "checkpoint", ls.c_str());
             }
             // STRATA_SLOT_CKPT_MOVE: a turn checkpoint a batch admission moved into its slot is still one of the main
             // session's while the main session holds its tokens (the cells below it are the ones it was taken over):
@@ -20614,6 +20697,37 @@ int main(int argc, char** argv) {
                     return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                 };
             }
+            // [claude] E1212 STRATA_PARK_IDLE_MS: the idle park already holds the outgoing conversation as it stands
+            const bool idle_image = idle_image_valid();
+            bool idle_skip = idle_image;   // the first park of this request only
+            auto park_current = [&](size_t held) -> bool {
+                if (idle_skip) {
+                    idle_skip = false;
+                    std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS: park skipped: the idle park holds this conversation "
+                                         "(%zu tokens)\n", live.size());
+                    idle_park_serial = 0;
+                    idle_park_key = 0;
+                    return true;
+                }
+                return park_current_body_guarded(held);
+            };
+            if (idle_image && from_live && !incoming && slot_source < 0 && !borrow) {
+                // the request continues the idle-parked conversation: no park; its image becomes the retained K/V
+                const size_t at = conversations.index_of(idle_park_serial);
+                auto img = conversations.take(at);
+                if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                    std::vector<std::vector<strata::core::ConversationKv>> stage_kv;
+                    for (auto& si : img.stage_images) stage_kv.push_back(std::move(si.kv));
+                    const int64_t n_img = (int64_t) img.live.ids.size();
+                    conversations.retain(std::move(img.kv), n_img, std::move(stage_kv), img.live.ids);
+                }
+                std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS: the request continues the idle-parked conversation: its "
+                                     "image is the retained K/V again (retained %lld tokens, parked=%zu)\n",
+                             (long long) conversations.retained_tokens(), conversations.size());
+                idle_park_serial = 0;
+                idle_park_key = 0;
+                idle_skip = false;
+            }
             if (borrow && !keep_branch && park_worth) {
                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
                 const bool parked_ok = park_current(0);
@@ -20840,6 +20954,7 @@ int main(int argc, char** argv) {
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
+                restored_image = true;
                 lent_slot = -1;   // (the main session holds the parked conversation now)
                 std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
                              (long long) resume, from_live ? "live" : "checkpoint",
@@ -21583,6 +21698,24 @@ int main(int argc, char** argv) {
                                      (long long) conc_read_chunk, (long long) want);
                     }
                     want = conc_read_chunk;
+                }
+                // [claude] E1204 STRATA_DP_LOAN_STEP=1 (opt-in): a read the DP path takes lends the DP plan's chunk, not the configured
+                // one.  run_dp_ex cuts the segment into an even number of balanced chunks of dp_step_for(n) tokens (16K: 8192), but the
+                // loan was laid out for min(--prefill, tokens) (16384), so on 2x RX 6900 XT each card gave its cache ~2000 more slots
+                // than the read used, and refilled them after it (~245 ms per read, E1197).  dp_step_for does not fall as n falls, so the
+                // whole segment's step is at least the step of what DP reads after its head: the plan still fits the loan.
+                static const bool dp_loan_step = [] { const char* v = std::getenv("STRATA_DP_LOAN_STEP"); return v != nullptr && v[0] == '1'; }();
+                if (dp_loan_step && dp_room_want && exact <= 0) {
+                    const int64_t step = dp_step_for(tokens, o.prefill_chunk);
+                    if (step > 0 && step < want) {
+                        static int said = 0;
+                        if (said < 3) {
+                            ++said;
+                            std::fprintf(stderr, "strata serve: STRATA_DP_LOAN_STEP: a DP read of %lld tokens lends a %lld-token chunk's "
+                                                 "buffers (its plan's chunk, not %lld)\n", (long long) tokens, (long long) step, (long long) want);
+                        }
+                        want = step;
+                    }
                 }
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
@@ -22702,6 +22835,21 @@ int main(int argc, char** argv) {
                 cuts.push_back(pin_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
+            // STRATA_CKPT_AT_RESTORE (opt-in): a conversation restored from the RAM or SSD tier resumes at its tip, which is
+            // no checkpoint - once this request reads on, the state there is gone.  The next request that forks at that
+            // same tip (an agent's next subtask on the same context) then finds nothing in RAM at it and reads the SSD
+            // copy back again (E1200: one 352545-token prefix read back 16 times, ~4 s each).  A checkpoint at the
+            // restore point (the session is exactly there now) keeps it in RAM; one checkpoint save, ~13 ms (E1197).
+            static const bool ckpt_at_restore = [] { const char* v = std::getenv("STRATA_CKPT_AT_RESTORE"); return v != nullptr && v[0] == '1'; }();
+            if (ckpt_at_restore && restored_image && req_ckpt && reread_to <= 0 && read_from == resume && resume > 0 &&
+                n - 1 > resume && req_imgs.empty()) {
+                const auto tc = Clock::now();
+                const bool ok = checkpoint_at(resume);
+                std::fprintf(stderr, "strata serve: STRATA_CKPT_AT_RESTORE: checkpoint at the restore point %lld %s in %.1f ms%s\n",
+                             (long long) resume, ok ? "saved" : "not saved",
+                             std::chrono::duration<double, std::milli>(Clock::now() - tc).count(),
+                             ckpt_why.c_str());
+            }
             int64_t at = read_from;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
@@ -22736,6 +22884,40 @@ int main(int argc, char** argv) {
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
                 // another, and the loan decides which experts are read in place: bits)
+                // [claude] E1198 STRATA_DP_HEAD_WIN=1 (opt-in): a part the DP prompt path will take reads its head (the few
+                // tokens up to the next K/V block boundary, dp_head) through the verify windows here, before the loan,
+                // instead of on the layer pipeline inside run(): E1197 measured that head (3 tokens) at ~200 ms on the
+                // two-stage pipeline against ~17 ms for the 4-token tail in the windows.  Not bitwise (the windows'
+                // decode kernels instead of the prompt path's); the head then takes no CPU share either.
+                static const bool dp_head_win = [] { const char* v = std::getenv("STRATA_DP_HEAD_WIN"); return v != nullptr && v[0] == '1'; }();
+                if (!win && dp_head_win && dp_on && !batch_on() && req_imgs.empty()) {
+                    const int64_t h = dp_head(at);
+                    if (h > 0 && h < to - at && dp_takes(to - at - h, o.prefill_chunk) && windows_ok(at, at + h)) {
+                        static bool said = false;
+                        if (!said) {
+                            said = true;
+                            std::fprintf(stderr, "strata serve: STRATA_DP_HEAD_WIN: the DP read's head (%lld tokens) goes "
+                                                 "through the verify windows\n", (long long) h);
+                        }
+                        if (!refill(err, true)) {
+                            std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                            return 1;
+                        }
+                        const auto th = Clock::now();
+                        pp_exact = false;
+                        if (!read_windows(at, at + h, err)) {
+                            if (stop_req.load() && !batch_fatal) { cancelled = true; break; }
+                            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        pp_exact = true;
+                        if (trace)
+                            std::fprintf(stderr, "strata trace: read %lld tokens (DP head, windows) in %.1f ms\n", (long long) h,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - th).count());
+                        at += h;
+                    }
+                }
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
                 if (!win && !lend(to - at, err, plan_lend)) {

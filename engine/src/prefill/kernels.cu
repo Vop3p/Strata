@@ -1252,7 +1252,11 @@ __global__ void __launch_bounds__(256) gr_norm_qf_kernel(float* R, const float* 
                     x = r[d];
                 }
                 v[k] = x;
-                ss += x * x;
+                // the sum as each kernel it replaces is compiled (E1178: -ffp-contract=fast fuses an unrolled
+                // `0 + a*a + b*b` with b*b rounded first, gr_norm_rs's rolled loop is an fma chain from 0):
+                // WRITE keeps gr_write_norm_rs_kernel's expression and unrolling, the norm alone an explicit chain
+                if (WRITE) ss += x * x;
+                else ss = fmaf(x, x, ss);
             }
             const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
             if (tid == 0) rs_out[t * HC + c] = rs;

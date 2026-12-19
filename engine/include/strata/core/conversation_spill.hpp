@@ -269,8 +269,8 @@ private:
 /// The SSD tier's entries: parked conversations written as session files into this process's namespace, oldest first.
 /// What stays in RAM per entry is only what matching needs: the token ids and picture keys of its live state and of each
 /// checkpoint (no running state, no K/V).  put() deletes the oldest entries when the budget needs the room, and never
-/// leaves a partial file behind; take() reads an entry back under the caller's read limits and removes it either way (a
-/// file that does not read back is not tried again).
+/// leaves a partial file behind. A persistent read keeps a valid entry, even under temporary RAM pressure.
+/// A process-local read consumes the entry. A corrupt file is discarded in either mode.
 /// Thread-safe (P2 step 2c: a background writer puts while the serve loop matches and takes): the entry list and the budget are
 /// under one lock, a file is written and read outside it, and an entry is reached by its serial (an index can shift when the
 /// writer drops the oldest).  An entry is listed only once its file is complete.
@@ -516,11 +516,12 @@ public:
             return false;
         }
         const SessionReadLimits unbounded;
+        SessionStatus status;
         for (size_t k = 0; k < e.parts(); ++k) {
             SavedConversation part;
             size_t read = 0;
             const auto& bound = k == 0 ? limits : (later ? (*later)[k - 1] : unbounded);
-            ok = session_file_read(ns_.file_for(serial, k).string(), part_id(e, id, k), part, read, error, bound);
+            ok = session_file_read(ns_.file_for(serial, k).string(), part_id(e, id, k), part, read, error, bound, &status);
             if (!ok) break;
             if (!matches(e, part) || (k && part.geometry != image.geometry) ||
                 (e.parts() > 1 && (read != e.layout[k].bytes || part.layer_lo != e.layout[k].lo ||
@@ -533,7 +534,7 @@ public:
             else image.stage_images.push_back(std::move(part));
         }
         if (!keep) remove_files(e);
-        else if (!ok) drop_serial(serial);
+        else if (!ok && status.error != SessionError::memory) drop_serial(serial);
         if (ok) out = std::move(image);
         return ok;
     }
@@ -732,7 +733,12 @@ private:
         if (r.bad || !e.bytes || e.bytes > cap - b.size() || (split && e.bytes != total) ||
             !get_ckpt(r, e.live, e.bytes)) return false;
         const auto nc = r.pod<uint64_t>();
-        if (r.bad || nc > (b.size() - r.at) / 16) return false;
+        // Even an empty checkpoint takes 72 bytes in each session and owns several vectors in memory.
+        // Bound both before materialising stubs from a small or malformed index.
+        const uint64_t smallest = split ? std::min_element(e.layout.begin(), e.layout.end(),
+            [](const Entry::Part& x, const Entry::Part& y) { return x.bytes < y.bytes; })->bytes : e.bytes;
+        if (r.bad || nc > (b.size() - r.at) / 16 || nc > smallest / 72 ||
+            nc > kMaxIndex / sizeof(ConversationCheckpoint)) return false;
         for (uint64_t i = 0; i < nc; ++i) {
             ConversationCheckpoint c;
             if (!get_ckpt(r, c, e.bytes)) return false;

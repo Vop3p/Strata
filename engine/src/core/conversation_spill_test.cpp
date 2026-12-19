@@ -564,6 +564,13 @@ int main() {
             check(!sp.take_serial(serial, id, first, out, err) && out.live.ids[0] == -1 && sp.find(serial),
                   "insufficient RAM for the group leaves the destination and file intact");
             std::vector<SessionReadLimits> later(1);
+            later[0].admit = [](uint64_t, std::string&) { return false; };
+            check(!sp.take_serial(serial, id, {}, out, err, &later) && out.live.ids[0] == -1 && sp.find(serial),
+                  "a transient RAM refusal at a later stage keeps the persistent group");
+            later[0] = {};
+            SavedConversation retry;
+            check(sp.take_serial(serial, id, {}, retry, err, &later) && retry.live.ids == one.live.ids &&
+                  retry.stage_images.size() == 1, "a later request can retry the entire group");
             later[0].layer_range = {{19, 40}};
             check(!sp.take_serial(serial, id, {}, out, err, &later) && out.live.ids[0] == -1,
                   "runtime layer range checked on the second stage");
@@ -659,6 +666,19 @@ int main() {
                 return true;
             };
             check(single(0), "single-stage SPM1 bytes and adoption unchanged");
+            {
+                check(sp.open(test, 64 << 20, err, nullptr, &id) && sp.size() == 1, "reopen single-stage fixture");
+                const auto meta = sp.entry(0).file.replace_extension(".meta");
+                sp.close();
+                std::string data;
+                check(session_index_read(meta.string(), 4096, data), "legacy index for invalid checkpoint count");
+                const uint64_t count = 64;
+                std::memcpy(data.data() + data.size() - 8, &count, sizeof count);
+                data.append(16 * count, '\0');
+                check(session_index_write(meta.string(), data, err) && sp.open(test, 64 << 20, err, nullptr, &id) &&
+                      !sp.size(), "the stage cannot hold all the checkpoints claimed in a legacy index");
+                sp.close();
+            }
 #ifdef STRATA_WITH_LOOP
             check(single(37), "single-stage SPM2 bytes and adoption unchanged");
 #endif

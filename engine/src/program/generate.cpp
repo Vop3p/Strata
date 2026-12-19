@@ -20140,6 +20140,7 @@ int main(int argc, char** argv) {
             }
             int64_t resume = 0;
             bool from_live = false;
+            bool restored_image = false;   // STRATA_CKPT_AT_RESTORE: a parked or SSD image was restored for this request
             if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
@@ -20840,6 +20841,7 @@ int main(int argc, char** argv) {
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
+                restored_image = true;
                 lent_slot = -1;   // (the main session holds the parked conversation now)
                 std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
                              (long long) resume, from_live ? "live" : "checkpoint",
@@ -22701,6 +22703,21 @@ int main(int argc, char** argv) {
             if (pin_at >= 0) {
                 cuts.push_back(pin_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
+            }
+            // STRATA_CKPT_AT_RESTORE (opt-in): a conversation restored from the RAM or SSD tier resumes at its tip, which is
+            // no checkpoint - once this request reads on, the state there is gone.  The next request that forks at that
+            // same tip (an agent's next subtask on the same context) then finds nothing in RAM at it and reads the SSD
+            // copy back again (E1200: one 352545-token prefix read back 16 times, ~4 s each).  A checkpoint at the
+            // restore point (the session is exactly there now) keeps it in RAM; one checkpoint save, ~13 ms (E1197).
+            static const bool ckpt_at_restore = [] { const char* v = std::getenv("STRATA_CKPT_AT_RESTORE"); return v != nullptr && v[0] == '1'; }();
+            if (ckpt_at_restore && restored_image && req_ckpt && reread_to <= 0 && read_from == resume && resume > 0 &&
+                n - 1 > resume && req_imgs.empty()) {
+                const auto tc = Clock::now();
+                const bool ok = checkpoint_at(resume);
+                std::fprintf(stderr, "strata serve: STRATA_CKPT_AT_RESTORE: checkpoint at the restore point %lld %s in %.1f ms%s\n",
+                             (long long) resume, ok ? "saved" : "not saved",
+                             std::chrono::duration<double, std::milli>(Clock::now() - tc).count(),
+                             ckpt_why.c_str());
             }
             int64_t at = read_from;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to

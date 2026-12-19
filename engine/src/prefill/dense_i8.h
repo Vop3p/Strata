@@ -47,8 +47,19 @@ int strata_dense_i8_mode();
 // next strata_dense_i8_f16o on this host thread charges it as "convert"
 void strata_dense_i8_time_convert(void* stream);
 bool strata_dense_i8_timing();
+// E1178 STRATA_HC_QF: activations the caller already rotated and quantized (quant_rows_v2's bytes and scales, T x K int8
+// with row stride K, T scales); the product then skips its own activation quantization
+struct StrataDenseI8Act {
+    const int8_t* xq = nullptr;
+    const float* sx = nullptr;
+};
+// whether a product of this shape would take the int8 path with quant_rows_v2's quantization (so a caller may hand it
+// pre-quantized activations); and that quantization, for a caller's self-check
+bool strata_dense_i8_preq_ok(int64_t T, int64_t N, int64_t K);
+void strata_dense_i8_quant_ref(const uint16_t* X, int64_t rows, int64_t K, int8_t* q, float* s, void* stream);
 bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                          StrataDenseI8Buf& buf, void* stream, bool f32o = false, const StrataUpmixArgs* upmix = nullptr);
+                          StrataDenseI8Buf& buf, void* stream, bool f32o = false, const StrataUpmixArgs* upmix = nullptr,
+                          const StrataDenseI8Act* pre = nullptr);
 /// STRATA_DENSE_I8_F32O=1 (E956; prints its line once).
 bool strata_dense_i8_f32o_on();
 

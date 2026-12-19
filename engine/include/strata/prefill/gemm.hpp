@@ -76,6 +76,10 @@ public:
     struct Upmix { const float* R; const float* rs; const float* w; float* mixed; uint16_t* mixed16; uint16_t* mixed_h; int64_t n_embd; };
     void upmix_once(const Upmix& u) { upmix_ = u; upmix_set_ = true; upmixed_ = false; }
     bool take_upmixed() { const bool u = upmixed_; upmix_set_ = false; upmixed_ = false; return u; }
+    /// E1178 (STRATA_HC_QF): the next int8 product's activations are already rotated and quantized (T x K int8, row
+    /// stride K, T scales; quant_rows_v2's bytes); take_act_i8_used says whether a product used them and clears the request
+    void act_i8_once(const int8_t* xq, const float* sx) { act_xq_ = xq; act_sx_ = sx; act_used_ = false; }
+    bool take_act_i8_used() { const bool u = act_used_; act_xq_ = nullptr; act_sx_ = nullptr; act_used_ = false; return u; }
     bool take_kept_f16() { const bool k = kept_f16_; keep_n_ = 0; kept_f16_ = false; return k; }
     /// STRATA_F16_NOWIDEN: the next native()/bf16() product with N == n_full leaves EVERY row slice's
     /// FP16 output unwidened (slice r0's halves at row t from half t * 2 * ldy + 2 * r0); take_kept_rows gives the slice
@@ -135,6 +139,9 @@ private:
     bool kept_f16_ = false;
     Upmix upmix_{};
     bool upmix_set_ = false, upmixed_ = false;
+    const int8_t* act_xq_ = nullptr;   // E1178 act_i8_once
+    const float* act_sx_ = nullptr;
+    bool act_used_ = false;
     int64_t keep_all_n_ = 0, kept_rows_ = 0;
     bool skip_widen_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once

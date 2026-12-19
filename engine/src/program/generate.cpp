@@ -9676,6 +9676,34 @@ int main(int argc, char** argv) {
             used += b;
             sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
         }
+        // [claude] E1182 STRATA_MAIN_CACHE_PAD=1 (opt-in): E1101's spare-slot rule for the MAIN card.  A layer split's CUDA0 holds every pair of its
+        // layers (5888 = 23 x 256) and the profile is the ceiling, so the prompt path's loan (2.5 GiB at 4K) takes resident experts and the read
+        // waits 189 ms to refill them (E1180/E1181) - beside ~4.3 GiB nobody uses.  Spare slots of the largest profiled size are added after the
+        // pairs (at the cache's END, where the loan starts and where a VRAM shrink gives back first) up to twice the largest chunk's own loan,
+        // within the room the reserve leaves.  The experts' slots do not move: no output bit changes.
+        // STRATA_MAIN_CACHE_PAD=<MiB> (a number > 1) sets the spare bytes instead.
+        if (const char* mp = std::getenv("STRATA_MAIN_CACHE_PAD");
+            mp != nullptr && mp[0] != '0' && !sized_slots.empty() && sized_slots.size() == profile.size() && o.prefill_chunk > 0 && pf_borrow) {
+            const int64_t big = *std::max_element(sized_slots.begin(), sized_slots.end());
+            const int64_t bs = strata::core::ExpertCache::slot_stride(big, slot_guard);
+            const int64_t small = strata::core::ExpertCache::slot_stride(*std::min_element(sized_slots.begin(), sized_slots.end()), slot_guard);
+            const long long mv = std::atoll(mp);
+            int64_t pad_cap = 0, want_slots = 0;
+            const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, true);
+            if (mv > 1) pad_cap = (int64_t) mv * 1048576;
+            else {
+                want_slots = (need + small - 1) / small;
+                want_slots += want_slots / 20 + g_lend_keep;
+                want_slots *= 2;
+                pad_cap = want_slots > (int64_t) sized_slots.size() ? (want_slots - (int64_t) sized_slots.size()) * bs : 0;
+            }
+            int64_t added = 0, n_add = 0;
+            while (added + bs <= pad_cap && used + (uint64_t) bs <= (uint64_t) free_room) { sized_slots.push_back(big); used += (uint64_t) bs; added += bs; ++n_add; }
+            std::fprintf(stderr, "strata generate: STRATA_MAIN_CACHE_PAD: CUDA0 +%lld spare slots (%.0f MiB) after its %zu profiled pairs, for the "
+                                 "prompt path's loan (%s; the largest chunk needs %.0f MiB; %.0f MiB of room was left)\n", (long long) n_add,
+                         added / 1048576.0, profile.size(), mv > 1 ? "MiB asked" : pad_cap > added ? "rule, cut by the room" : "rule",
+                         need / 1048576.0, ((double) free_room - (double) (used - (uint64_t) added)) / 1048576.0);
+        }
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
         if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())

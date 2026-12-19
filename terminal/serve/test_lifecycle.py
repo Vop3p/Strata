@@ -46,6 +46,34 @@ class ResidentEngine(StrataEngine):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_persistent_shutdown_allows_a_bounded_flush(self):
+        for args, wait in (([], 20), (["--conversation-spill-persist"], 300),
+                           (["--conversation-spill-persist", "--conversation-spill-mib", "0"], 20)):
+            with self.subTest(args=args):
+                engine = StrataEngine("missing-executable", args, lazy=True)
+                proc = mock.Mock()
+                proc.poll.side_effect = [None, 0]
+                proc.wait.side_effect = lambda **kwargs: self.assertTrue(proc.stdin.close.called)
+                engine.proc = proc
+                engine.close()
+                proc.stdin.write.assert_called_once_with("STOP\nQUIT\n")
+                proc.wait.assert_called_once_with(timeout=wait)
+                proc.terminate.assert_not_called()
+                proc.kill.assert_not_called()
+                self.assertIsNone(engine.proc)
+
+    def test_stalled_persistent_writer_is_terminated_then_killed(self):
+        engine = StrataEngine("missing-executable", ["--conversation-spill-persist"], lazy=True)
+        proc = mock.Mock()
+        proc.poll.side_effect = [None, -9]
+        proc.wait.side_effect = [subprocess.TimeoutExpired("engine", t) for t in (300, 5)] + [-9]
+        engine.proc = proc
+        engine.close()
+        self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=t) for t in (300, 5, 20)])
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        self.assertIsNone(engine.proc)
+
     def test_close_cleans_up_after_a_broken_stdin_pipe(self):
         for running in (False, True):
             with self.subTest(running=running):

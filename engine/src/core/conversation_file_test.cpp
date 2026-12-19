@@ -151,6 +151,30 @@ bool rejects(const fs::path& p, const SessionFileIdentity& id, const char* expec
 } // namespace
 
 int main() {
+    // [claude] E1220 bench (off unless STRATA_SESSION_BENCH_MIB is set): write one session of that many MiB in
+    // $STRATA_SESSION_BENCH_DIR and time reading it back 5 times (O_DIRECT where the filesystem takes it: no page cache)
+    if (const char* mib = std::getenv("STRATA_SESSION_BENCH_MIB")) {
+        const char* bd = std::getenv("STRATA_SESSION_BENCH_DIR");
+        const fs::path p = fs::path(bd ? bd : ".") / "bench-session.bin";
+        const SessionFileIdentity bid{1, 2};
+        SavedConversation big = sample();
+        big.kv[0].v = pattern((size_t) std::atoll(mib) << 20, 77);
+        size_t w = 0;
+        std::string err;
+        if (!fs::exists(p) && !session_file_write(p.string(), big, bid, w, err)) { std::fprintf(stderr, "bench write: %s\n", err.c_str()); return 1; }
+        big = {};
+        for (int i = 0; i < 5; ++i) {
+            SavedConversation back;
+            size_t r = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = session_file_read(p.string(), bid, back, r, err);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const auto t = session_last_read_timing();
+            std::printf("bench read %d: %s %zu MiB in %.1f ms (%.2f GB/s; disk %.1f copy %.1f hash %.1f alloc %.1f)\n", i, ok ? "ok" : err.c_str(),
+                        r >> 20, ms, ms > 0 ? r / ms / 1e6 : 0.0, t.disk_ms, t.copy_ms, t.hash_ms, t.alloc_ms);
+        }
+        return 0;
+    }
     const fs::path dir = fs::temp_directory_path() / ("strata-session-test-" + std::to_string(
         std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
@@ -189,6 +213,29 @@ int main() {
         check(session_file_read(good.string(), id, back, read, error), "read succeeds");
         check(read == written, "read reports the file size");
         check(same(original, back), "round trip is identical");
+    }
+    // [claude] E1220: a file of seven 16 MiB blocks reads back the same, and one cut in the middle fails (never hangs),
+    // whichever reader runs (STRATA_SPILL_READ_AHEAD / STRATA_SPILL_READ_NOZERO are read from the environment)
+    {
+        SavedConversation big = original;
+        big.kv[0].v = pattern((100u << 20) + 3, 77);
+        const fs::path bp = dir / "big.bin";
+        size_t bw = 0, br = 0;
+        check(session_file_write(bp.string(), big, id, bw, error), "big: write");
+        SavedConversation back;
+        check(session_file_read(bp.string(), id, back, br, error) && br == bw && same(big, back), "big: seven blocks read back the same");
+        std::vector<char> d = slurp(bp);
+        d.resize(d.size() / 2);
+        const fs::path cut = dir / "big-cut.bin";
+        spit(cut, d);
+        check(rejects(cut, id), "big: a file cut in half is refused");
+        for (size_t at : {size_t(40u << 20), d.size() - 100}) {   // a flipped byte in a later block: the payload hash catches it
+            std::vector<char> e = slurp(bp);
+            e[at] ^= 0x5a;
+            const fs::path bad = dir / "big-bad.bin";
+            spit(bad, e);
+            check(rejects(bad, id), "big: a flipped byte in a later block is refused");
+        }
     }
     // writing twice produces the same bytes (deterministic format)
     {

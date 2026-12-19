@@ -163,6 +163,11 @@ struct SpillCost {
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
     bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    /// STRATA_SPILL_READ_GAIN: the read side of the same rule.  An entry gives `gain` tokens more than the best start RAM has;
+    /// reading its `bytes` back must cost less than re-reading those tokens (a 30-token request once read a 131K conversation,
+    /// 1.9 s, to use 13 of its tokens).  The image is read whole, so its cost is all of its bytes, not the gain's share.
+    double read_ms(uint64_t bytes) const { return (double) bytes / read_bytes_per_ms; }
+    bool read_worth(int64_t gain, uint64_t bytes) const { return gain > 0 && reread_ms(gain) > kMargin * read_ms(bytes); }
 };
 
 /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the
@@ -451,11 +456,13 @@ public:
         std::vector<double> ms(e.parts, 0.0);
         std::vector<std::string> errs(e.parts);
         std::vector<char> oks(e.parts, 0);
+        std::vector<SessionReadTiming> split(e.parts);
         const auto t_all = std::chrono::steady_clock::now();
         auto read_part = [&](size_t k) {
             const auto t0 = std::chrono::steady_clock::now();
             oks[k] = session_file_read(ns_.file_for(serial, k).string(), id, parts[k], got[k], errs[k], k ? stage_limits : limits) ? 1 : 0;
             ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            split[k] = session_last_read_timing();   // (this thread's: read_part may run on its own thread)
         };
         if (rpar && e.parts > 1) {
             std::vector<std::thread> th;
@@ -473,9 +480,10 @@ public:
         if (rtrace) {
             std::string each;
             for (size_t k = 0; k < e.parts; ++k) {
-                char b[96];
-                std::snprintf(b, sizeof b, " part %zu: %zu MiB in %.1f ms (%.2f GB/s)%s;", k, got[k] >> 20, ms[k],
-                              ms[k] > 0 ? (double) got[k] / ms[k] / 1e6 : 0.0, oks[k] ? "" : " FAILED");
+                char b[224];
+                std::snprintf(b, sizeof b, " part %zu: %zu MiB in %.1f ms (%.2f GB/s; disk %.1f, copy %.1f, hash %.1f, alloc %.1f)%s;", k,
+                              got[k] >> 20, ms[k], ms[k] > 0 ? (double) got[k] / ms[k] / 1e6 : 0.0, split[k].disk_ms,
+                              split[k].copy_ms, split[k].hash_ms, split[k].alloc_ms, oks[k] ? "" : " FAILED");
                 each += b;
             }
             std::fprintf(stderr, "strata spilltrace: read serial %llu, %zu parts%s in %.1f ms:%s\n", (unsigned long long) serial,

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
@@ -421,7 +422,10 @@ int main() {
             ConversationCheckpoint c;
             c.ids = {ids[0]};
             s.checkpoints.push_back(c);
+            s.layer_hi = 20;
             SavedConversation stage = s;
+            stage.layer_lo = 20;
+            stage.layer_hi = 40;
             stage.live.gdn.assign(1 << 16, (uint8_t) (fill + 1));
             s.stage_images.push_back(stage);
             return s;
@@ -484,6 +488,177 @@ int main() {
             check(sp.open(kroot, 64 << 20, err, nullptr, &other, &adopted) && adopted == 0 && !fs::exists(pdir / "conv-1.s1.session"),
                   "other settings: none adopted, their stage files went");
             sp.close();
+        }
+        {
+            const fs::path test = root / "replace";
+            ConversationSpill sp;
+            const auto one = split_img({1, 2, 3}, 5);
+            auto two = split_img({1, 2, 3, 4}, 7);
+            two.stage_images[0].live.gdn.resize(16 << 20, 7);   // exercise the first full-block write fault
+            uint64_t serial = 0;
+            check(sp.open(test, 64 << 20, err, nullptr, &id) && sp.put(one, id, err, &serial), "replacement fixture");
+            const auto dir = sp.dir();
+            const auto bytes = sp.bytes();
+            check(bytes == fs::file_size(dir / "conv-1.meta") + fs::file_size(dir / "conv-1.session") +
+                           fs::file_size(dir / "conv-1.s1.session"), "the budget includes the split index");
+            for (const char* fail : {"write", "rename"}) {
+                SessionWriteOptions opts;
+                int step = 0;
+                opts.fault = [&](const char* what) {
+                    if (std::strcmp(what, fail) != 0) return 0;
+                    return ++step == (fail[0] == 'w' ? 2 : 3) ? ENOSPC : 0;
+                };
+                check(!sp.put(two, id, err, nullptr, opts) && sp.find(serial) && sp.size() == 1 &&
+                      sp.bytes() == bytes && sp.budget().reserved == 0, "full disk at stage 2 or index: old entry stays");
+                size_t files = 0;
+                for (const auto& f : fs::directory_iterator(dir)) if (f.path().filename() != ".lock") ++files;
+                check(files == 3, "the failed replacement left no session, index or temporary file");
+            }
+            touch(dir / "conv-4.session");
+            touch(dir / "conv-4.s1.session");
+            touch(dir / "conv-1.s17.session");
+            touch(dir / ".conv-4.meta.tmp");
+            sp.close();
+            size_t adopted = 0;
+            check(sp.open(test, bytes, err, nullptr, &id, &adopted) && adopted == 1 &&
+                  !fs::exists(dir / "conv-4.session") && !fs::exists(dir / "conv-4.s1.session") &&
+                  !fs::exists(dir / "conv-1.s17.session") && !fs::exists(dir / ".conv-4.meta.tmp"),
+                  "restart after interruption removes only unlisted parts and temporaries");
+            check(!sp.put(two, id, err) && sp.size() == 1 && sp.budget().reserved == 0, "no space for a second copy");
+            SavedConversation back;
+            check(sp.take_serial(serial, id, {}, back, err) && back.live.ids == one.live.ids &&
+                  back.stage_images[0].live.gdn == one.stage_images[0].live.gdn, "old entry survives all failed replacements");
+            sp.close();
+            check(sp.open(test, bytes - 1, err, nullptr, &id, &adopted) && adopted == 0 && !sp.bytes(),
+                  "even a single adopted group must fit a smaller budget");
+        }
+        {
+            ConversationSpill sp;
+            check(sp.open(root / "bad-layout", 64 << 20, err, nullptr, &id), "stage layout fixture");
+            const auto one = split_img({5, 6}, 4);
+            auto invalid = [&](auto change) {
+                auto img = one;
+                change(img.stage_images[0]);
+                return !sp.put(img, id, err) && !sp.size() && !sp.budget().reserved;
+            };
+            check(invalid([](auto& stage) { ++stage.layer_lo; }), "reject a gap in the layer ranges");
+            check(invalid([](auto& stage) { ++stage.geometry[0]; }), "reject different stage geometry");
+            check(invalid([](auto& stage) { stage.live.ids[0]++; }), "reject different live tokens");
+            check(invalid([](auto& stage) { stage.live.imgs.push_back({0, 3}); }), "reject different image keys");
+            check(invalid([](auto& stage) { stage.cvec = false; }), "reject different steering");
+            check(invalid([](auto& stage) { stage.checkpoints.clear(); }), "reject missing checkpoints");
+            check(invalid([](auto& stage) { stage.checkpoints[0].ids[0]++; }), "reject different checkpoint tokens");
+            check(invalid([](auto& stage) { stage.stage_images.emplace_back(); }), "reject nested stage parts");
+            auto many = one;
+            many.stage_images.resize(64);
+            check(!sp.put(many, id, err), "cap the number of stages before writing");
+            uint64_t serial;
+            check(sp.put(one, id, err, &serial), "group memory fixture");
+            SessionReadLimits first;
+            first.admit = [&](uint64_t bytes, std::string&) { return bytes < session_read_peak_bytes(sp.entry(0).bytes); };
+            SavedConversation out;
+            out.live.ids = {-1};
+            check(!sp.take_serial(serial, id, first, out, err) && out.live.ids[0] == -1 && sp.find(serial),
+                  "insufficient RAM for the group leaves the destination and file intact");
+            std::vector<SessionReadLimits> later(1);
+            later[0].layer_range = {{19, 40}};
+            check(!sp.take_serial(serial, id, {}, out, err, &later) && out.live.ids[0] == -1,
+                  "runtime layer range checked on the second stage");
+            later[0] = {};
+            later[0].max_file_bytes = 32;
+            check(sp.put(one, id, err, &serial) && !sp.take_serial(serial, id, {}, out, err, &later) &&
+                  out.live.ids[0] == -1, "runtime file limit checked on the second stage");
+            later[0] = {};
+            later[0].max_kv_layers = 0;
+            auto draft = one;
+            draft.stage_images[0].kv.emplace_back();
+            check(sp.put(draft, id, err, &serial) && !sp.take_serial(serial, id, {}, out, err, &later) &&
+                  out.live.ids[0] == -1, "runtime draft limit checked on the second stage");
+#ifdef STRATA_WITH_LOOP
+            check(invalid([](auto& stage) { stage.loop_key = 13; }), "reject mixed loop keys");
+            auto loop = one;
+            loop.loop_key = loop.stage_images[0].loop_key = 19;
+            check(sp.put(loop, id, err, &serial), "write a looped split");
+            sp.close();
+            check(sp.open(root / "bad-layout", 64 << 20, err, nullptr, &id) &&
+                  sp.best(std::vector<int32_t>{5, 6, 7}, {}, true, 0).tokens == 0 &&
+                  sp.best(std::vector<int32_t>{5, 6, 7}, {}, true, 19).tokens == 2 &&
+                  sp.take_serial(serial, id, {}, out, err) && out.loop_key == 19 && out.stage_images[0].loop_key == 19,
+                  "split loop key survives a restart and gates matches");
+#endif
+        }
+        {
+            ConversationSpill sp;
+            const auto test = root / "damage";
+            const auto a = split_img({11, 12, 13}, 3);
+            const auto b = split_img({21, 22, 23}, 4);
+            auto start = [&] { return sp.open(test, 64 << 20, err, nullptr, &id); };
+            check(start() && sp.put(a, id, err) && sp.put(b, id, err), "mixed part fixture");
+            const auto dir = sp.dir();
+            const auto src = dir / "conv-1.s1.session";
+            const auto dst = dir / "conv-2.s1.session";
+            sp.close();
+            fs::copy_file(src, dst, fs::copy_options::overwrite_existing);
+            SavedConversation out;
+            out.live.ids = {-1};
+            check(start() && sp.size() == 2 && !sp.take_serial(2, id, {}, out, err) && out.live.ids[0] == -1 &&
+                  sp.size() == 1 && !fs::exists(dst), "reject a valid same-size session borrowed from another group");
+            check(sp.take_serial(1, id, {}, out, err) && out.live.ids == a.live.ids, "the intact group still reads");
+            uint64_t serial;
+            check(sp.put(b, id, err, &serial), "truncated stage fixture");
+            const auto base = sp.find(serial)->file;
+            sp.close();
+            fs::resize_file(dir / ("conv-" + std::to_string(serial) + ".s1.session"), 128);
+            check(start() && sp.size() == 1 && !fs::exists(base), "reject truncated stage at adoption");
+            check(sp.put(b, id, err, &serial), "damaged index fixture");
+            const auto index = fs::path(sp.find(serial)->file).replace_extension(".meta");
+            sp.close();
+            std::string data;
+            check(session_index_read(index.string(), 4096, data) && data.substr(0, 4) == "SPM3", "split tag is distinct");
+            data[data.size() - 9] ^= 1;
+            check(session_index_write(index.string(), data, err) && start() && sp.size() == 1 && !fs::exists(index),
+                  "reject index corruption before matching");
+            check(sp.put(b, id, err, &serial), "invalid count fixture");
+            const auto meta = fs::path(sp.find(serial)->file).replace_extension(".meta");
+            sp.close();
+            check(session_index_read(meta.string(), 4096, data), "index loaded for count mutation");
+            const uint32_t count = UINT32_MAX;
+            std::memcpy(data.data() + 4, &count, sizeof count);
+            const uint64_t binding = session_hash64(data.data(), data.size() - 8, serial);
+            std::memcpy(data.data() + data.size() - 8, &binding, 8);
+            check(session_index_write(meta.string(), data, err) && start() && sp.size() == 1 && !fs::exists(meta),
+                  "reject extreme part count even with valid checksum");
+        }
+        {
+            const auto test = root / "legacy";
+            ConversationSpill sp;
+            const auto single = [&](uint64_t loop) {
+                SavedConversation s;
+                s.live.ids = {42};
+#ifdef STRATA_WITH_LOOP
+                s.loop_key = loop;
+#endif
+                uint64_t serial = 0;
+                if (!sp.open(test, 64 << 20, err, nullptr, &id) || !sp.put(s, id, err, &serial)) return false;
+                const auto e = *sp.find(serial);
+                std::string data, expected = loop ? "SPM2" : "SPM1";
+                auto append = [&](const auto& v) { expected.append((const char*) &v, sizeof v); };
+                append(id.model); append(id.config); append(uint8_t(1));
+                if (loop) append(loop);
+                append(e.bytes); append(uint64_t(1)); append(int32_t(42)); append(uint64_t(0)); append(uint64_t(0));
+                if (!session_index_read(fs::path(e.file).replace_extension(".meta").string(), 4096, data) ||
+                    data != expected) return false;
+                sp.close();
+                SavedConversation out;
+                if (!sp.open(test, 64 << 20, err, nullptr, &id) || !sp.take_serial(serial, id, {}, out, err) ||
+                    out.live.ids != s.live.ids || !out.stage_images.empty()) return false;
+                sp.close();
+                return true;
+            };
+            check(single(0), "single-stage SPM1 bytes and adoption unchanged");
+#ifdef STRATA_WITH_LOOP
+            check(single(37), "single-stage SPM2 bytes and adoption unchanged");
+#endif
         }
     }
     fs::remove_all(root, ec);

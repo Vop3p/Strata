@@ -14,7 +14,7 @@
 // the reservation counts until the write ends (temporary files included).
 //
 // A layer split's conversation is one file per stage (`conv-N.session`, then `conv-N.s1.session` ...); its index file (persistent
-// folder) counts them.
+// folder) binds the ordered layer ranges and sizes to this particular write. The index is published last.
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <random>
+#include <set>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -277,8 +278,11 @@ public:
     struct Entry {
         uint64_t serial = 0;
         std::filesystem::path file;                      // the first stage's
-        size_t parts = 1;                                // files: one per layer-split stage
-        uint64_t bytes = 0;
+        struct Part { int64_t lo, hi; uint64_t bytes; };
+        std::vector<Part> layout;                        // empty on the original single-stage path
+        uint64_t binding = 0, bytes = 0, index_bytes = 0;
+        size_t parts() const { return layout.empty() ? 1 : layout.size(); }
+        uint64_t charge() const { return bytes + index_bytes; }
         bool cvec = false;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
@@ -324,60 +328,112 @@ public:
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
-    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& options = {}) {
+        if (image.stage_images.size() >= kMaxStages) { error = "too many spill stages"; return false; }
+        Entry e;
+        e.cvec = image.cvec;
+#ifdef STRATA_WITH_LOOP
+        e.loop_key = image.loop_key;
+#endif
+        e.live = stub(image.live);
+        for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         const size_t parts = 1 + image.stage_images.size();
-        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(parts) << 20);   // the payload and the files' own tables
-        uint64_t serial = 0;
-        std::filesystem::path f;
+        auto part = [&](size_t k) -> const SavedConversation& { return k ? image.stage_images[k - 1] : image; };
+        for (size_t k = 0; k < parts; ++k) {
+            const auto& a = part(k);
+            uint64_t bytes = 0;
+            if (!session_file_size(a, bytes, error)) return false;
+            if (bytes > UINT64_MAX - e.bytes) { error = "spill entry too large"; return false; }
+            e.bytes += bytes;
+            if (parts == 1) continue;
+            if (a.layer_lo != (k ? e.layout.back().hi : 0) || a.layer_hi <= a.layer_lo ||
+                (k && (!a.stage_images.empty() || a.geometry != image.geometry || !matches(e, a)))) {
+                error = "inconsistent spill stages";
+                return false;
+            }
+            e.layout.push_back({a.layer_lo, a.layer_hi, bytes});
+        }
+        bool keep;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
+            if (next_serial_ == UINT64_MAX) { error = "spill serial exhausted"; return false; }
+            e.serial = next_serial_++;
+            e.file = ns_.file_for(e.serial);
+            keep = ns_.persistent();
+        }
+        std::string index;
+        if (keep || parts > 1) {
+            index = encode_index(e, id);
+            if (index.size() > kMaxIndex) { error = "spill index too large"; return false; }
+            if (keep) e.index_bytes = index.size();
+        }
+        // Each stage is renamed in place. Allow the existing MiB per file for temporary direct-I/O padding.
+        const uint64_t margin = uint64_t(parts) << 20;
+        if (e.bytes > UINT64_MAX - e.index_bytes - margin) { error = "spill entry too large"; return false; }
+        uint64_t need = e.charge() + margin;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            // Never trade the last complete copy for an in-progress replacement, even under pressure.
+            uint64_t protected_bytes = budget_.reserved;
+            if (keep) for (const auto& old : entries_)
+                if (superseded_by(old, image)) protected_bytes += old.charge();
+            // The old entry already occupies space. For its replacement reserve the exact new bytes
+            // plus one direct-I/O alignment block (only one stage at a time writes its last block).
+            if (protected_bytes != budget_.reserved) need = e.charge() + 4096;
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+            if (protected_bytes > budget_.cap - need) { error = "no room for a complete replacement"; return false; }
             while (!budget_.reserve(need)) {
-                if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
-                for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                size_t victim = SIZE_MAX;
+                for (size_t i = 0; i < entries_.size(); ++i) {
+                    if (superseded_by(entries_[i], image)) {
+                        if (keep) continue;
+                        victim = i;
+                        break;
+                    }
+                    if (victim == SIZE_MAX || entries_[i].used < entries_[victim].used) victim = i;
+                }
+                if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
+                drop_locked(victim);
             }
-            serial = next_serial_++;
-            f = ns_.file_for(serial);
         }
-        Entry e;
-        e.serial = serial; e.file = f; e.parts = parts;
         bool ok = true;
-        uint64_t written = 0;
-        for (size_t k = 0; ok && k < parts; ++k) {   // (session_file_write writes the image it is given, not its stage images)
-            size_t n = 0;
-            ok = session_file_write(ns_.file_for(serial, k).string(), k ? image.stage_images[k - 1] : image, id, n, error);
-            written += n;
-        }
-        if (!ok) {
+        try {
+            for (size_t k = 0; ok && k < parts; ++k) {
+                size_t written = 0;
+                ok = session_file_write(ns_.file_for(e.serial, k).string(), part(k), part_id(e, id, k), written, error, options);
+                if (ok && written != (parts > 1 ? e.layout[k].bytes : e.bytes)) {
+                    error = "spill size changed during capture";
+                    ok = false;
+                }
+            }
+            if (ok && keep) ok = session_index_write(meta_path(e.file).string(), index, error, options);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            budget_.finish(need, 0);
             remove_files(e);
-        } else {
-            e.bytes = written; e.cvec = image.cvec;
-#ifdef STRATA_WITH_LOOP
-            e.loop_key = image.loop_key;
-#endif
-            e.live = stub(image.live);
-            for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+            throw;
         }
         std::lock_guard<std::mutex> lk(mu_);
-        budget_.finish(need, ok ? written : 0);
-        if (ok && ns_.persistent() && !meta_write(f, e, id)) {
+        if (!ok) {
+            budget_.finish(need, 0);
             remove_files(e);
-            budget_.drop(written);
-            error = "the entry's index file could not be written";
             return false;
         }
-        if (!ok) return false;
         e.used = ++tick_;
-        // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
-        for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
-        entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
+        const uint64_t serial = e.serial;
+        try {
+            entries_.push_back(std::move(e));
+        } catch (...) {
+            budget_.finish(need, 0);
+            remove_files(e);
+            throw;
+        }
+        budget_.finish(need, entries_.back().charge());
         if (serial_out) *serial_out = serial;
+        for (size_t i = entries_.size() - 1; i-- > 0;)
+            if (superseded_by(entries_[i], image)) drop_locked(i);
         return true;
     }
 
@@ -409,44 +465,59 @@ public:
         return m;
     }
 
-    /// Reads entry `serial` back into `out` (the identity checked; the first stage's file bounded by `limits`, a later stage's by
-    /// its RAM preflight only - the caller validates every stage image against its runtime) and removes the entry.  False: `out` is
-    /// unchanged and the entry is gone (or was not there).  The files are read outside the lock: the entry leaves the list first.
+    /// All stages are read into a private image before publication. Serving passes one set of runtime limits
+    /// per additional stage. The default unbounded limits are also used by the CPU-only round-trip tests.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error) {
+                     std::string& error, const std::vector<SessionReadLimits>* later = nullptr) {
         Entry e;
+        bool keep;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
-            e.serial = serial; e.file = entries_[i].file; e.parts = entries_[i].parts;
-            if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
+            keep = ns_.persistent();
+            if (keep) {
+                e = entries_[i];
                 entries_[i].used = ++tick_;
                 std::error_code ec;
                 std::filesystem::last_write_time(meta_path(e.file), std::filesystem::file_time_type::clock::now(), ec);
             } else {
-                budget_.drop(entries_[i].bytes);
+                e = std::move(entries_[i]);
+                budget_.drop(e.charge());
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             }
         }
-        const bool keep = persistent_now();
-        SessionReadLimits stage_limits;
-        stage_limits.admit = limits.admit;
+        if (later && later->size() != e.parts() - 1) {
+            error = "wrong number of spill stages";
+            if (!keep) remove_files(e);
+            return false;
+        }
         SavedConversation image;
         bool ok = true;
-        for (size_t k = 0; k < e.parts; ++k) {
+        // A refusal of the whole group's peak is transient. Keep a persistent entry for a later request.
+        if (e.parts() > 1 && limits.admit && !limits.admit(session_read_peak_bytes(e.bytes), error)) {
+            if (!keep) remove_files(e);
+            return false;
+        }
+        const SessionReadLimits unbounded;
+        for (size_t k = 0; k < e.parts(); ++k) {
             SavedConversation part;
             size_t read = 0;
-            ok = session_file_read(ns_.file_for(serial, k).string(), id, part, read, error, k ? stage_limits : limits);
+            const auto& bound = k == 0 ? limits : (later ? (*later)[k - 1] : unbounded);
+            ok = session_file_read(ns_.file_for(serial, k).string(), part_id(e, id, k), part, read, error, bound);
             if (!ok) break;
+            if (!matches(e, part) || (k && part.geometry != image.geometry) ||
+                (e.parts() > 1 && (read != e.layout[k].bytes || part.layer_lo != e.layout[k].lo ||
+                                   part.layer_hi != e.layout[k].hi))) {
+                error = "session does not match the spill index";
+                ok = false;
+                break;
+            }
             if (k == 0) image = std::move(part);
             else image.stage_images.push_back(std::move(part));
         }
-        if (!keep) {
-            remove_files(e);
-        } else if (!ok) {
-            drop_serial(serial);   // (a file that does not read back is not tried again)
-        }
+        if (!keep) remove_files(e);
+        else if (!ok) drop_serial(serial);
         if (ok) out = std::move(image);
         return ok;
     }
@@ -512,7 +583,6 @@ private:
             if (entries_[i].serial == serial) return i;
         return SIZE_MAX;
     }
-    bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
     size_t lru_locked() const {
         size_t b = 0;
@@ -543,46 +613,57 @@ private:
     template <class T> static void put_pod(std::string& b, const T& v) { b.append((const char*) &v, sizeof v); }
     static void put_ckpt(std::string& b, const ConversationCheckpoint& c) {
         put_pod(b, (uint64_t) c.ids.size());
-        b.append((const char*) c.ids.data(), c.ids.size() * sizeof(int32_t));
+        if (!c.ids.empty()) b.append((const char*) c.ids.data(), c.ids.size() * sizeof(int32_t));
         put_pod(b, (uint64_t) c.imgs.size());
         for (const auto& k : c.imgs) { put_pod(b, k.start); put_pod(b, k.hash); }
     }
-    static bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id) {
+    static constexpr size_t kMaxStages = 64, kMaxIndex = size_t(1) << 28;
+    static bool matches(const Entry& e, const SavedConversation& image) {
 #ifdef STRATA_WITH_LOOP
-        std::string b = e.loop_key != 0 ? "SPM2" : "SPM1";
-#else
-        std::string b = "SPM1";
+        if (e.loop_key != image.loop_key) return false;
 #endif
-        if (e.parts > 1) {
-            b = "SPM3";   // SPM2 already stores the loop identity of a single stage
-            put_pod(b, (uint32_t) e.parts);
+        if (e.cvec != image.cvec || e.live.ids != image.live.ids || e.live.imgs != image.live.imgs ||
+            e.checkpoints.size() != image.checkpoints.size()) return false;
+        for (size_t j = 0; j < e.checkpoints.size(); ++j)
+            if (e.checkpoints[j].ids != image.checkpoints[j].ids || e.checkpoints[j].imgs != image.checkpoints[j].imgs)
+                return false;
+        return true;
+    }
+    // A valid session from a different group or stage must fail even when its length and prompt match.
+    static SessionFileIdentity part_id(const Entry& e, SessionFileIdentity id, size_t k) {
+        if (!e.layout.empty()) {
+            SessionIdentityBuilder b(id.config);
+            b.u64("SPM3", e.binding);
+            b.u64("stage", k);
+            id.config = b.digest();
+        }
+        return id;
+    }
+    static std::string encode_index(Entry& e, const SessionFileIdentity& id) {
+        const bool split = !e.layout.empty();
+        uint64_t loop = 0;
+#ifdef STRATA_WITH_LOOP
+        loop = e.loop_key;
+#endif
+        std::string b = split ? "SPM3" : loop ? "SPM2" : "SPM1";
+        if (split) {
+            std::random_device rd;
+            put_pod(b, (uint32_t) e.parts());
+            put_pod(b, (uint64_t(rd()) << 32) | uint64_t(rd()));
+            for (const auto& p : e.layout) { put_pod(b, p.lo); put_pod(b, p.hi); put_pod(b, p.bytes); }
         }
         put_pod(b, id.model); put_pod(b, id.config);
-#ifdef STRATA_WITH_LOOP
         put_pod(b, (uint8_t) e.cvec);
-        if (e.parts > 1 || e.loop_key != 0) put_pod(b, e.loop_key);
+        if (split || loop) put_pod(b, loop);
         put_pod(b, e.bytes);
-#else
-        put_pod(b, (uint8_t) e.cvec);
-        if (e.parts > 1) put_pod(b, uint64_t(0));
-        put_pod(b, e.bytes);
-#endif
         put_ckpt(b, e.live);
         put_pod(b, (uint64_t) e.checkpoints.size());
         for (const auto& c : e.checkpoints) put_ckpt(b, c);
-        const std::filesystem::path m = meta_path(f);
-        std::filesystem::path t = m;
-        t += ".tmp";
-        {
-            std::FILE* fp = std::fopen(t.string().c_str(), "wb");
-            if (!fp) return false;
-            const bool ok = std::fwrite(b.data(), 1, b.size(), fp) == b.size();
-            if (std::fclose(fp) != 0 || !ok) { std::error_code ec; std::filesystem::remove(t, ec); return false; }
+        if (split) {
+            e.binding = session_hash64(b.data(), b.size(), e.serial);
+            put_pod(b, e.binding);
         }
-        std::error_code ec;
-        std::filesystem::rename(t, m, ec);
-        if (ec) { std::filesystem::remove(t, ec); return false; }
-        return true;
+        return b;
     }
     struct Rd {
         const std::string& b; size_t at = 0; bool bad = false;
@@ -590,18 +671,61 @@ private:
     };
     static bool get_ckpt(Rd& r, ConversationCheckpoint& c, uint64_t file_bytes) {
         const uint64_t n = r.pod<uint64_t>();
-        if (r.bad || n > file_bytes || r.at + n * sizeof(int32_t) > r.b.size()) return false;
+        if (r.bad || n > file_bytes || n > (r.b.size() - r.at) / sizeof(int32_t)) return false;
         c.ids.resize((size_t) n);
-        std::memcpy(c.ids.data(), r.b.data() + r.at, (size_t) n * sizeof(int32_t));
+        if (n) std::memcpy(c.ids.data(), r.b.data() + r.at, (size_t) n * sizeof(int32_t));
         r.at += (size_t) n * sizeof(int32_t);
         const uint64_t m = r.pod<uint64_t>();
-        if (r.bad || m > r.b.size()) return false;
+        if (r.bad || m > (r.b.size() - r.at) / 16) return false;
         for (uint64_t i = 0; i < m; ++i) { ConversationImageKey k; k.start = r.pod<int64_t>(); k.hash = r.pod<uint64_t>(); c.imgs.push_back(k); }
         return !r.bad;
     }
-    /// Lists the entries a previous run left in the stable folder (mu_ held): a session file whose index file reads back, whose size
-    /// is the one written and whose identity is `id` is adopted, oldest use (the index file's time) first; everything else in the
-    /// folder - another identity, a half-written or orphaned file - is deleted.
+    static bool decode_index(const std::string& b, Entry& e, const SessionFileIdentity& id, uint64_t cap) {
+        if (b.size() < 4 || b.size() > cap) return false;
+        const bool split = b.compare(0, 4, "SPM3") == 0, loop = b.compare(0, 4, "SPM2") == 0;
+        if (!split && !loop && b.compare(0, 4, "SPM1") != 0) return false;
+        Rd r{b, 4};
+        e.index_bytes = b.size();
+        uint64_t total = 0;
+        if (split) {
+            if (b.size() < 16) return false;
+            std::memcpy(&e.binding, b.data() + b.size() - 8, 8);
+            if (e.binding != session_hash64(b.data(), b.size() - 8, e.serial)) return false;
+            const auto count = r.pod<uint32_t>();
+            if (count < 2 || count > kMaxStages) return false;
+            (void) r.pod<uint64_t>();   // nonce in the binding
+            for (uint32_t k = 0; k < count; ++k) {
+                const auto lo = r.pod<int64_t>(), hi = r.pod<int64_t>();
+                const auto n = r.pod<uint64_t>();
+                if (r.bad || lo != (k ? e.layout.back().hi : 0) || hi <= lo || !n || n > cap - total) return false;
+                total += n;
+                e.layout.push_back({lo, hi, n});
+            }
+        }
+        if (r.pod<uint64_t>() != id.model || r.pod<uint64_t>() != id.config) return false;
+        const auto cvec = r.pod<uint8_t>();
+        if (cvec > 1) return false;
+        e.cvec = cvec != 0;
+        const auto key = (loop || split) ? r.pod<uint64_t>() : 0;
+#ifdef STRATA_WITH_LOOP
+        e.loop_key = key;
+#else
+        if (loop || key) return false;
+#endif
+        e.bytes = r.pod<uint64_t>();
+        if (r.bad || !e.bytes || e.bytes > cap - b.size() || (split && e.bytes != total) ||
+            !get_ckpt(r, e.live, e.bytes)) return false;
+        const auto nc = r.pod<uint64_t>();
+        if (r.bad || nc > (b.size() - r.at) / 16) return false;
+        for (uint64_t i = 0; i < nc; ++i) {
+            ConversationCheckpoint c;
+            if (!get_ckpt(r, c, e.bytes)) return false;
+            e.checkpoints.push_back(std::move(c));
+        }
+        return !r.bad && r.at == b.size() - (split ? 8 : 0);
+    }
+    /// Only canonical, complete groups in the locked fingerprint folder are indexed. A crash before publication
+    /// leaves temporary or orphaned stage files. They cannot authorize a read, even beside a valid serial.
     size_t adopt_locked(const SessionFileIdentity& id) {
         namespace fs = std::filesystem;
         struct Found { Entry e; fs::file_time_type t; };
@@ -609,96 +733,62 @@ private:
         std::error_code ec;
         std::vector<fs::path> all;
         for (fs::directory_iterator it(ns_.dir(), ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
-        auto serial_of = [](const fs::path& p, uint64_t& out) {
-            const std::string n = p.stem().string();   // conv-<serial>, or conv-<serial>.s<stage> (a layer split's later stage)
-            if (n.size() < 6 || n.compare(0, 5, "conv-") != 0) return false;
-            out = 0;
-            size_t i = 5;
-            for (; i < n.size() && n[i] != '.'; ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
-            if (i == 5) return false;
-            if (i == n.size()) return true;
-            if (n.size() < i + 3 || n[i + 1] != 's') return false;
-            for (size_t j = i + 2; j < n.size(); ++j) if (n[j] < '0' || n[j] > '9') return false;
-            return true;
-        };
-        std::vector<uint64_t> seen;
+        if (ec) return 0;
+        std::set<fs::path> listed;
         for (const auto& p : all) {
             if (p.extension() != ".meta") continue;
+            const std::string name = p.stem().string();
+            if (name.size() < 6 || name.compare(0, 5, "conv-") != 0) continue;
             uint64_t serial = 0;
-            std::error_code e2;
-            const fs::path sess = fs::path(p).replace_extension(".session");
-            bool good = p.stem().string().find('.') == std::string::npos && serial_of(p, serial) && fs::is_regular_file(sess, e2) &&
-                        fs::is_regular_file(p, e2);
-            Found f;
-            if (good) {
-                std::string b;
-                if (std::FILE* fp = std::fopen(p.string().c_str(), "rb")) {
-                    char buf[65536];
-                    size_t n;
-                    while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) { b.append(buf, n); if (b.size() > (size_t(1) << 28)) break; }
-                    std::fclose(fp);
-                } else good = false;
-                Rd r{b};
-                const bool split = b.compare(0, 4, "SPM3") == 0;
-#ifdef STRATA_WITH_LOOP
-                const bool is_v2 = b.size() >= 4 && b.compare(0, 4, "SPM2") == 0;
-                good = good && (split || is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
-#else
-                good = good && (split || b.compare(0, 4, "SPM1") == 0);
-#endif
-                if (good) {
-                    r.at = 4;
-                    f.e.parts = split ? r.pod<uint32_t>() : 1;
-                    const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
-                    f.e.cvec = r.pod<uint8_t>() != 0;
-#ifdef STRATA_WITH_LOOP
-                    f.e.loop_key = (split || is_v2) ? r.pod<uint64_t>() : 0;
-#else
-                    if (split && r.pod<uint64_t>() != 0) r.bad = true;
-#endif
-                    f.e.bytes = r.pod<uint64_t>();
-                    good = !r.bad && f.e.parts >= (split ? 2u : 1u) && f.e.parts <= 64 && model == id.model && config == id.config;
-                    uint64_t on_disk = 0;   // every stage's file is there and together they are the size written
-                    for (size_t k = 0; good && k < f.e.parts; ++k) {
-                        on_disk += fs::file_size(ns_.file_for(serial, k), e2);
-                        good = !e2;
-                    }
-                    good = good && on_disk == f.e.bytes && get_ckpt(r, f.e.live, f.e.bytes);
-                    const uint64_t nc = good ? r.pod<uint64_t>() : 0;
-                    for (uint64_t i = 0; good && i < nc; ++i) { ConversationCheckpoint c; good = get_ckpt(r, c, f.e.bytes); if (good) f.e.checkpoints.push_back(std::move(c)); }
-                    good = good && !r.bad;
-                }
-                if (good) { f.e.serial = serial; f.e.file = sess; f.t = fs::last_write_time(p, e2); good = !e2; }
+            for (size_t i = 5; i < name.size(); ++i) {
+                const unsigned digit = unsigned(name[i] - '0');
+                if (digit > 9 || serial > (UINT64_MAX - digit) / 10) { serial = 0; break; }
+                serial = serial * 10 + digit;
             }
-            if (good) { seen.push_back(serial); found.push_back(std::move(f)); }
-            else { fs::remove(p, e2); fs::remove(sess, e2); }   // (a later stage's file no index lists goes in the loop below)
+            if (!serial || serial == UINT64_MAX || meta_path(ns_.file_for(serial)) != p) continue;
+            Found f;
+            f.e.serial = serial;
+            f.e.file = ns_.file_for(serial);
+            std::string b;
+            if (!session_index_read(p.string(), (size_t) std::min<uint64_t>(kMaxIndex, budget_.cap), b) ||
+                !decode_index(b, f.e, id, budget_.cap)) continue;
+            f.t = fs::last_write_time(p, ec);
+            if (ec) continue;
+            bool complete = true;
+            for (size_t k = 0; k < f.e.parts(); ++k) {
+                const auto path = ns_.file_for(serial, k);
+                if (!fs::is_regular_file(fs::symlink_status(path, ec)) || ec || fs::hard_link_count(path, ec) != 1 || ec ||
+                    fs::file_size(path, ec) != (f.e.layout.empty() ? f.e.bytes : f.e.layout[k].bytes) || ec) {
+                    complete = false;
+                    break;
+                }
+            }
+            if (!complete) continue;
+            listed.insert(p);
+            for (size_t k = 0; k < f.e.parts(); ++k) listed.insert(ns_.file_for(serial, k));
+            found.push_back(std::move(f));
         }
-        for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
-            if (p.filename() == ".lock") continue;
-            uint64_t serial = 0;
-            const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
-                                std::find(seen.begin(), seen.end(), serial) != seen.end();
-            if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
-        }
+        for (const auto& p : all)
+            if (p.filename() != ".lock" && !listed.count(p)) fs::remove(p, ec);
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
         for (auto& f : found) {
             f.e.used = ++tick_;
             if (f.e.serial >= next_serial_) next_serial_ = f.e.serial + 1;
-            budget_.used += f.e.bytes;
+            while (budget_.used > budget_.cap - f.e.charge()) drop_locked(lru_locked());
+            budget_.used += f.e.charge();
             entries_.push_back(std::move(f.e));
         }
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
         return entries_.size();
     }
     /// an entry's index (first: a removed entry is never adopted again) and files
     void remove_files(const Entry& e) const {
         std::error_code ec;
         std::filesystem::remove(meta_path(e.file), ec);
-        for (size_t k = 0; k < e.parts; ++k) std::filesystem::remove(ns_.file_for(e.serial, k), ec);
+        for (size_t k = 0; k < e.parts(); ++k) std::filesystem::remove(ns_.file_for(e.serial, k), ec);
     }
     void drop_locked(size_t i) {
         remove_files(entries_.at(i));
-        budget_.drop(entries_[i].bytes);
+        budget_.drop(entries_[i].charge());
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
     }
     static ConversationCheckpoint stub(const ConversationCheckpoint& c) {

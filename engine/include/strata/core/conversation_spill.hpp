@@ -389,6 +389,13 @@ public:
         const uint64_t margin = uint64_t(parts) << 20;
         if (e.bytes > UINT64_MAX - e.index_bytes - margin) { error = "spill entry too large"; return false; }
         uint64_t need = e.charge() + margin;
+        if (!keep && parts == 1) {
+            // The original single-stage estimate already allows a MiB for tables. Avoid charging
+            // them twice. Even an unusually large table must fit, including the last aligned write.
+            const uint64_t payload = image.bytes();
+            if (payload > UINT64_MAX - margin) { error = "spill entry too large"; return false; }
+            need = std::max(payload + margin, e.bytes + 4096);
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             // Never trade the last complete copy for an in-progress replacement, even under pressure.

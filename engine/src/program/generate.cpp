@@ -1464,7 +1464,7 @@ struct Options {
     /// start those of the current model and settings are adopted and indexed, the folders of other fingerprints are removed.  No time
     /// limit: an entry goes when the size cap needs room (least recently used first) or when a longer spill of the same conversation
     /// replaces it.  Off by default (a per-process folder, removed at the end).  A layer split's conversations are kept too (one
-    /// file per stage), and QUIT writes the current and every RAM-parked conversation there first.
+    /// file per stage). QUIT also attempts to save completed slots and eligible live and parked conversations.
     bool conversation_spill_persist = false;
     int64_t conversation_spill_mib = -1;
     bool session_save_reclaim = false;
@@ -17849,7 +17849,7 @@ int main(int argc, char** argv) {
         // session file into this process's own folder under the data folder, instead of being dropped; a later request whose
         // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A layer split's
         // conversation is one file per stage.  The file format, its identity and its read limits are the session SAVE / RESTORE's.
-        // --conversation-spill-persist: QUIT writes the current and every RAM-parked conversation there first.
+        // --conversation-spill-persist: QUIT also attempts to save eligible conversations still in memory.
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
@@ -17963,7 +17963,7 @@ int main(int argc, char** argv) {
                 uint64_t serial = 0;
                 const auto t0 = Clock::now();
                 strata::core::SessionWriteOptions opt;
-                opt.min_free_bytes = (uint64_t) std::max<int64_t>(0, o.session_min_free_mib) << 20;
+                if (spill.persistent()) opt.min_free_bytes = (uint64_t) std::max<int64_t>(0, o.session_min_free_mib) << 20;
                 const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, opt);
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 if (ok) {
@@ -17994,7 +17994,9 @@ int main(int argc, char** argv) {
         // evictions wait for the writer, so the memory they free shows up in the reading.
         std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> spill_writer;
         if (spill.enabled()) {
-            spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "background writer"); },
+            spill_writer.emplace([&](const strata::core::SavedConversation& s) {
+                                     return spill_write(s, spill.persistent() ? "background writer" : "evicted from RAM, written in the background");
+                                 },
                                  [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
                 if (spill_ready(v, "evicted from RAM")) spill_writer->push(std::move(v));
@@ -26382,7 +26384,7 @@ int main(int argc, char** argv) {
                     held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec).first);
 #endif
                 });
-                if (held > floor_tokens && held >= best_on_disk().tokens) {
+                if (held > floor_tokens && (!spill.persistent() || held >= best_on_disk().tokens)) {
                     const auto t0 = Clock::now();
                     spill_writer->wait_idle();
                     auto done = spill_writer->take_done();

@@ -69,6 +69,15 @@ int main() {
         const uint64_t cap = uint64_t(5) << 20;   // three entries (about 1 MiB each, 2 MiB reserved per write)
         std::string e;
         size_t cleaned = 0, adopted = 99;
+        {   // With persistence off the existing MiB allowance already includes the single file's tables.
+            const auto one = img({1, 2, 3}, 7);
+            const uint64_t need = one.bytes() + (uint64_t(1) << 20);
+            ConversationSpill s;
+            check(s.open(root, need - 1, e) && !s.put(one, A, e), "transient admission one byte below the original cap");
+            s.close();
+            check(s.open(root, need, e) && s.put(one, A, e) && s.size() == 1 && s.bytes() <= need,
+                  "transient admission at the original cap");
+        }
         {   // run 0: another model leaves an entry
             ConversationSpill s;
             check(s.open(proot, cap, e, &cleaned, &B, &adopted) && s.persistent() && adopted == 0, "persist: a first run on a new root");

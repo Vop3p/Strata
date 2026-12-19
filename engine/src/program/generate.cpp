@@ -20498,7 +20498,28 @@ int main(int argc, char** argv) {
             if (!from_ssd && spill.enabled() && spill.size() > 0) {
                 const auto sp = spill.best(ids, req_imgs, want_cvec);
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
-                if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
+                // STRATA_SPILL_READ_GAIN=1: read it back only when that costs less than re-reading the tokens it adds
+                // (SpillCost::read_worth); otherwise the entry stays on the SSD tier and the prompt is read as without it
+                static const bool read_gain = [] {
+                    const char* v = std::getenv("STRATA_SPILL_READ_GAIN");
+                    const bool on = v != nullptr && v[0] == '1';
+                    if (on) std::fprintf(stderr, "strata serve: STRATA_SPILL_READ_GAIN=1: a conversation is read back from the SSD tier "
+                                                 "only when that costs less than re-reading the tokens it adds\n");
+                    return on;
+                }();
+                const int64_t sp_floor = std::max({resume, slot_tokens, parked.tokens});
+                bool sp_worth = true;
+                if (read_gain && sp_entry && sp.tokens > sp_floor) {
+                    std::lock_guard<std::mutex> lk(spill_cost_mu);
+                    sp_worth = spill_cost.read_worth(sp.tokens - sp_floor, sp_entry->bytes);
+                    if (!sp_worth)
+                        std::fprintf(stderr, "strata serve: conversation cache: not reading %zu tokens back from the SSD tier for "
+                                             "%lld more (re-read ~%.1f ms, read back ~%.1f ms for %llu MiB); it stays there\n",
+                                     sp_entry->live.ids.size(), (long long) (sp.tokens - sp_floor),
+                                     spill_cost.reread_ms(sp.tokens - sp_floor), spill_cost.read_ms(sp_entry->bytes),
+                                     (unsigned long long) (sp_entry->bytes >> 20));
+                }
+                if (sp_entry && sp_worth && sp.tokens > sp_floor && spill_id) {
                     const auto t0 = Clock::now();
                     const size_t sp_tokens = sp_entry->live.ids.size();
                     const uint64_t sp_bytes = sp_entry->bytes;

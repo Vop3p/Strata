@@ -18113,7 +18113,7 @@ int main(int argc, char** argv) {
             if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
-            {
+            if (!spill_at_exit) {
                 std::vector<size_t> gone;
 #ifdef STRATA_WITH_LOOP
                 const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
@@ -18222,7 +18222,16 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
-            if (!conversations.make_room(estimate, held)) {
+            // A shutdown capture goes to disk directly. It needs room in bytes but no RAM slot.
+            // Keep parked prefixes as a fallback until the completed reply has reached disk.
+            const size_t budget = cache_mib_now << 20;
+            if (spill_at_exit && estimate <= budget) {
+                if (conversations.retained_bytes() > budget - estimate) (void) conversations.take_reuse();
+                pools_budget.shrink((size_t) -1);
+                while (conversations.size() && conversations.bytes() > budget - estimate)
+                    spill_at_exit(conversations.take(0));
+            }
+            if (spill_at_exit ? estimate > budget : !conversations.make_room(estimate, held)) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
                 return true;
@@ -18261,7 +18270,13 @@ int main(int argc, char** argv) {
                 // OS at once, or the reading could never show them.
                 bool no_progress = false;
                 std::string cannot_help_note;   // #2253: the refusal line's note when no eviction could have made room
-                if (!fits) {
+                while (!fits && spill_at_exit && conversations.size()) {
+                    spill_at_exit(conversations.take(0));
+                    pools_budget.shrink((size_t) -1);
+                    strata::core::release_free_heap();
+                    fits = admit();
+                }
+                if (!fits && !spill_at_exit) {
                     const strata::core::EvictForRam r = strata::core::evict_for_ram(
                         admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
                         [&]() -> size_t {
@@ -18327,7 +18342,7 @@ int main(int argc, char** argv) {
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
-                pool_topup();   // what the park took (and what moved out) is allocated again, in the background
+                if (!spill_at_exit) pool_topup();   // refill in the background for the next park
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
                     const strata::core::OnDevice on(st->dev);
@@ -22201,7 +22216,7 @@ int main(int argc, char** argv) {
 #endif
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
             if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
-            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
+            if (!spill_at_exit && conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
@@ -33450,14 +33465,10 @@ int main(int argc, char** argv) {
                 spill_writer->push(std::move(image));
                 drain(false);   // release each image on the owning thread before capturing another
             };
-            // All borrow guards are out of scope. Take each of the initial entries exactly once, including
-            // pinned roots, without asking the regular pressure-eviction path to discard them.
+            // All borrow guards are out of scope. Save finished replies first. A shorter parked prompt
+            // with all its checkpoints in the reply need not be written and immediately replaced.
             conversations.unguard();
             const size_t parked = conversations.size();
-            for (size_t i = 0; i < parked; ++i) {
-                auto image = conversations.take(0);
-                spill_at_exit(std::move(image));
-            }
             auto capture = [&](auto save) {
                 const size_t before = saved + skipped + failed + covered;
                 if (Clock::now() < deadline) {
@@ -33479,6 +33490,8 @@ int main(int argc, char** argv) {
                 if (sl.cached && !sl.ids.empty()) capture([&] { park_slot((int) b); return true; });
             }
             if (live_ok && !live.empty()) capture([&] { return park_current(0); });
+            // Each take releases one entry, including pinned roots. The writer never puts one back.
+            while (conversations.size()) spill_at_exit(conversations.take(0));
             spill_at_exit = {};
             std::fprintf(stderr, "strata serve: conversation cache: shutdown pending=%zu parked=%zu saved=%zu skipped=%zu "
                          "failed=%zu covered=%zu bytes=%llu elapsed_ms=%.1f, on SSD %zu entries, %llu bytes "

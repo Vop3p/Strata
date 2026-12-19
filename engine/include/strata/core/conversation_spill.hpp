@@ -326,7 +326,8 @@ public:
 #ifdef STRATA_WITH_LOOP
             if (e.loop_key != image.loop_key) continue;
 #endif
-            if (e.cvec == image.cvec && conversation_covers(e.live, image.live.ids, image.live.imgs)) return true;
+            if (e.cvec == image.cvec && conversation_covers(e.live, image.live.ids, image.live.imgs) &&
+                preserves(e.live, e.checkpoints, image.checkpoints)) return true;
         }
         return false;
     }
@@ -607,7 +608,18 @@ private:
             if (entries_[i].used < entries_[b].used) b = i;
         return b;
     }
-    /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
+    // A slot can extend the parked prompt yet lack its shared root. A sibling can resume at that
+    // exact checkpoint only if we keep a copy of it. Compare picture keys along with the tokens.
+    static bool preserves(const ConversationCheckpoint& live, const std::vector<ConversationCheckpoint>& chain,
+                          const std::vector<ConversationCheckpoint>& previous) {
+        for (const auto& c : previous) {
+            if (c.ids.empty()) continue;
+            auto same = [&](const ConversationCheckpoint& k) { return k.ids == c.ids && k.imgs == c.imgs; };
+            if (!same(live) && std::none_of(chain.begin(), chain.end(), same)) return false;
+        }
+        return true;
+    }
+    /// `e` is a prefix (equal or shorter) of `image` with the same steering and pictures.
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
         const size_t n = e.live.ids.size();
 #ifdef STRATA_WITH_LOOP
@@ -623,7 +635,8 @@ private:
         }
         size_t within = 0;
         for (const auto& m : image.live.imgs) if (m.start < (int64_t) n) ++within;
-        return within == e.live.imgs.size();
+        return within == e.live.imgs.size() &&
+               (!e.index_bytes || preserves(image.live, image.checkpoints, e.checkpoints));
     }
     // The index file beside a persistent entry (`conv-N.meta`): what matching needs, so a restart adopts the entry without reading
     // its session file.  Written after the session file is complete, by a temporary name and a rename.

@@ -433,6 +433,23 @@ int main() {
             return s;
         };
         const SessionFileIdentity id{11, 22}, other{11, 23};
+        {
+            ConversationSpill sp;
+            auto prompt = split_img({1, 2, 3}, 2);
+            auto reply = split_img({1, 2, 3, 4}, 3);
+            check(sp.open(root / "roots", 64 << 20, err, nullptr, &id) && sp.put(reply, id, err) &&
+                  sp.covers(prompt), "a completed reply can save the prompt write at shutdown");
+            ConversationCheckpoint root_check;
+            root_check.ids = {1, 2};
+            root_check.pinned = true;
+            prompt.checkpoints.push_back(root_check);
+            prompt.stage_images.front().checkpoints.push_back(root_check);
+            check(!sp.covers(prompt) && sp.put(prompt, id, err) && sp.size() == 2,
+                  "keep a parked prefix with a pinned checkpoint absent from the reply");
+            check(sp.put(reply, id, err) && sp.size() == 2 &&
+                  sp.best(std::vector<int32_t>{1, 2, 8}, {}, true).tokens == 2,
+                  "replacing a reply preserves a sibling's matching root");
+        }
         const fs::path kroot = root / "split-root";
         std::string err;
         {

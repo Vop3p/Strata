@@ -232,6 +232,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <string>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
@@ -299,8 +300,29 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
 namespace {
 // STRATA_DP_MIN: the tokens from which a prompt segment is read on both GPUs (default 8000; a segment must also
 // split into balanced chunks whose last one has kDpMinLast tokens, see dp_takes)
+// [claude] E1183 STRATA_DP_MIN_LAST=N (opt-in, 512..4224, multiple of 256): the shortest last chunk.  kDpMinLast's reason (only the drafter's GPU
+// writes draft cells) is gone with STRATA_DP_MTP_PEER=1 on a two-card split - the other card builds its chunks' draft K/V and sends them
+// (draft_kv_peer) - so a shorter last chunk lets 4K-8K prompts take DP.  Only honoured with STRATA_DP_MTP_PEER=1; it also lowers
+// STRATA_DP_MIN's floor from 4096 to 2 * N.
+int64_t dp_min_last_env() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_DP_MIN_LAST");
+        const char* p = std::getenv("STRATA_DP_MTP_PEER");
+        if (e == nullptr || p == nullptr || p[0] != '1') return (int64_t) 0;
+        const int64_t n = std::atoll(e);
+        if (n < 512 || n > 4224 || n % 256 != 0) return (int64_t) 0;
+        std::fprintf(stderr, "strata serve: STRATA_DP_MIN_LAST=%lld: a DP read's last chunk may be %lld tokens (not 4224; the other card's "
+                             "chunks build their draft K/V with STRATA_DP_MTP_PEER=1)\n", (long long) n, (long long) n);
+        return n;
+    }();
+    return v;
+}
 int64_t dp_min_tokens() {
-    static const int64_t v = [] { const char* e = std::getenv("STRATA_DP_MIN"); return e ? std::max<int64_t>(4096, std::atoll(e)) : (int64_t) 8000; }();
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_DP_MIN");
+        const int64_t floor = dp_min_last_env() > 0 ? 2 * dp_min_last_env() : (int64_t) 4096;
+        return e ? std::max<int64_t>(floor, std::atoll(e)) : (int64_t) 8000;
+    }();
     return v;
 }
 // the DP plan's chunk for a segment of n tokens (Prefill::run_dp: an even number of balanced chunks, multiples of 256)
@@ -313,7 +335,8 @@ int64_t dp_step_for(int64_t n, int64_t cap) {
 // Only that GPU's chunks reach the drafter (its on_chunk), so after a DP read the draft layer's cells of the other
 // GPU's chunks are not written; the drafts are verified (the tokens are the target's), only their acceptance can
 // change where --mtp-window reaches back past the last chunk.
-constexpr int64_t kDpMinLast = 4224;
+constexpr int64_t kDpMinLastDefault = 4224;
+#define kDpMinLast (dp_min_last_env() > 0 ? dp_min_last_env() : kDpMinLastDefault)
 // a segment the DP plan takes: two or more balanced chunks, the last of at least kDpMinLast tokens (the last chunk is
 // what remains after the full steps: 8441 tokens would plan 4352 + 4089 - refused, the layer pipeline reads it)
 bool dp_takes(int64_t n, int64_t cap) {
@@ -352,6 +375,7 @@ bool under_wddm() {
 // #620 #486: " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
 // How many cache slots a prompt-path loan leaves behind (128 on a card with room; a card too short for that lends against 16, see the cache sizing).
 static int64_t g_lend_keep = 128;
+static int64_t g_auto_cache_reserve_b = -1;   // [claude] E1182b: what the auto cache sizing kept free (reserve + late allocations), for STRATA_MAIN_CACHE_PAD
 
 // May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
 static bool spill_discrete_gpu() {
@@ -9436,6 +9460,7 @@ int main(int argc, char** argv) {
         // Not on a card that could not keep min_slots after it, and not under STRATA_DEFAULTS=026 (the v0.2.6 sizing).
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() || vcal0 >= 0 ? 0 : strata::core::kLateAllocMib);
+        g_auto_cache_reserve_b = reserve + (auto_slots.late_priced ? (strata::core::kLateAllocMib << 20) : 0);
         int64_t slots = auto_slots.slots;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
@@ -9675,6 +9700,38 @@ int main(int argc, char** argv) {
             if (used + b > cap) break;
             used += b;
             sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
+        }
+        // [claude] E1182 STRATA_MAIN_CACHE_PAD=1 (opt-in): E1101's spare-slot rule for the MAIN card.  A layer split's CUDA0 holds every pair of its
+        // layers (5888 = 23 x 256) and the profile is the ceiling, so the prompt path's loan (2.5 GiB at 4K) takes resident experts and the read
+        // waits 189 ms to refill them (E1180/E1181) - beside ~4.3 GiB nobody uses.  Spare slots of the largest profiled size are added after the
+        // pairs (at the cache's END, where the loan starts and where a VRAM shrink gives back first) up to twice the largest chunk's own loan,
+        // within the room the reserve leaves.  The experts' slots do not move: no output bit changes.
+        // STRATA_MAIN_CACHE_PAD=<MiB> (a number > 1) sets the spare bytes instead.
+        if (const char* mp = std::getenv("STRATA_MAIN_CACHE_PAD");
+            mp != nullptr && mp[0] != '0' && !sized_slots.empty() && sized_slots.size() == profile.size() && o.prefill_chunk > 0 && pf_borrow) {
+            const int64_t big = *std::max_element(sized_slots.begin(), sized_slots.end());
+            const int64_t bs = strata::core::ExpertCache::slot_stride(big, slot_guard);
+            const int64_t small = strata::core::ExpertCache::slot_stride(*std::min_element(sized_slots.begin(), sized_slots.end()), slot_guard);
+            const long long mv = std::atoll(mp);
+            int64_t pad_cap = 0, want_slots = 0;
+            const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, true);
+            if (mv > 1) pad_cap = (int64_t) mv * 1048576;
+            else {
+                want_slots = (need + small - 1) / small;
+                want_slots += want_slots / 20 + g_lend_keep;
+                want_slots *= 2;
+                pad_cap = want_slots > (int64_t) sized_slots.size() ? (want_slots - (int64_t) sized_slots.size()) * bs : 0;
+            }
+            // E1182b: the room is what the auto sizing kept free, not only the reserve: without STRATA_VRAM_CALIB the late allocations (the drafter's
+            // bind, cuBLAS / lazily loaded modules, kLateAllocMib) came after the cache and the padded card ended at 202 MiB (LOW)
+            const uint64_t keep_all = std::max<uint64_t>((uint64_t) keep_free, g_auto_cache_reserve_b > 0 ? (uint64_t) g_auto_cache_reserve_b : 0);
+            const uint64_t pad_room = free_b > keep_all ? (uint64_t) free_b - keep_all : 0;
+            int64_t added = 0, n_add = 0;
+            while (added + bs <= pad_cap && used + (uint64_t) bs <= pad_room) { sized_slots.push_back(big); used += (uint64_t) bs; added += bs; ++n_add; }
+            std::fprintf(stderr, "strata generate: STRATA_MAIN_CACHE_PAD: CUDA0 +%lld spare slots (%.0f MiB) after its %zu profiled pairs, for the "
+                                 "prompt path's loan (%s; the largest chunk needs %.0f MiB; %.0f MiB of room was left)\n", (long long) n_add,
+                         added / 1048576.0, profile.size(), mv > 1 ? "MiB asked" : pad_cap > added ? "rule, cut by the room" : "rule",
+                         need / 1048576.0, ((double) pad_room - (double) (used - (uint64_t) added)) / 1048576.0);
         }
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
@@ -21295,6 +21352,35 @@ int main(int argc, char** argv) {
                 for (const auto& [i, slot] : p.lent)
                     srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
+                // [claude] E1186 STRATA_REFILL_VERIFY=1 (diagnostic, slow: reads every resident slot of this card back): after the refill has
+                // landed, every (layer, expert) of this participant's layers that the residency table puts in a slot is compared byte for byte
+                // with its host blob - a slot the loan wrote (prompt buffers, a DP read's foreign session) and the refill did not restore shows here
+                static const bool refill_verify = [] { const char* v = std::getenv("STRATA_REFILL_VERIFY"); return v != nullptr && v[0] == '1'; }();
+                if (refill_verify) {
+                    const auto t_v = Clock::now();
+                    int64_t checked = 0, differ = 0, differ_lent = 0;
+                    std::string first;
+                    std::unordered_set<int32_t> lent_slots;
+                    for (const auto& [i, slot] : p.lent) lent_slots.insert(slot);
+                    for (int64_t l = p.lb; l < p.le; ++l)
+                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                            const int32_t slot = host_res[(size_t) (l * g.n_expert + ex)];
+                            if (slot < 0 || slot >= p.cache->slots()) continue;
+                            const uint8_t* b = srcp->blob_stable(l, ex);
+                            if (b == nullptr) continue;
+                            std::string ve;
+                            ++checked;
+                            if (!p.cache->verify_slot(slot, b, ve, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l))) {
+                                ++differ;
+                                if (lent_slots.count(slot)) ++differ_lent;
+                                if (first.empty()) first = "layer " + std::to_string(l) + " expert " + std::to_string(ex) + " slot " + std::to_string(slot) + ": " + ve;
+                            }
+                        }
+                    std::fprintf(stderr, "strata trace: REFILL_VERIFY CUDA%d layers [%lld, %lld): %lld resident slots checked, %lld differ (%lld of them lent, %zu lent) "
+                                         "in %.0f ms%s%s\n", p.dev, (long long) p.lb, (long long) p.le, (long long) checked, (long long) differ,
+                                 (long long) differ_lent, p.lent.size(), std::chrono::duration<double, std::milli>(Clock::now() - t_v).count(),
+                                 first.empty() ? "" : "; first: ", first.c_str());
+                }
                 p.lent.clear();
                 p.lent_chunk = 0;
                 return true;

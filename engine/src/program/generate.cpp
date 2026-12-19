@@ -26725,11 +26725,23 @@ int main(int argc, char** argv) {
                     try {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-                        pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                        // [claude] E1220: STRATA_SPILL_READ_POOL=1 - the park pools keep their idle, already resident memory for this
+                        // read (the image's K/V buffers come from the segment pool: no first touch of fresh pages, ~0.4 ms per MB) and
+                        // go back only when the RAM check would fail without them, as at a park (above); unset: given back first, as before
+                        static const bool read_pool = [] { const char* v = std::getenv("STRATA_SPILL_READ_POOL"); return v != nullptr && v[0] == '1'; }();
+                        if (!read_pool) pools_budget.shrink((size_t) -1);
+                        limits.admit = [floor, &o, &pools_budget](uint64_t need, std::string& w) {
+                            auto mem = strata::core::sample_host_memory();
+                            auto fits = [&] {
+                                return strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
+                                                                               need, floor);
+                            };
+                            if (fits()) return true;
+                            if (read_pool && pools_budget.idle_bytes() > 0) {
+                                pools_budget.shrink((size_t) -1);
+                                mem = strata::core::sample_host_memory();
+                                if (fits()) return true;
+                            }
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;

@@ -17,6 +17,9 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 // [claude] E1057: STRATA_SPILL_TRACE=1 - one stderr line per session file written: where the time went (temp file, payload =
 // write syscalls + hash/copy, flush, publish).  Read-only timing; the default path is unchanged.
@@ -598,9 +601,31 @@ private:
     uint64_t total_ = 0;
 };
 
+// [claude] E1220: STRATA_SPILL_READ_AHEAD=1 - a reader thread fills the next 16 MiB block while this thread copies and
+// hashes the current one (two blocks, strictly in file order; the bytes and every check are the same).  E1218: of 840 ms
+// for an 856 MiB part the file took 338, all of it serial with the copy, hash and buffer sizing.
+static bool read_ahead_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_SPILL_READ_AHEAD"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 class FileSource {
 public:
-    explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {}
+    explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {
+        if (buf_ && read_ahead_on()) {
+            next_ = aligned_block();
+            if (next_) {
+                try { reader_ = std::thread([this] { reader(); }); ahead_ = true; } catch (...) { next_.reset(); }
+            }
+        }
+    }
+    ~FileSource() {
+        if (!ahead_) return;
+        { std::lock_guard<std::mutex> lk(m_); stop_ = true; }
+        cv_.notify_all();
+        reader_.join();
+    }
+    FileSource(const FileSource&) = delete;
+    FileSource& operator=(const FileSource&) = delete;
     bool ok() const { return buf_ != nullptr; }
     std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
     SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
@@ -625,24 +650,67 @@ public:
     std::optional<Ticker> progress;
     uint64_t expected = 0;
 private:
-    bool fill() {
-        at_ = have_ = 0;
-        while (have_ < kBlock) {
-            const long long r = f_.read_some(buf_.get() + have_, kBlock - have_);
+    // one block from the file into `b`: its length (0 at the end), false on an error (RawFile keeps the message)
+    bool read_block(uint8_t* b, size_t& have) {
+        have = 0;
+        while (have < kBlock) {
+            const long long r = f_.read_some(b + have, kBlock - have);
             if (r < 0) return false;
             if (r == 0) break;
-            have_ += (size_t) r;
-            if (f_.direct() && have_ % kAlign) break;   // short aligned read: end of file
+            have += (size_t) r;
+            if (f_.direct() && have % kAlign) break;   // short aligned read: end of file
+        }
+        return true;
+    }
+    // the reader thread: fills `next_` whenever the consumer has handed it back, until the end, an error or stop
+    void reader() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [&] { return stop_ || !next_full_; });
+                if (stop_) return;
+            }
+            size_t have = 0;
+            const bool ok = read_block(next_.get(), have);   // (the consumer never touches next_ or the file meanwhile)
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                next_have_ = have; next_ok_ = ok; next_full_ = true;
+            }
+            cv_.notify_all();
+            if (!ok || have == 0) return;   // nothing after an error or the end
+        }
+    }
+    bool fill() {
+        at_ = have_ = 0;
+        if (ahead_) {
+            std::unique_lock<std::mutex> lk(m_);
+            cv_.wait(lk, [&] { return next_full_; });
+            // the reader has stopped after an error or the end: that state stays, so a later call answers the same at once
+            // (as the direct read does) instead of waiting for a block that never comes; f_'s error is safe to read
+            if (!next_ok_ || next_have_ == 0) return false;
+            std::swap(buf_, next_);
+            have_ = next_have_;
+            next_full_ = false;
+            lk.unlock();
+            cv_.notify_all();   // the reader fills the block just handed back
+        } else if (!read_block(buf_.get(), have_)) {
+            return false;
         }
         const uint64_t before = total_;
         total_ += have_;
         if (progress && total_ > before) (*progress)(total_, expected);
         return have_ > 0;
     }
-    Aligned buf_;
+    Aligned buf_, next_;
     RawFile& f_;
     size_t at_ = 0, have_ = 0;
     uint64_t total_ = 0;
+    bool ahead_ = false;
+    std::thread reader_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool stop_ = false, next_full_ = false, next_ok_ = true;
+    size_t next_have_ = 0;
 };
 
 // ---- serialization: the same walk counts (f == nullptr) and writes

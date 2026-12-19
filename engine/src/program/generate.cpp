@@ -18584,6 +18584,7 @@ int main(int argc, char** argv) {
                 return true;
             }
         };
+        auto& park_current_body_guarded = park_current;   // [claude] E1212: the request's park_current shadows this one
         // --conversation-spill-persist: the live conversation - the one the next request most likely continues, never parked
         // while it does - written to the SSD tier as it stands (a snapshot held only for the write, then freed; the session
         // itself is not touched), so an idle unload, a stop or a reboot does not lose it.  Once per state: a conversation
@@ -18612,6 +18613,57 @@ int main(int argc, char** argv) {
                 }
                 if (!spill_done.count(key)) spill_done[key] = UINT64_MAX;   // (refused or failed: not tried again in this state)
                 return true;
+            };
+        }
+        // [claude] E1212 STRATA_PARK_IDLE_MS=N (opt-in; 1..600000): no request for N ms - park the live conversation now, as
+        // the next request would if it switches (park_current: the session is only read; the retained K/V goes into the
+        // image as at any park).  The request then skips its park when the live state is the one parked and the image is
+        // still in the cache; a request that CONTINUES the live conversation (from_live, no park) takes the image back out
+        // and retains its K/V, so the park after it copies only what changed (as after a restore).  A switch's park
+        // (E1198: 94-307 ms before the prompt is read) moves into the gap between requests (median 1.1 s, E1205).
+        static const int park_idle_ms = [] {
+            const char* v = std::getenv("STRATA_PARK_IDLE_MS");
+            const int x = v != nullptr ? std::atoi(v) : 0;
+            return x > 0 && x <= 600000 ? x : 0;
+        }();
+        uint64_t idle_park_key = 0, idle_park_serial = 0;
+        auto live_state_key = [&]() -> uint64_t {
+            uint64_t k = 1469598103934665603ull;
+            for (const int32_t t : live) { k ^= (uint32_t) t; k *= 1099511628211ull; }
+            for (const ConvCheckpoint& c : checks) { k ^= (uint64_t) c.ids.size() + 0x9e37u; k *= 1099511628211ull; }
+            return k ^ (uint64_t) live.size() ^ ((uint64_t) live_imgs.size() << 48) ^ ((uint64_t) (cvec_cached ? 1 : 0) << 63);
+        };
+        auto idle_image_valid = [&]() -> bool {
+            return park_idle_ms > 0 && idle_park_serial != 0 && live_ok && !live.empty() && idle_park_key == live_state_key() &&
+                   conversations.index_of(idle_park_serial) != SIZE_MAX;
+        };
+        std::function<void()> park_idle;
+        if (park_idle_ms > 0) {
+            static std::atomic<int> said{1};
+            if (said.fetch_sub(1) > 0)
+                std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS=%d: after %d ms without a request the live conversation is parked; "
+                                     "a request that switches skips its park, one that continues takes the image back as its retained K/V\n",
+                             park_idle_ms, park_idle_ms);
+            park_idle = [&]() {
+                if (!conversations.enabled() || !live_ok || live.empty() || !conversations.wants((int64_t) live.size())) return;
+                const uint64_t key = live_state_key();
+                if (key == idle_park_key) return;   // (this state was parked, or tried, already)
+                idle_park_key = key;
+                idle_park_serial = 0;
+                const size_t n0 = conversations.size();
+                const uint64_t last0 = n0 > 0 ? conversations.serial_at(n0 - 1) : 0;
+                const auto t0 = Clock::now();
+                if (!park_current(0)) {
+                    std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS: the idle park failed (%s); the next request parks as before\n", err.c_str());
+                    err.clear();
+                    return;
+                }
+                const size_t n1 = conversations.size();
+                const uint64_t last1 = n1 > 0 ? conversations.serial_at(n1 - 1) : 0;
+                if (last1 != 0 && last1 != last0) idle_park_serial = last1;
+                std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS: idle park of the live conversation (%zu tokens) in %.1f ms (%s)\n",
+                             live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                             idle_park_serial != 0 ? "held for the next request" : "not kept");
             };
         }
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
@@ -20542,6 +20594,12 @@ int main(int argc, char** argv) {
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             const auto ready = [&] { return !in_lines.empty() || in_eof; };
+            // [claude] E1212 STRATA_PARK_IDLE_MS: the switch's park, done while nothing is asked
+            if (park_idle && !in_cv.wait_for(lk, std::chrono::milliseconds(park_idle_ms), ready)) {
+                lk.unlock();
+                park_idle();
+                lk.lock();
+            }
             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
             // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
             while (spill_persist_one && o.conversation_spill_idle_s > 0 &&
@@ -26962,6 +27020,37 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!swapped_parked) err.clear();
+            }
+            // [claude] E1212 STRATA_PARK_IDLE_MS: the idle park already holds the outgoing conversation as it stands
+            const bool idle_image = idle_image_valid();
+            bool idle_skip = idle_image;   // the first park of this request only
+            auto park_current = [&](size_t held) -> bool {
+                if (idle_skip) {
+                    idle_skip = false;
+                    std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS: park skipped: the idle park holds this conversation "
+                                         "(%zu tokens)\n", live.size());
+                    idle_park_serial = 0;
+                    idle_park_key = 0;
+                    return true;
+                }
+                return park_current_body_guarded(held);
+            };
+            if (idle_image && from_live && !incoming && slot_source < 0 && !borrow) {
+                // the request continues the idle-parked conversation: no park; its image becomes the retained K/V
+                const size_t at = conversations.index_of(idle_park_serial);
+                auto img = conversations.take(at);
+                if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                    std::vector<std::vector<strata::core::ConversationKv>> stage_kv;
+                    for (auto& si : img.stage_images) stage_kv.push_back(std::move(si.kv));
+                    const int64_t n_img = (int64_t) img.live.ids.size();
+                    conversations.retain(std::move(img.kv), n_img, std::move(stage_kv), img.live.ids);
+                }
+                std::fprintf(stderr, "strata serve: STRATA_PARK_IDLE_MS: the request continues the idle-parked conversation: its "
+                                     "image is the retained K/V again (retained %lld tokens, parked=%zu)\n",
+                             (long long) conversations.retained_tokens(), conversations.size());
+                idle_park_serial = 0;
+                idle_park_key = 0;
+                idle_skip = false;
             }
             if (borrow && !keep_branch && park_worth) {
                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor

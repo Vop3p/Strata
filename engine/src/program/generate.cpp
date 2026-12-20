@@ -12589,6 +12589,10 @@ int main(int argc, char** argv) {
             struct RfBatch { cudaEvent_t ev = nullptr; bool issued = false; std::vector<std::pair<int32_t, int32_t>> rows; std::vector<RfCopy> cp; };
             std::vector<RfBatch> rf;
             cudaStream_t rf_stream = nullptr;
+            // [claude] E1262 STRATA_COPY_ARBITER: refill rows whose copies were never issued because the slots were about to be
+            // used again (a new loan, the slot sessions, a cache resize); refilled later, when idle or after the next read,
+            // only into a slot still free then (rf_carry_ok)
+            std::vector<std::pair<int32_t, int32_t>> carry;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -15737,8 +15741,71 @@ int main(int argc, char** argv) {
         // is in flight, no CUDA call reaches a card whose window may wait on this thread (issue #31) and the device tables
         // are not uploaded (a synchronous copy) - so then only `only_dev`'s own batches move, and only while neither of its
         // verifiers has a window in flight; with nothing in flight every card moves and the tables follow
+        // [claude] E1262 STRATA_COPY_ARBITER=1 (opt-in): a software priority for the background refill (E1262a/b: one chunk
+        // on the wire at a time keeps an announced foreground copy's extra wait at ~0.3 ms, where the whole refill queued
+        // on one stream made it wait for all of it).  With it: (1) one expert per refill batch and one batch on the wire;
+        // (2) refill_async_poll(true) - called only right before the slots are used again (a new loan, the slot sessions,
+        // a cache resize) - waits for the batch on the wire and moves the rest to the part's carry instead of copying
+        // experts that would be evicted again at once; (3) STRATA_SLOT_LAZY's release queues its refill here instead of
+        // waiting for it; (4) while no request is waiting, the serve loop issues the next batch every 250 us (next_line),
+        // and a request that comes stops it.  Carry rows go back only into a slot still free (rf_carry_take).
+        static const bool copy_arb = [] { const char* v = std::getenv("STRATA_COPY_ARBITER"); return v != nullptr && v[0] == '1'; }();
+        if (copy_arb)
+            std::fprintf(stderr, "strata serve: STRATA_COPY_ARBITER=1: background refills go one expert at a time, are left (carried) "
+                                 "when the slots are used again, and move while the engine waits for a request\n");
+        // the carry rows that may be refilled now, as one-expert batches: the expert still missing, its slot live and owned by
+        // no expert, not lent, not already queued, not in the slot sessions' region while it holds them.  None while a loan is
+        // out (its slots hold the prompt path's buffers).  A row whose slot another expert took is dropped (that expert stays
+        // on the CPU until a later loan's refill or the adaptive tier); a row in the held region waits.
+        auto rf_carry_take = [&](PfPart& p) -> size_t {
+            if (p.carry.empty() || !p.lent.empty() || p.cache == nullptr) return 0;
+            const int64_t live = p.cache->slots();
+            std::vector<char> owned((size_t) std::max<int64_t>(live, 0), 0);
+            for (int64_t l = p.lb; l < p.le; ++l)
+                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                    const int32_t sl = host_res[(size_t) (l * g.n_expert + ex)];
+                    if (sl >= 0 && sl < live) owned[(size_t) sl] = 1;
+                }
+            for (const PfPart::RfBatch& b : p.rf)
+                for (const auto& r : b.rows)
+                    if (r.second >= 0 && r.second < live) owned[(size_t) r.second] = 1;
+            const int64_t head = slot_lazy && slot_borrowed ? p.keep_head : 0;
+            const strata::core::OnDevice on(p.dev);
+            if (p.rf_stream == nullptr && cudaStreamCreateWithFlags(&p.rf_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return 0;
+            }
+            std::vector<std::pair<int32_t, int32_t>> keep;
+            size_t taken = 0;
+            for (const auto& [i, slot] : p.carry) {
+                if (host_res[(size_t) i] != strata::core::kNotResident) continue;   // back already
+                if (slot < head) { keep.emplace_back(i, slot); continue; }          // the slot sessions hold it
+                if (slot < 0 || slot >= live || owned[(size_t) slot]) continue;      // shrunk away, or taken
+                const int64_t l = i / g.n_expert;
+                const uint8_t* b = srcp->blob_stable(l, i % g.n_expert);
+                uint8_t* dst = p.cache->device_slot(slot);
+                if (b == nullptr || dst == nullptr) continue;
+                PfPart::RfBatch rb;
+                rb.rows.emplace_back(i, slot);
+                rb.cp.push_back({b, dst, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l)});
+                p.rf.push_back(std::move(rb));
+                owned[(size_t) slot] = 1;
+                ++taken;
+            }
+            p.carry.swap(keep);
+            return taken;
+        };
         auto refill_async_poll = [&](bool wait, bool top_up = true, int only_dev = -1) -> int64_t {
             int64_t published = 0;
+            if (wait && copy_arb)   // [claude] E1262: the slots are about to be used again - what is not on the wire is carried
+                for (PfPart& p : pf_parts) {
+                    size_t w = 0;
+                    for (size_t k = 0; k < p.rf.size(); ++k) {
+                        if (p.rf[k].issued) { if (w != k) p.rf[w] = std::move(p.rf[k]); ++w; continue; }
+                        for (const auto& r : p.rf[k].rows) p.carry.push_back(r);
+                    }
+                    p.rf.resize(w);
+                }
             bool any = false;
             bool pl_busy = false;
             if (pipe)
@@ -15770,7 +15837,7 @@ int main(int argc, char** argv) {
                 size_t live = 0;
                 for (PfPart::RfBatch& b : p.rf) {
                     if (b.issued) { ++live; continue; }
-                    if (live >= kRfInflight) break;
+                    if (live >= (copy_arb ? (size_t) 1 : kRfInflight)) break;   // [claude] E1262: one on the wire
                     bool ok = true;
                     for (const PfPart::RfCopy& c : b.cp) {
                         if (cudaMemcpyAsync(c.dst, c.src, c.nb, cudaMemcpyHostToDevice, p.rf_stream) != cudaSuccess) { ok = false; break; }
@@ -15809,6 +15876,7 @@ int main(int argc, char** argv) {
                     any = true;
                 }
                 if (k > 0) p.rf.erase(p.rf.begin(), p.rf.begin() + (std::ptrdiff_t) k);
+                if (copy_arb && !wait && p.rf.empty()) rf_carry_take(p);   // [claude] E1262: the carried rows, when nothing else is queued
                 if (!p.rf.empty() && top_up) { ++rf_topups; rf_top_up(p); }
             }
             (void) cudaGetLastError();   // a not-ready query is not an error
@@ -16673,6 +16741,20 @@ int main(int argc, char** argv) {
                 lk.unlock();
                 park_idle();
                 lk.lock();
+            }
+            // [claude] E1262 STRATA_COPY_ARBITER: while nothing is asked, the background refill moves one expert per 250 us
+            // check (one copy on the wire at a time); a request that comes stops it after at most the copy on the wire
+            if (copy_arb) {
+                auto rf_any = [&] { for (const PfPart& p : pf_parts) if (!p.rf.empty() || (!p.carry.empty() && p.lent.empty())) return true; return false; };
+                while (!ready() && rf_any()) {
+                    lk.unlock();
+                    refill_async_poll(false);
+                    lk.lock();
+                    bool queued = false;
+                    for (const PfPart& p : pf_parts) queued = queued || !p.rf.empty();
+                    if (!queued) break;   // nothing refillable is left (carry rows waiting for their slot stay)
+                    if (in_cv.wait_for(lk, std::chrono::microseconds(250), ready)) break;
+                }
             }
             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
             // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
@@ -17739,6 +17821,7 @@ int main(int argc, char** argv) {
                 for (const auto& [i, slot] : p.lent) lent_now[(size_t) i] = 1;
             const auto& lay = strata::kernels::cpu::expert_layout();
             int64_t filled_n = 0;
+            int64_t arb_queued = 0;   // [claude] E1262: rows left to the background queue
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::ExpertCache& xc = k == 0 ? xcache : stages[k - 1]->cache;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
@@ -17747,6 +17830,16 @@ int main(int argc, char** argv) {
                 std::vector<std::vector<std::pair<float, int32_t>>> want((size_t) (le - lb));   // coldest first (pop the hottest)
                 std::vector<char> built((size_t) (le - lb), 0);
                 std::vector<std::pair<int32_t, int32_t>> filled;
+                // [claude] E1262 STRATA_COPY_ARBITER: the region's refill goes to this cache's background queue (published as
+                // each copy lands) instead of being waited for here; without a prompt-path part for this cache, as before
+                PfPart* arb_p = nullptr;
+                if (copy_arb && k < pf_parts.size() && pf_parts[k].cache == &xc) {
+                    arb_p = &pf_parts[k];
+                    if (arb_p->rf_stream == nullptr && cudaStreamCreateWithFlags(&arb_p->rf_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        arb_p = nullptr;
+                    }
+                }
                 for (int64_t sl = 0; sl < slot_room[k]; ++sl) {
                     const int32_t l = slot_room_layer[k][(size_t) sl];
                     if (l < lb || l >= le) continue;
@@ -17764,6 +17857,14 @@ int main(int argc, char** argv) {
                     w.pop_back();
                     const uint8_t* bl = srcp->blob_stable(l, i % g.n_expert);
                     if (bl == nullptr) continue;
+                    if (arb_p != nullptr) {
+                        PfPart::RfBatch rb;
+                        rb.rows.emplace_back(i, (int32_t) sl);
+                        rb.cp.push_back({bl, xc.device_slot((int32_t) sl), (size_t) lay.blob_bytes(l)});
+                        arb_p->rf.push_back(std::move(rb));
+                        ++arb_queued;
+                        continue;
+                    }
                     if (!refill_queued(xc, (int32_t) sl, bl, e, (int64_t) lay.blob_bytes(l))) return false;
                     filled.emplace_back(i, (int32_t) sl);
                 }
@@ -17774,8 +17875,9 @@ int main(int argc, char** argv) {
             if (res_upload() != cudaSuccess) { e = "STRATA_SLOT_LAZY: residency upload failed"; return false; }
             slot_borrowed = false;
             ++slot_releases;
-            std::fprintf(stderr, "strata batch: STRATA_SLOT_LAZY: slot region back to the expert cache (%lld experts refilled) "
-                                 "in %.1f ms\n", (long long) filled_n,
+            if (arb_queued > 0) refill_async_poll(false);   // [claude] E1262: the first background copy goes now
+            std::fprintf(stderr, "strata batch: STRATA_SLOT_LAZY: slot region back to the expert cache (%lld experts refilled, "
+                                 "%lld queued in the background) in %.1f ms\n", (long long) filled_n, (long long) arb_queued,
                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
             return true;
         };
@@ -21562,7 +21664,7 @@ int main(int argc, char** argv) {
                     order.emplace_back(drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i], k);
                 }
                 std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                constexpr size_t kBatch = 256;
+                const size_t kBatch = copy_arb ? 1 : 256;   // [claude] E1262: one expert per batch under the arbiter
                 PfPart::RfBatch cur;
                 auto flush = [&]() -> bool {
                     if (cur.rows.empty()) return true;
@@ -21586,6 +21688,7 @@ int main(int argc, char** argv) {
                 if (!flush()) return false;
                 p.lent.clear();
                 p.lent_chunk = 0;
+                if (copy_arb) rf_carry_take(p);   // [claude] E1262: rows an earlier refill left, behind this read's own
                 return true;
             };
             auto refill = [&](std::string& e, bool may_async = false) -> bool {

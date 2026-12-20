@@ -1646,6 +1646,8 @@ struct Prefill::Impl {
           *shared = nullptr, *sg = nullptr;
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
     uint16_t *Xs = nullptr, *Hh = nullptr, *sh_h = nullptr;
+    void* fp16_lazy_buf = nullptr;        // [claude] E1236 STRATA_FP16_LAZY: Xs + Hh of its own (T_max rows), only once a layer needs them
+    int64_t fp16_lazy_rows = 0;
     float* Xr = nullptr;   // APR: Hadamard-rotated copy of `mixed` for the MMQ path
     // step 2b (MMQ): the activations quantized per layer, H in FP32 and its group's quantized rows, the identity
     // row map, the group bounds, the group buffers of gathered experts
@@ -1943,6 +1945,7 @@ void Prefill::release() {
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->fr_xq) cudaFree(impl_->fr_xq);
+    if (impl_->fp16_lazy_buf) { cudaFree(impl_->fp16_lazy_buf); impl_->fp16_lazy_buf = nullptr; impl_->fp16_lazy_rows = 0; }
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
@@ -2278,7 +2281,24 @@ const MmqPlan& mmq_plan() {
     return plan;
 }
 // the FP16 buffers (Xs, Hh): the FP16 path's, or pf_wmma's activations and down input
-bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
+// [claude] E1236 STRATA_FP16_LAZY=1 (opt-in): a build without MMQ (STRATA_PF_OWN_ONLY) whose layers all take the int8 expert groups
+// never touches the FP16 expert path's Xs / Hh, yet the loan carries them for a whole chunk (16384 tokens: 640 MiB a card).  Then
+// they are left out of the loan and a layer that does take the FP16 path gets its own pair at that point (cudaMalloc, T_max rows;
+// a failed one ends the read with an error).  The same kernels on the same values: the bits do not change.
+bool fp16_lazy() {
+#if defined(STRATA_PF_OWN_ONLY)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_FP16_LAZY");
+        const bool r = v != nullptr && v[0] == '1';
+        if (r) std::fprintf(stderr, "strata prefill: STRATA_FP16_LAZY=1: the FP16 expert path's buffers are not in the loan (allocated if a layer needs them)\n");
+        return r;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+bool fp16_bufs(const MmqPlan& mp) { return (mp.fallback || pf_wmma()) && !fp16_lazy(); }
 // OWN-I8: does a layer of this layout take the int8 expert groups on this device (the class rule or STRATA_EXPERT_I8=1, and the formats)?  A build without MMQ
 // has no MMQ buffers when no layer takes the fused kernels (mmq_plan().any is false); the int8 groups need one row table of theirs (the identity ids_identity),
 // which carve and bytes_needed then take on their own.
@@ -2889,8 +2909,10 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MmqPlan& mp = mmq_plan();
         const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fz, stream_all_min());   // (the tail below the floor in a fused layout: fp16_rows_rule.hpp)
         m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * N, ok) : nullptr;
+        if (m.Xs == nullptr && m.fp16_lazy_buf != nullptr) m.Xs = (uint16_t*) m.fp16_lazy_buf;   // [claude] E1236: the pair of its own stays
         m.GU = c.take<float>(mb.gu, ok);
         m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * kFF, ok) : nullptr;
+        if (m.Hh == nullptr && m.fp16_lazy_buf != nullptr) m.Hh = (uint16_t*) m.fp16_lazy_buf + (size_t) m.fp16_lazy_rows * K * N;
         m.Dm = c.take<float>(T * K * N, ok);
         m.sgate = c.take<float>(T * kFF, ok); m.sup = c.take<float>(T * kFF, ok); m.sh_h = c.take<uint16_t>(T * kFF, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
@@ -6816,6 +6838,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                             }
                             fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                        }
+                        if (!i8_l && fp16_lazy() && (m.Xs == nullptr || m.fp16_lazy_rows < (int64_t) T) && m.fp16_lazy_rows == 0) {
+                            // [claude] E1236 STRATA_FP16_LAZY: this layer takes the FP16 path - its Xs / Hh of its own, now
+                            const int64_t rows = std::max<int64_t>(m.T_max, (int64_t) T);
+                            void* buf = nullptr;
+                            if (cudaMalloc(&buf, (size_t) rows * K * ((size_t) N + (size_t) kFF) * 2) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                err = "prefill: STRATA_FP16_LAZY: layer " + std::to_string(l) + " takes the FP16 expert path and its buffers could not be allocated";
+                                return false;
+                            }
+                            m.fp16_lazy_buf = buf;
+                            m.fp16_lazy_rows = rows;
+                            m.Xs = (uint16_t*) buf;
+                            m.Hh = (uint16_t*) buf + (size_t) rows * K * N;
+                            std::fprintf(stderr, "strata prefill: STRATA_FP16_LAZY: layer %lld takes the FP16 expert path: %.0f MiB of its own\n",
+                                         (long long) l, (double) rows * K * (N + kFF) * 2 / 1048576.0);
                         }
                         if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
                             if (static bool said = false; !said) {

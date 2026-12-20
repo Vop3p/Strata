@@ -391,7 +391,30 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         std::vector<uint8_t> blob;
         if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
-        const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
+        // STRATA_MTP_TRIM_TAIL=1 (opt-in, E1252/E1253): a pack that ends in its own token_embd / output tables (Qwen4's
+        // native layout: two Q8_0 tables, 1.03 GiB) uploads them, but the drafter reads the main model's embedding
+        // (native_embed / wt_->find) and head (bind: wt.find("output.weight"), the native head) and never these.  When
+        // both sit after every other tensor, the upload stops where they start and they leave the index.
+        uint64_t upload = blob.size();
+        if (const char* v = std::getenv("STRATA_MTP_TRIM_TAIL"); v != nullptr && std::atoi(v) != 0) {
+            uint64_t cut = UINT64_MAX, kept_end = 0;
+            for (const auto& t : tensors_) {
+                if (t.name == "token_embd.weight" || t.name == "output.weight") cut = std::min<uint64_t>(cut, (uint64_t) t.off);
+                else kept_end = std::max<uint64_t>(kept_end, (uint64_t) (t.off + t.bytes));
+            }
+            if (cut != UINT64_MAX && kept_end <= cut && cut <= blob.size()) {
+                tensors_.erase(std::remove_if(tensors_.begin(), tensors_.end(), [](const Tensor& t) {
+                                   return t.name == "token_embd.weight" || t.name == "output.weight"; }),
+                               tensors_.end());
+                std::fprintf(stderr, "strata mtp: STRATA_MTP_TRIM_TAIL=1: the pack's own token_embd / output tables are "
+                                     "not uploaded (%.1f MiB; the drafter reads the main model's)\n",
+                             (double) (blob.size() - cut) / 1048576.0);
+                upload = cut;
+            } else {
+                std::fprintf(stderr, "strata mtp: STRATA_MTP_TRIM_TAIL=1: nothing to trim (no trailing token_embd / output tables)\n");
+            }
+        }
+        const cudaError_t alloc = cudaMalloc((void**) &dense_, (size_t) upload);
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;
             const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
@@ -400,8 +423,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
-        cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-        vram_ += blob.size();
+        cudaMemcpy(dense_, blob.data(), (size_t) upload, cudaMemcpyHostToDevice);
+        vram_ += upload;
         if (q4_ && !make_q4_dense(blob, err)) return false;
     }
     // ---- the 512 routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF)

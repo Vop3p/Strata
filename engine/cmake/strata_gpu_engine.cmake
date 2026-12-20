@@ -619,6 +619,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # [claude] E1262: the copy arbiter's foreground-wait bench (not a ctest: it times both cards)
     add_executable(hip_copy_arbiter_bench tests/hip/copy_arbiter_bench.cpp)
     target_link_libraries(hip_copy_arbiter_bench PRIVATE strata_engine)
+    add_executable(session_composition tests/hip/session_composition.cpp)   # [claude] E1263
+    target_link_libraries(session_composition PRIVATE strata_engine)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/intrinsics.cpp")
       add_executable(hip_intrinsics tests/hip/intrinsics.cpp)
       target_link_libraries(hip_intrinsics PRIVATE strata_hip_runtime)

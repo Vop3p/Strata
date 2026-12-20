@@ -17743,66 +17743,162 @@ int main(int argc, char** argv) {
             return u * 1048576.0f - (float) slot_rank[(size_t) i];
         };
         int64_t slot_borrows = 0, slot_releases = 0;
+        // [claude] E1263 STRATA_SLOT_LAZY_FIT=1 (with STRATA_SLOT_LAZY): the region lends the slot sessions only the cache
+        // slots their sequences can write - a session sized for --kv-resident cells writes the head of each QSA layer's
+        // K/V and pooled rows for a shorter one (a reset stream map claims slots from 0 on) - and grows as they do:
+        // before a slot's prompt is copied or read in it, before windows that could pass the covered cells, and before a
+        // concurrent read (whose windows wait at the limit, as nothing may move under the read).  Unset: the whole region.
+        static const bool slot_fit = [] {
+            const char* v = std::getenv("STRATA_SLOT_LAZY_FIT");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        int64_t slot_cells = 0;                    // the cells the slot sessions may hold while the region is lent
+        std::vector<std::vector<char>> slot_out;   // per stage, per region slot: given up to the slot sessions
+        if (slot_fit && slot_lazy) {
+            slot_out.resize(slot_room.size());
+            for (size_t k = 0; k < slot_room.size(); ++k) slot_out[k].assign((size_t) slot_room[k], 0);
+            std::fprintf(stderr, "strata generate: STRATA_SLOT_LAZY_FIT=1: the slot sessions take only the cache slots their "
+                                 "cells reach, grown in steps of 4096 cells\n");
+        }
+        const bool slot_fit_on = slot_fit && slot_lazy;
+        auto slot_fit_cells = [&](int64_t need) -> int64_t {
+            const int64_t c = (std::max<int64_t>(need, 0) + 1024 + 4095) / 4096 * 4096;
+            return std::min<int64_t>(c, o.max_context);
+        };
+        // the region slots of stage k the slot sessions write holding `cells` cells (all of them when not fitting)
+        auto slot_touch = [&](size_t k, int64_t cells) -> std::vector<char> {
+            const int64_t R = slot_room[k];
+            std::vector<char> m((size_t) R, 1);
+            if (!slot_fit_on || cells >= o.max_context) return m;
+            strata::core::ExpertCache& xc = k == 0 ? xcache : stages[k - 1]->cache;
+            const uintptr_t base = (uintptr_t) xc.device_slot(0);
+            std::vector<std::pair<uintptr_t, uintptr_t>> holes;
+            for (const auto& u : bslot_ss[k]) strata::core::session_holes(*u, g, cells, holes);
+            holes.emplace_back(base + (uintptr_t) slot_lazy_bytes[k] * bslot_ss[k].size(), base + (uintptr_t) xc.bytes_of(R));
+            std::sort(holes.begin(), holes.end());
+            std::vector<std::pair<uintptr_t, uintptr_t>> mg;   // merged
+            for (const auto& h : holes) {
+                if (h.second <= h.first) continue;
+                if (!mg.empty() && h.first <= mg.back().second) mg.back().second = std::max(mg.back().second, h.second);
+                else mg.push_back(h);
+            }
+            size_t j = 0;
+            for (int64_t sl = 0; sl < R; ++sl) {
+                const uintptr_t a = base + (uintptr_t) xc.bytes_of(sl), b = base + (uintptr_t) xc.bytes_of(sl + 1);
+                while (j < mg.size() && mg[j].second <= a) ++j;
+                if (j < mg.size() && mg[j].first <= a && mg[j].second >= b) m[(size_t) sl] = 0;   // inside one hole
+            }
+            return m;
+        };
         // Before the first write into a slot session.  Each expert in the region moves into the slot of the coldest expert
         // of ITS layer outside the region when it is hotter (a slot keeps its layer's blob size), else leaves the GPU: the
         // cache then holds what a cache without the region would.  Then the residency goes up and the sessions are reset.
-        auto slot_borrow = [&](std::string& e) -> bool {
-            refill_async_poll(true, true, -1, 2);   // [claude] E751: no copy may still land in a slot the region takes (E1262: reuse = the region)
-            if (!slot_lazy || slot_borrowed) return true;
-            const auto t0 = Clock::now();
-            adapt_quiesce();
+        // the experts in the region slots `take` marks (and not yet given) move into colder ones' slots outside the region
+        // or leave the GPU; with the current device set to stage k's
+        auto slot_evacuate = [&](size_t k, const std::vector<char>& take, int64_t& gave, int64_t& moved, std::string& e) -> bool {
+            strata::core::ExpertCache& xc = k == 0 ? xcache : stages[k - 1]->cache;
             const auto& lay = strata::kernels::cpu::expert_layout();
+            int64_t lb = 0, le = 0;
+            slot_stage_layers(k, lb, le);
+            const int64_t R = slot_room[k];
+            std::vector<int32_t> own((size_t) R, -1);
+            std::vector<std::vector<std::pair<float, int32_t>>> cold((size_t) (le - lb));   // hottest first
+            for (int64_t l = lb; l < le; ++l)
+                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                    const int32_t i = (int32_t) (l * g.n_expert + ex);
+                    const int32_t sl = host_res[(size_t) i];
+                    if (sl < 0) continue;
+                    if (sl < R) { if (take[(size_t) sl]) own[(size_t) sl] = i; }
+                    else cold[(size_t) (l - lb)].emplace_back(slot_heat(i), i);
+                }
+            for (auto& c : cold)
+                std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (int64_t sl = 0; sl < R; ++sl) {
+                if (!take[(size_t) sl]) continue;
+                if (slot_fit_on) slot_out[k][(size_t) sl] = 1;
+                const int32_t oi = own[(size_t) sl];
+                if (oi < 0) continue;
+                const int64_t l = oi / g.n_expert;
+                slot_room_layer[k][(size_t) sl] = (int32_t) l;
+                auto& c = cold[(size_t) (l - lb)];
+                if (!c.empty() && c.back().first < slot_heat(oi)) {
+                    const int32_t vi = c.back().second, vs = host_res[(size_t) vi];
+                    if (cudaMemcpyAsync(xc.device_slot(vs), xc.device_slot((int32_t) sl), (size_t) lay.blob_bytes(l),
+                                        cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
+                        e = "STRATA_SLOT_LAZY: moving an expert out of the slot region failed";
+                        return false;
+                    }
+                    host_res[(size_t) oi] = vs;
+                    host_res[(size_t) vi] = strata::core::kNotResident;
+                    c.pop_back();
+                    ++moved;
+                } else {
+                    host_res[(size_t) oi] = strata::core::kNotResident;
+                }
+                ++gave;
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("STRATA_SLOT_LAZY: moving experts failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            return true;
+        };
+        // [claude] E1263: the slot sessions may hold `need` cells from now on (nothing in flight: the caller drained)
+        auto slot_grow = [&](int64_t need, std::string& e) -> bool {
+            if (!slot_fit_on || !slot_borrowed || need <= slot_cells) return true;
+            const int64_t cells = slot_fit_cells(need);
+            if (cells <= slot_cells) return true;
+            const auto t0 = Clock::now();
+            refill_async_poll(true, true, -1, 2);   // (no background copy may still land in a slot the region takes now)
+            adapt_quiesce();
             int64_t gave = 0, moved = 0;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::ExpertCache& xc = k == 0 ? xcache : stages[k - 1]->cache;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                int64_t lb = 0, le = 0;
-                slot_stage_layers(k, lb, le);
-                const int64_t R = slot_room[k];
-                std::vector<int32_t> own((size_t) R, -1);
-                std::vector<std::vector<std::pair<float, int32_t>>> cold((size_t) (le - lb));   // hottest first
-                for (int64_t l = lb; l < le; ++l)
-                    for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                        const int32_t i = (int32_t) (l * g.n_expert + ex);
-                        const int32_t sl = host_res[(size_t) i];
-                        if (sl < 0) continue;
-                        if (sl < R) own[(size_t) sl] = i;
-                        else cold[(size_t) (l - lb)].emplace_back(slot_heat(i), i);
-                    }
-                for (auto& c : cold)
-                    std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                for (int64_t sl = 0; sl < R; ++sl) {
-                    const int32_t oi = own[(size_t) sl];
-                    if (oi < 0) continue;
-                    const int64_t l = oi / g.n_expert;
-                    slot_room_layer[k][(size_t) sl] = (int32_t) l;
-                    auto& c = cold[(size_t) (l - lb)];
-                    if (!c.empty() && c.back().first < slot_heat(oi)) {
-                        const int32_t vi = c.back().second, vs = host_res[(size_t) vi];
-                        if (cudaMemcpyAsync(xc.device_slot(vs), xc.device_slot((int32_t) sl), (size_t) lay.blob_bytes(l),
-                                            cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
-                            e = "STRATA_SLOT_LAZY: moving an expert out of the slot region failed";
-                            return false;
-                        }
-                        host_res[(size_t) oi] = vs;
-                        host_res[(size_t) vi] = strata::core::kNotResident;
-                        c.pop_back();
-                        ++moved;
-                    } else {
-                        host_res[(size_t) oi] = strata::core::kNotResident;
-                    }
-                    ++gave;
-                }
-                if (cudaDeviceSynchronize() != cudaSuccess) {
-                    e = std::string("STRATA_SLOT_LAZY: moving experts failed: ") + cudaGetErrorString(cudaGetLastError());
-                    return false;
-                }
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "STRATA_SLOT_LAZY_FIT: a device failed"; return false; }
+                std::vector<char> take = slot_touch(k, cells);
+                for (size_t sl = 0; sl < take.size(); ++sl) take[sl] = take[sl] && !slot_out[k][sl];
+                if (!slot_evacuate(k, take, gave, moved, e)) return false;
+            }
+            if (res_upload() != cudaSuccess) { e = "STRATA_SLOT_LAZY: residency upload failed"; return false; }
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                for (auto& u : bslot_ss[k]) strata::core::session_zero_grow(*u, g, slot_cells, cells, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "STRATA_SLOT_LAZY_FIT: zeroing the new cells failed"; return false; }
+            }
+            std::fprintf(stderr, "strata batch: STRATA_SLOT_LAZY_FIT: slot sessions grown from %lld to %lld cells (%lld more slots: "
+                                 "%lld experts moved, %lld left the GPU) in %.1f ms\n", (long long) slot_cells, (long long) cells,
+                         (long long) gave, (long long) moved, (long long) (gave - moved),
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            slot_cells = cells;
+            return true;
+        };
+        // [claude] E1263: the most cells a slot holds now (its position, its conversation) and whether its windows may go on
+        auto slot_cells_held = [&]() -> int64_t {
+            int64_t m = 0;
+            for (const BSlot& b : bs)
+                if (b.active || b.cached || b.partial) m = std::max<int64_t>(m, std::max<int64_t>(b.p, (int64_t) b.ids.size()));
+            return m;
+        };
+        auto slot_room_ok = [&]() { return !slot_fit_on || !slot_borrowed || slot_cells_held() + 512 <= slot_cells; };
+        auto slot_borrow = [&](std::string& e, int64_t need) -> bool {
+            refill_async_poll(true, true, -1, 2);   // [claude] E751: no copy may still land in a slot the region takes (E1262: reuse = the region)
+            if (!slot_lazy) return true;
+            if (slot_borrowed) return slot_grow(need, e);   // [claude] E1263
+            const auto t0 = Clock::now();
+            adapt_quiesce();
+            const int64_t cells = slot_fit_on ? slot_fit_cells(need) : o.max_context;
+            int64_t gave = 0, moved = 0;
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                if (slot_fit_on) std::fill(slot_out[k].begin(), slot_out[k].end(), 0);
+                if (!slot_evacuate(k, slot_touch(k, cells), gave, moved, e)) return false;
             }
             if (res_upload() != cudaSuccess) { e = "STRATA_SLOT_LAZY: residency upload failed"; return false; }
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                 for (auto& u : bslot_ss[k]) {
-                    strata::core::session_zero(*u, g, nullptr, nullptr);
+                    if (slot_fit_on) strata::core::session_zero_cells(*u, g, cells, nullptr);   // [claude] E1263: only what they reach
+                    else strata::core::session_zero(*u, g, nullptr, nullptr);
                     strata::core::session_reset_tables(*u, g);
                 }
                 if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -17811,10 +17907,12 @@ int main(int argc, char** argv) {
                 }
             }
             slot_borrowed = true;
+            slot_cells = slot_fit_on ? cells : 0;
             ++slot_borrows;
             std::fprintf(stderr, "strata batch: STRATA_SLOT_LAZY: slot region lent (%lld slots: %lld experts moved to colder "
-                                 "ones' slots, %lld left the GPU) in %.1f ms\n", (long long) gave, (long long) moved,
-                         (long long) (gave - moved), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                                 "ones' slots, %lld left the GPU) in %.1f ms%s\n", (long long) gave, (long long) moved,
+                         (long long) (gave - moved), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                         slot_fit_on ? (" (" + std::to_string(cells) + " cells)").c_str() : "");
             return true;
         };
         // When a solo request no longer needs the slots (none active; its own slot source, if any, already copied back):
@@ -17858,6 +17956,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 for (int64_t sl = 0; sl < slot_room[k]; ++sl) {
+                    if (slot_fit_on && !slot_out[k][(size_t) sl]) continue;   // [claude] E1263: it kept its expert
                     const int32_t l = slot_room_layer[k][(size_t) sl];
                     if (l < lb || l >= le) continue;
                     auto& w = want[(size_t) (l - lb)];
@@ -17891,6 +17990,8 @@ int main(int argc, char** argv) {
             }
             if (res_upload() != cudaSuccess) { e = "STRATA_SLOT_LAZY: residency upload failed"; return false; }
             slot_borrowed = false;
+            slot_cells = 0;
+            for (auto& v : slot_out) std::fill(v.begin(), v.end(), 0);
             ++slot_releases;
             if (arb_queued > 0) refill_async_poll(false);   // [claude] E1262: the first background copy goes now
             std::fprintf(stderr, "strata batch: STRATA_SLOT_LAZY: slot region back to the expert cache (%lld experts refilled, "
@@ -18020,7 +18121,7 @@ int main(int argc, char** argv) {
             }
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
-            if (!slot_borrow(e)) return false;   // [claude] STRATA_SLOT_LAZY
+            if (!slot_borrow(e, (int64_t) ids.size())) return false;   // [claude] STRATA_SLOT_LAZY (E1263: the cells it copies)
             const int64_t upto = (int64_t) ids.size();
 #if defined(STRATA_GPU_METAL)
             // the running state and the K/V of the Metal window, not the session's device buffers
@@ -19462,6 +19563,13 @@ int main(int argc, char** argv) {
             }
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
+                    if (!slot_room_ok()) {   // [claude] E1263 STRATA_SLOT_LAZY_FIT: the next windows could pass the covered cells
+                        if (piped && !pipe_drain()) return 1;
+                        if (!slot_grow(slot_cells_held() + 512, err)) {
+                            std::fprintf(stderr, "strata batch: %s\n", err.c_str());
+                            return 1;
+                        }
+                    }
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
@@ -20475,6 +20583,10 @@ int main(int argc, char** argv) {
                     BSlot& sl = bs[(size_t) b];
                     const bool from_ck = rd_ck != nullptr;
                     if (!pmtp_settle()) return 1;   // (what the slots' last windows queued - commits, chains - has run)
+                    if (!slot_grow(n + 512, err)) {   // [claude] E1263: the turn is read in the slot's own sessions
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
                     if (from_ck)
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
@@ -22427,6 +22539,9 @@ int main(int argc, char** argv) {
                 // on both GPUs; the concurrent read would call the prompt path directly and read it on the layer pipeline
                 const bool dp_read = dp_on && !batch_on() && dp_takes(b0 - a0 - dp_head(a0), o.prefill_chunk);
                 if (piped && pr_conc && req_imgs.empty() && (b0 - a0) >= pr_conc_min && !dp_read) {   // (with no slot decoding it only watches for a BYIELD)
+                    // [claude] E1263 STRATA_SLOT_LAZY_FIT: nothing may move under the read, so the slots get their room for
+                    // the windows it runs beside now (an eighth of its tokens and 1024 more); a slot at the limit waits
+                    if (!slot_grow(slot_cells_held() + 1024 + (b0 - a0) / 8, e)) return false;
                     // the drafter's prompt pass captures its graphs and grows its records at first use, and the
                     // prompt path's pinned upload slots grow at their first larger upload: done here, with nothing in
                     // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and
@@ -22653,8 +22768,9 @@ int main(int argc, char** argv) {
                         bool pump_ok = true;
                         size_t seen = 0;   // in_lines' length after the last look: a line that comes wakes the wait
                         while (!done.load(std::memory_order_acquire)) {
-                            const bool decoding = pump_ok && (batch_on() || pipe_inflight());
-                            if (decoding) pump_ok = pump(true);
+                            const bool room = slot_room_ok();   // [claude] E1263: no new window past the covered cells
+                            const bool decoding = pump_ok && (pipe_inflight() || (batch_on() && room));
+                            if (decoding) pump_ok = pump(room);
                             std::unique_lock<std::mutex> lk(in_mu);
                             if (!decoding)   // nothing to pump: until the read ends or a line comes (both notify)
                                 in_cv.wait_for(lk, std::chrono::milliseconds(2), [&] {

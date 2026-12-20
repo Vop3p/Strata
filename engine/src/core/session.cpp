@@ -1,5 +1,6 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#include <algorithm>
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -180,6 +181,32 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+}
+
+// [claude] E1263 STRATA_SLOT_LAZY_FIT: session_zero, with each QSA layer's K/V and pooled rows only for `cells` cells
+void session_zero_cells(SessionState& s, const ModelGeometry& g, int64_t cells, void* stream) {
+#if defined(STRATA_GPU_METAL)
+    (void) cells;
+    session_zero(s, g, nullptr, stream);
+#else
+    cudaStream_t cs = (cudaStream_t) stream;
+    cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
+    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero_cells(s.qsa_states[s.qsa_ord0 + j], g, 0, cells, stream);
+    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
+    s.ple_prev[0] = -1;
+    s.ple_prev[1] = -1;
+    s.ple_token = -1;
+#endif
+}
+
+void session_holes(const SessionState& s, const ModelGeometry& g, int64_t cells, std::vector<std::pair<uintptr_t, uintptr_t>>& holes) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) qsa_state_holes(s.qsa_states[s.qsa_ord0 + j], g, cells, holes);
+}
+
+void session_zero_grow(SessionState& s, const ModelGeometry& g, int64_t c0, int64_t c1, void* stream) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc && c1 > c0; ++j)
+        qsa_state_zero_cells(s.qsa_states[s.qsa_ord0 + j], g, std::max<int64_t>(c0, 1), c1, stream);
 }
 
 /// Sets `s.gdn.state`/`conv_state` for `layer`, which is what makes one layer's GDN state its own.  Shared by

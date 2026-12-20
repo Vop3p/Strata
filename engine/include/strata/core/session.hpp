@@ -115,6 +115,12 @@ void session_release(SessionState& s);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+/// [claude] E1263 STRATA_SLOT_LAZY_FIT: session_zero for a sequence of at most `cells` cells (the QSA layers' K/V and
+/// pooled rows past them are left as they are), and the byte ranges such a session never writes.
+void session_zero_cells(SessionState& s, const ModelGeometry& g, int64_t cells, void* stream);
+void session_holes(const SessionState& s, const ModelGeometry& g, int64_t cells, std::vector<std::pair<uintptr_t, uintptr_t>>& holes);
+/// [claude] E1263: zeroes the QSA layers' cells [c0, c1) (a session that grows past c0 into memory that held something else).
+void session_zero_grow(SessionState& s, const ModelGeometry& g, int64_t c0, int64_t c1, void* stream);
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///

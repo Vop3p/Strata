@@ -16752,14 +16752,25 @@ int main(int argc, char** argv) {
             // check (one copy on the wire at a time); a request that comes stops it after at most the copy on the wire
             if (copy_arb) {
                 auto rf_any = [&] { for (const PfPart& p : pf_parts) if (!p.rf.empty() || (!p.carry.empty() && p.lent.empty())) return true; return false; };
+                const auto tp = Clock::now();
+                int64_t polls = 0, got = 0;
+                const bool entered = !ready() && rf_any();
                 while (!ready() && rf_any()) {
                     lk.unlock();
-                    refill_async_poll(false);
+                    got += refill_async_poll(false);
+                    ++polls;
                     lk.lock();
                     bool queued = false;
                     for (const PfPart& p : pf_parts) queued = queued || !p.rf.empty();
                     if (!queued) break;   // nothing refillable is left (carry rows waiting for their slot stay)
                     if (in_cv.wait_for(lk, std::chrono::microseconds(250), ready)) break;
+                }
+                if (rf_trace && entered) {
+                    size_t left = 0, carried = 0;
+                    for (const PfPart& p : pf_parts) { left += p.rf.size(); carried += p.carry.size(); }
+                    std::fprintf(stderr, "strata trace: COPY_ARBITER idle refill: %lld polls, %lld published in %.1f ms; %zu queued, %zu carried left%s\n",
+                                 (long long) polls, (long long) got, std::chrono::duration<double, std::milli>(Clock::now() - tp).count(),
+                                 left, carried, ready() ? " (a request came)" : "");
                 }
             }
             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD

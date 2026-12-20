@@ -360,6 +360,13 @@ public:
     /// carve take them last); run_dp calls `prepare` with the room at the start of every DP read (the session is laid
     /// out again there: what an earlier read left in it is never used).
     static void set_dp_room(const core::SessionState* owner, uint64_t bytes);
+    /// [claude] E1231 STRATA_LOAN_FIT=1 (opt-in): the read about to be lent ends at prompt position `end` (0: unknown).
+    /// The K/V staging pool holds one layer's cells [0, end) rounded up to 16384 (loan_fit_cells), not --max-context's
+    /// (1M cells: ~1.1 GiB a card, a 32K read touches 3% of it); bytes_needed and carve read the same value.  A read
+    /// past the layout's cells is refused at the door (run_impl), a multi-prompt read declined (the usual read then).
+    static void set_loan_fit_end(int64_t end);
+    static int64_t loan_fit_cells();   // 0: off, or no read set
+    int64_t layout_fit_cells() const;  // the value the layout in place was carved with (0: full)
     bool dp_room_ready() const;   // [claude] STRATA_DP_LAZY: this layout holds the room (carve took it)
     /// [claude] E722: the DP weight staging ring (STRATA_DP_STAGE_W) as a second room after the session's, out of the same
     /// borrowed cache slots, instead of a cudaMalloc at every DP read.  `dpw_stage_bytes` plans the ring (0: no staging);

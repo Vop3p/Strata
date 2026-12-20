@@ -1767,6 +1767,8 @@ struct Prefill::Impl {
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
+    int64_t stage_cells = INT64_MAX;     // [claude] E1231: the cells `stage` holds (INT64_MAX: no staging pool)
+    int64_t fit_cells = 0;               // [claude] E1231: loan_fit_cells() when the layout was carved
     int32_t* ident_table = nullptr;
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
@@ -1822,15 +1824,33 @@ namespace {
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
+// [claude] E1231 STRATA_LOAN_FIT=1: the read's end (Prefill::set_loan_fit_end), read by take_stage through loan_fit_cells
+int64_t g_loan_fit_end = 0;
+bool loan_fit_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_LOAN_FIT");
+        const bool on = e != nullptr && e[0] == '1';
+        if (on) std::fprintf(stderr, "strata prefill: STRATA_LOAN_FIT=1: the K/V staging pool (and the DP foreign session) "
+                                     "are sized for the read's end, not --max-context\n");
+        return on;
+    }();
+    return v;
+}
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
-                strata::kernels::KvHostPools& st, bool& ok) {
+                strata::kernels::KvHostPools& st, bool& ok, int64_t* cells_out = nullptr) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
     Alloc& o = stage_own() ? own : o_borrowed;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+    // [claude] E1231: the pages [0, fit) of the identity layout only (page i -> slot i: a read up to its end touches no
+    // page past it).  STRATA_KV_STAGE_OWN keeps its full pool (its own allocation, not in the loan).
+    int64_t pages = q0.n_pages;
+    if (const int64_t fit = stage_own() ? 0 : Prefill::loan_fit_cells(); fit > 0)
+        pages = std::min<int64_t>(pages, (fit + s.page_size - 1) / s.page_size);
+    if (cells_out != nullptr) *cells_out = pages * s.page_size;
+    const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
@@ -2961,7 +2981,9 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
-    take_stage(o, ss, s, m.stage, ok);
+    m.stage_cells = INT64_MAX;
+    m.fit_cells = loan_fit_cells();
+    take_stage(o, ss, s, m.stage, ok, &m.stage_cells);
     {   // [claude] STRATA_DP_LAZY: the foreign session's room, last (bytes_needed_impl takes it last too)
         const uint64_t room = dp_room_of(&ss);
         m.dp_room = room > 0 ? (void*) o.take<uint8_t>((size_t) room, ok) : nullptr;
@@ -3021,6 +3043,13 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 
 int64_t Prefill::chunk() const { return impl_->T; }
 int64_t Prefill::layout_tail() const { return impl_->tail_req; }
+void Prefill::set_loan_fit_end(int64_t end) { g_loan_fit_end = end > 0 ? end : 0; }
+int64_t Prefill::loan_fit_cells() {
+    if (!loan_fit_on() || g_loan_fit_end <= 0) return 0;
+    constexpr int64_t kStep = 16384;   // nearby lengths keep one layout (no relayout between them)
+    return (g_loan_fit_end + kStep - 1) / kStep * kStep;
+}
+int64_t Prefill::layout_fit_cells() const { return impl_ ? impl_->fit_cells : 0; }
 int64_t Prefill::tail_room() const {
     const Impl& m = *impl_;
     if (!m.fused_bufs) return std::numeric_limits<int64_t>::max();   // MMQ-sized buffers: any chunk the layout has
@@ -4519,6 +4548,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    if (m.stage.present() && pos0 + n > m.stage_cells) {   // [claude] E1231 STRATA_LOAN_FIT: never past the staged cells
+        err = "prefill: STRATA_LOAN_FIT: the read [" + std::to_string(pos0) + ", " + std::to_string(pos0 + n) +
+              ") passes the K/V staging pool's " + std::to_string(m.stage_cells) + " cells (lend with its end first)";
+        return false;
+    }
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // DP (run_dp): every layer here, every other chunk; the state of a layer this GPU does not own lives in
@@ -8771,6 +8805,12 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     std::string why;
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
+    for (const Seg& sg : segs)   // [claude] E1231 STRATA_LOAN_FIT: a segment past a staging pool's cells: the usual read
+        for (Prefill* q = this; q != nullptr; q = q->next_)
+            if (q->impl_ && q->impl_->stage.present() && sg.pos0 + sg.n > q->impl_->stage_cells) {
+                err = "prefill: multi-prompt read declined (STRATA_LOAN_FIT: a segment passes the K/V staging pool)";
+                return false;
+            }
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
     struct ForceOff { Prefill* h; ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; } } force_off{this};
     if (lm_prepare_chain(total, why) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
@@ -8788,6 +8828,11 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     err.clear();
     Impl& m = *impl_;
+    for (const Seg& sg : segs)   // [claude] E1231 STRATA_LOAN_FIT: never past the staged cells (run_impl's door)
+        if (m.stage.present() && sg.pos0 + sg.n > m.stage_cells) {
+            err = "prefill: STRATA_LOAN_FIT: a segment passes the K/V staging pool's " + std::to_string(m.stage_cells) + " cells";
+            return false;
+        }
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     // the session of segment i on THIS stage: the segment's own (stage depth `depth`), else this stage's main session

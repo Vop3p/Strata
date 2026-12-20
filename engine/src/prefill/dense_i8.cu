@@ -493,10 +493,11 @@ __global__ __launch_bounds__(256) void quant_rows_v2(const __half* src, int64_t 
 // per row: wave w rotates blocks w*PW .. w*PW+PW-1 with the same rot_block and keeps them in registers, so the row is read
 // once instead of twice (v2 re-reads it after the max).  The max is taken over the same values (max is order-free), the
 // scale and pack4 are v2's expressions: the same bytes and scales as v2.  K = 1024 * PW.
-template <int HB, int PW>
-__global__ __launch_bounds__(256) void quant_rows_v3(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int rows) {
+// [claude] E1242: NW waves per row (block NW * 32 threads), K = NW * PW * HB; NW = 8 is E1176's kernel unchanged.
+template <int HB, int PW, int NW = 8>
+__global__ __launch_bounds__(NW * 32) void quant_rows_v3(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int rows) {
     constexpr int E = HB / 32;
-    __shared__ float red[8];
+    __shared__ float red[NW];
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int64_t r = blockIdx.x;
     if (r >= rows) return;   // the whole block
@@ -514,7 +515,7 @@ __global__ __launch_bounds__(256) void quant_rows_v3(const __half* src, int64_t 
     __syncthreads();
     m = red[0];
 #pragma unroll
-    for (int i = 1; i < 8; ++i) m = fmaxf(m, red[i]);
+    for (int i = 1; i < NW; ++i) m = fmaxf(m, red[i]);
     const float inv = m > 0.0f ? 127.0f / m : 0.0f;
     if (threadIdx.x == 0) scale[r] = m / 127.0f;
     int8_t* d = dst + r * ldd;
@@ -832,21 +833,39 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
         const int64_t m = std::min(R, T - t0);
         hipEvent_t t_top = tim.mark();
         const bool x_side = !pre && side_run((const __half*) (X + t0 * K), m);
-        const int pw3 = v2 && hb == 128 && !clip && dense_i8_qv3() && K % 1024 == 0 ? (int) (K / 1024) : 0;
+        // [claude] E1242: (waves, blocks per wave) for any K % 128 == 0 - 8 waves where K % 1024 == 0 (E1176's shapes, plus
+        // PW 6 / 10), else 4 waves (K 2560 = 4 x 5 blocks), else one wave for a short row (K 640 = 5 blocks); 0: v2
+        int nw3 = 0, pw3 = 0;
+        if (v2 && hb == 128 && !clip && dense_i8_qv3() && K % 128 == 0) {
+            const int nb = (int) (K / 128);
+            auto ok8 = [](int p) { return p == 1 || p == 2 || p == 4 || p == 6 || p == 8 || p == 10 || p == 12; };
+            if (nb % 8 == 0 && ok8(nb / 8)) { nw3 = 8; pw3 = nb / 8; }
+            else if (nb % 4 == 0 && (nb / 4 == 3 || nb / 4 == 5 || nb / 4 == 7)) { nw3 = 4; pw3 = nb / 4; }
+            else if (nb == 3 || nb == 5 || nb == 6 || nb == 7) { nw3 = 1; pw3 = nb; }
+        }
         if (pre) {   // E1178: rotated and quantized by the caller (quant_rows_v2's bytes); X is not read
             static std::atomic<bool> said_pre{false};
             if (!said_pre.exchange(true))
                 std::fprintf(stderr, "prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by the caller "
                                      "(first T=%lld N=%lld K=%lld)\n", (long long) T, (long long) N, (long long) K);
-        } else if (pw3 == 1 || pw3 == 2 || pw3 == 4 || pw3 == 8 || pw3 == 12) {
+        } else if (nw3 > 0) {
             static std::atomic<bool> said_v3{false};
             if (!said_v3.exchange(true))
                 std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_QV3=1: the activations' rotated quantization runs a block per row "
                                      "and reads it once (first K=%lld)\n", (long long) K);
             const __half* xs = (const __half*) (X + t0 * K);
-            const auto k3 = pw3 == 1 ? quant_rows_v3<128, 1> : pw3 == 2 ? quant_rows_v3<128, 2> : pw3 == 4 ? quant_rows_v3<128, 4>
-                          : pw3 == 8 ? quant_rows_v3<128, 8> : quant_rows_v3<128, 12>;
-            hipLaunchKernelGGL(k3, dim3((unsigned) m), dim3(256), 0, st, xs, K, buf.xq, K, buf.sx, (int) m);
+            static std::atomic<int> said_k3{0};   // [claude] E1242: each new (waves, blocks) shape once
+            if (said_k3.fetch_add(1) < 6)
+                std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_QV3: K=%lld as %d wave(s) x %d block(s) of 128\n", (long long) K, nw3, pw3);
+            using K3 = void (*)(const __half*, int64_t, int8_t*, int64_t, float*, int);
+            K3 k3 = nullptr;
+            if (nw3 == 8) k3 = pw3 == 1 ? quant_rows_v3<128, 1> : pw3 == 2 ? quant_rows_v3<128, 2> : pw3 == 4 ? quant_rows_v3<128, 4>
+                             : pw3 == 6 ? quant_rows_v3<128, 6> : pw3 == 8 ? quant_rows_v3<128, 8> : pw3 == 10 ? quant_rows_v3<128, 10>
+                             : quant_rows_v3<128, 12>;
+            else if (nw3 == 4) k3 = pw3 == 3 ? quant_rows_v3<128, 3, 4> : pw3 == 5 ? quant_rows_v3<128, 5, 4> : quant_rows_v3<128, 7, 4>;
+            else k3 = pw3 == 3 ? quant_rows_v3<128, 3, 1> : pw3 == 5 ? quant_rows_v3<128, 5, 1> : pw3 == 6 ? quant_rows_v3<128, 6, 1>
+                    : quant_rows_v3<128, 7, 1>;
+            hipLaunchKernelGGL(k3, dim3((unsigned) m), dim3((unsigned) (nw3 * 32)), 0, st, xs, K, buf.xq, K, buf.sx, (int) m);
             // STRATA_DENSE_I8_QV3_CHECK=N: the first N slices also through v2 into a side buffer, compared byte for byte on the card
             static std::atomic<int> v3_checks{[] { const char* e = std::getenv("STRATA_DENSE_I8_QV3_CHECK"); return e ? std::atoi(e) : 0; }()};
             if (v3_checks.fetch_sub(1) > 0 && grow(&buf.chk, buf.chk_bytes, m * K + m * 4 + 64, st)) {

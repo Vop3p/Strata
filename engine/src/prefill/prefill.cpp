@@ -2378,6 +2378,12 @@ bool pf_hc_region_at_end() {
     return v;
 }
 uint64_t hc_set_bytes_raw(size_t T, bool f16_io);
+// E1237 (diagnostic, with STRATA_PF_HC_REGION): STRATA_PF_HC_REGION_HOLD=1 keeps an unused hold of the set's bytes where the
+// set sat outside the region, so the buffers taken after it (inj, mixed, ...) keep their addresses; it saves nothing.
+bool pf_hc_region_hold() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HC_REGION_HOLD"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
 uint64_t hc_set_bytes(size_t T, bool f16_io) { return hc_set_bytes_raw(T, f16_io) + (pf_hc_region_at_end() ? 0 : pf_hc_region_skew()); }
 uint64_t hc_set_bytes_raw(size_t T, bool f16_io) {
     Alloc a; a.count_only = true; bool ok = true;
@@ -2880,6 +2886,8 @@ bool Prefill::carve(size_t T, void* alloc) {
     if (!hcr) {
         m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
         m.gated = o.take<float>(T * D, ok);
+    } else if (pf_hc_region_hold()) {
+        o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); o.take<float>(T * LR, ok); o.take<uint16_t>(T * LR, ok); o.take<float>(T * D, ok);
     }
     m.inj = o.take<float>(T * HC, ok);
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
@@ -2887,6 +2895,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
     m.bo = m.emb;
     if (!hcr && bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
+    if (hcr && pf_hc_region_hold() && bf16x2_hc(m.f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(m.f16_io)) m.mixed_bf_lo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
@@ -3972,11 +3981,11 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     }
     lmark();   // 0: scratch + emb/R/grs
     const bool hcr = pf_hc_region();
-    if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
+    if (!hcr || pf_hc_region_hold()) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
-    if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
+    if ((!hcr || pf_hc_region_hold()) && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     lmark();   // 1: the per-token rows

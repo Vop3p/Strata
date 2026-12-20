@@ -7948,6 +7948,7 @@ int main(int argc, char** argv) {
     // [claude] STRATA_DP_LAZY=1: the foreign sessions are laid out at every DP read in a room the prompt paths borrow
     // with their own buffers (Prefill::set_dp_room), not held in VRAM of their own - the expert cache keeps those bytes
     uint64_t dp_room_bytes[2] = {0, 0};
+    int64_t dp_room_cells[2] = {0, 0};   // [claude] E1231 STRATA_LOAN_FIT: this read's foreign-session cells (0: --max-context)
     void* dp_buf[2] = {nullptr, nullptr};
     static const bool dp_lazy = [] { const char* v = std::getenv("STRATA_DP_LAZY"); return v != nullptr && v[0] == '1'; }();
     bool dp_on = false;
@@ -13388,7 +13389,9 @@ int main(int argc, char** argv) {
                             // That read is synchronized (run_dp_ex syncs both streams before it returns), so nothing holds them.
                             strata::core::QsaState* const old_q = rope_share ? dp_ss[i].qsa_states : nullptr;
                             const int64_t old_q0 = dp_ss[i].qsa_ord0, old_qn = dp_ss[i].qsa_alloc;
-                            if (strata::core::session_init(g, o.max_context, K, room, dp_ss[i], lo, hi, /*kv_host=*/false,
+                            // [claude] E1231: the cells lend sized the room for (set_dp_room); 0: --max-context
+                            const int64_t cells = dp_room_cells[i] > 0 ? dp_room_cells[i] : o.max_context;
+                            if (strata::core::session_init(g, cells, K, room, dp_ss[i], lo, hi, /*kv_host=*/false,
                                                            rope_from) == 0) {
                                 pe = "session_init failed";
                                 return false;
@@ -21666,8 +21669,36 @@ int main(int argc, char** argv) {
                 bool dp_room_want = false;
                 if (dp_on && dp_lazy) {
                     dp_room_want = !batch_on() && dp_takes(tokens, o.prefill_chunk);
-                    strata::prefill::Prefill::set_dp_room(&ss, dp_room_want ? dp_room_bytes[0] : 0);
-                    strata::prefill::Prefill::set_dp_room(&stages[0]->ss, dp_room_want ? dp_room_bytes[1] : 0);
+                    uint64_t room_b[2] = {dp_room_bytes[0], dp_room_bytes[1]};
+                    dp_room_cells[0] = dp_room_cells[1] = 0;
+                    // [claude] E1231 STRATA_LOAN_FIT=1: the foreign session lives only through this read (laid out and zeroed
+                    // at its start, handing on only the rows of its chunks), so it is sized for the read's end, not
+                    // --max-context (~1 GiB a card at 1M).  Floor: above the resident window, or kv_plan would make it
+                    // fully resident (mode 0: no streamed K/V, no appends to the shared host copy).  With
+                    // STRATA_DP_ROOM_ROPE_SHARE the room no longer counts the RoPE table the session does not build.
+                    if (const int64_t fit = strata::prefill::Prefill::loan_fit_cells(); fit > 0 && dp_room_want) {
+                        static const bool rope_share_on = [] { const char* v = std::getenv("STRATA_DP_ROOM_ROPE_SHARE"); return v != nullptr && v[0] == '1'; }();
+                        const int64_t win = std::max<int64_t>(o.kv_resident, strata::core::qsa_kv_resident_min());
+                        const int64_t floor_c = (win / 16384 + 1) * 16384;
+                        const int64_t cells = std::min<int64_t>(o.max_context, std::max(fit, floor_c));
+                        for (int i = 0; i < 2; ++i) {
+                            const int64_t lo = i == 0 ? split_at[0] : 0, hi = i == 0 ? g.n_layers : split_at[0];
+                            strata::core::SessionState& same_dev = i == 0 ? ss : stages[0]->ss;   // as the prepare's rope_from
+                            const bool shared = rope_share_on && same_dev.qsa_states != nullptr && same_dev.qsa_alloc > 0 &&
+                                                same_dev.qsa_states[same_dev.qsa_primary()].cos_tab != nullptr;
+                            dp_room_cells[i] = cells;
+                            room_b[i] = strata::core::session_bytes(g, cells, K, lo, hi, shared);
+                        }
+                        static int said = 2;
+                        if (said > 0) {
+                            --said;
+                            std::fprintf(stderr, "strata serve: STRATA_LOAN_FIT: DP foreign sessions for %lld cells: %.0f + %.0f MiB "
+                                                 "(--max-context: %.0f + %.0f)\n", (long long) cells, room_b[0] / 1048576.0,
+                                         room_b[1] / 1048576.0, dp_room_bytes[0] / 1048576.0, dp_room_bytes[1] / 1048576.0);
+                        }
+                    }
+                    strata::prefill::Prefill::set_dp_room(&ss, dp_room_want ? room_b[0] : 0);
+                    strata::prefill::Prefill::set_dp_room(&stages[0]->ss, dp_room_want ? room_b[1] : 0);
                     // [claude] E722: each path's DP weight staging ring in the same loan (STRATA_DP_STAGE_W), not a cudaMalloc per read
                     static const bool dpw_borrow = [] { const char* v = std::getenv("STRATA_DPW_BORROW"); return v == nullptr || v[0] != '0'; }();
                     strata::prefill::Prefill::set_dpw_room(&ss, dp_room_want && dpw_borrow ? sp.dpw_stage_bytes() : 0);
@@ -21832,7 +21863,8 @@ int main(int argc, char** argv) {
                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
                         first = (int32_t) (p.cache->slots() - need_p);
                     }
-                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
+                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail()) ||
+                        p.sp->layout_fit_cells() != strata::prefill::Prefill::loan_fit_cells()) {   // [claude] E1231
                         const auto t_rl = Clock::now();
                         if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e, tail_p)) return false;
                         p.first_now = first;
@@ -22953,6 +22985,7 @@ int main(int argc, char** argv) {
                 }
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
+                strata::prefill::Prefill::set_loan_fit_end(to);   // [claude] E1231 STRATA_LOAN_FIT (no-op without it)
                 if (!win && !lend(to - at, err, plan_lend)) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;

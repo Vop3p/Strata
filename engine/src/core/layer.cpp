@@ -1587,6 +1587,57 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     }
 }
 
+// [claude] E1263 STRATA_SLOT_LAZY_FIT
+namespace {
+struct KvArr { uintptr_t p; uint64_t per_slot; };   // one K/V array: its base and the bytes of one page slot
+std::vector<KvArr> kv_arrays(const QsaState& st, const QsaShapes& s) {
+    const uint64_t rows = (uint64_t) s.n_head_kv * s.page_size;   // a slot's rows
+    const uint64_t sc = rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, q4 = rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    if (st.kv_hybrid) return {{(uintptr_t) st.k_q, rows * s.head_dim}, {(uintptr_t) st.k_scale, sc}, {(uintptr_t) st.v_q4, q4}};
+    if (st.kv_q4) return {{(uintptr_t) st.k_q4, q4}, {(uintptr_t) st.v_q4, q4}};
+    if (st.kv_int8) return {{(uintptr_t) st.k_q, rows * s.head_dim}, {(uintptr_t) st.v_q, rows * s.head_dim}, {(uintptr_t) st.k_scale, sc},
+                            {(uintptr_t) st.v_scale, sc}};
+    return {{(uintptr_t) st.k_pool, rows * s.head_dim * 2}, {(uintptr_t) st.v_pool, rows * s.head_dim * 2}};
+}
+int64_t kv_slots_for(const QsaState& st, const QsaShapes& s, int64_t cells) {   // the slots `cells` claim (one spare block)
+    return std::min<int64_t>(st.n_slots, std::max<int64_t>(cells, 0) / s.page_size + 2);
+}
+int64_t pooled_rows_for(const QsaState& st, const QsaShapes& s, int64_t cells) {
+    return std::min<int64_t>(st.idx_pooled_rows, std::max<int64_t>(cells, 0) / s.idx_block + 3);
+}
+}  // namespace
+
+void qsa_state_holes(const QsaState& st, const ModelGeometry& g, int64_t cells, std::vector<std::pair<uintptr_t, uintptr_t>>& holes) {
+    if (st.kv_elastic >= 0 || st.kv_mode == 2) return;   // the elastic pools are not in the session; a ring wraps
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t used = kv_slots_for(st, s, cells);
+    for (const KvArr& a : kv_arrays(st, s))
+        if (a.p != 0 && used < st.n_slots) holes.emplace_back(a.p + (uintptr_t) used * a.per_slot, a.p + (uintptr_t) st.n_slots * a.per_slot);
+    const int64_t pr = pooled_rows_for(st, s, cells);
+    if (st.idx_pooled != nullptr && pr < st.idx_pooled_rows)
+        holes.emplace_back((uintptr_t) st.idx_pooled + (uintptr_t) pr * s.idx_dim * 4,
+                           (uintptr_t) st.idx_pooled + (uintptr_t) st.idx_pooled_rows * s.idx_dim * 4);
+}
+
+void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t c0, int64_t c1, void* stream) {
+    if (st.kv_elastic >= 0 || st.kv_mode == 2) {   // (never a slot session's) the whole state, as before
+        if (c0 <= 0) qsa_state_zero(st, g, stream);
+        return;
+    }
+    const QsaShapes s = qsa_shapes(g);
+    cudaStream_t cs = (cudaStream_t) stream;
+    const int64_t a0 = c0 <= 0 ? 0 : kv_slots_for(st, s, c0), a1 = kv_slots_for(st, s, c1);
+    for (const KvArr& a : kv_arrays(st, s))
+        if (a.p != 0 && a1 > a0) cudaMemsetAsync((void*) (a.p + (uintptr_t) a0 * a.per_slot), 0, (size_t) (a1 - a0) * a.per_slot, cs);
+    const int64_t p0 = c0 <= 0 ? 0 : pooled_rows_for(st, s, c0), p1 = pooled_rows_for(st, s, c1);
+    if (st.idx_pooled != nullptr && p1 > p0)
+        cudaMemsetAsync(st.idx_pooled + (size_t) p0 * s.idx_dim, 0, (size_t) (p1 - p0) * s.idx_dim * 4, cs);
+    if (c0 > 0) return;
+    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
+    cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+}
+
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;

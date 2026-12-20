@@ -48,6 +48,8 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 #include <string>
 
 namespace strata::core {
@@ -391,6 +393,13 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// [claude] E1263 STRATA_SLOT_LAZY_FIT: a state holding `cells` cells of a fresh sequence (cells claimed from slot 0 on, as
+/// a reset stream map and a fully resident state both do) writes only the head of each K/V array and of `idx_pooled`.
+/// Appends the byte ranges [begin, end) it never writes then (the unused tails); none for an elastic state.
+void qsa_state_holes(const QsaState& st, const ModelGeometry& g, int64_t cells, std::vector<std::pair<uintptr_t, uintptr_t>>& holes);
+/// [claude] E1263: zeroes what qsa_state_zero would for the cells [c0, c1) only (the K/V slots and pooled rows they
+/// claim); c0 = 0 also resets the stream map and the indexer tail, as qsa_state_zero does.
+void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t c0, int64_t c1, void* stream);
 /// [claude] STRATA_SLOT_LAZY: rewrite the page table / stream map exactly as `qsa_state_init` left it (identity, empty
 /// stream map, or ring), for a state whose device memory held something else in between.  Synchronous.
 void qsa_state_reset_tables(const QsaState& st, const ModelGeometry& g);

@@ -15795,13 +15795,19 @@ int main(int argc, char** argv) {
             p.carry.swap(keep);
             return taken;
         };
-        auto refill_async_poll = [&](bool wait, bool top_up = true, int only_dev = -1) -> int64_t {
+        // reuse (STRATA_COPY_ARBITER, with wait): which slots are about to be used again - 0 all (a cache resize), 1 the
+        // loan's (outside the slot sessions' head region), 2 the head region (the slot sessions).  Only rows there are
+        // carried; the others keep landing (E1262c: carrying the region's rows at a loan left the next read without them)
+        auto refill_async_poll = [&](bool wait, bool top_up = true, int only_dev = -1, int reuse = 0) -> int64_t {
             int64_t published = 0;
             if (wait && copy_arb)   // [claude] E1262: the slots are about to be used again - what is not on the wire is carried
                 for (PfPart& p : pf_parts) {
                     size_t w = 0;
                     for (size_t k = 0; k < p.rf.size(); ++k) {
-                        if (p.rf[k].issued) { if (w != k) p.rf[w] = std::move(p.rf[k]); ++w; continue; }
+                        bool reused = false;
+                        for (const auto& r : p.rf[k].rows)
+                            reused = reused || reuse == 0 || (reuse == 1 ? r.second >= p.keep_head : r.second < p.keep_head);
+                        if (p.rf[k].issued || !reused) { if (w != k) p.rf[w] = std::move(p.rf[k]); ++w; continue; }
                         for (const auto& r : p.rf[k].rows) p.carry.push_back(r);
                     }
                     p.rf.resize(w);
@@ -15864,7 +15870,7 @@ int main(int argc, char** argv) {
                 for (; k < p.rf.size(); ++k) {
                     const strata::core::OnDevice on(p.dev);
                     if (!p.rf[k].issued) {
-                        if (!wait) break;
+                        if (!wait || copy_arb) break;   // [claude] E1262: under the arbiter a wait covers only the copy on the wire
                         if (k > 0) { p.rf.erase(p.rf.begin(), p.rf.begin() + (std::ptrdiff_t) k); k = 0; }
                         rf_top_up(p);
                     }
@@ -17730,7 +17736,7 @@ int main(int argc, char** argv) {
         // of ITS layer outside the region when it is hotter (a slot keeps its layer's blob size), else leaves the GPU: the
         // cache then holds what a cache without the region would.  Then the residency goes up and the sessions are reset.
         auto slot_borrow = [&](std::string& e) -> bool {
-            refill_async_poll(true);   // [claude] E751: no copy may still land in a slot the region takes
+            refill_async_poll(true, true, -1, 2);   // [claude] E751: no copy may still land in a slot the region takes (E1262: reuse = the region)
             if (!slot_lazy || slot_borrowed) return true;
             const auto t0 = Clock::now();
             adapt_quiesce();
@@ -21764,7 +21770,7 @@ int main(int argc, char** argv) {
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 if (!mtp_tail_fence(e)) return false;   // [claude] STRATA_MTP_PREFILL_TAIL: a new loan re-lays the rows out
-                refill_async_poll(true);   // [claude] E751: the previous prompt's background refill lands before slots are lent again
+                refill_async_poll(true, true, -1, 1);   // [claude] E751: the previous prompt's background refill lands before slots are lent again (E1262: reuse = the loan's slots)
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 // [claude] STRATA_DP_LAZY: a read the DP path will take borrows its foreign sessions' rooms with its buffers;

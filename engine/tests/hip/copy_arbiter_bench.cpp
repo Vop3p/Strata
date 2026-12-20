@@ -41,23 +41,28 @@ int main(int argc, char** argv) {
     int ndev = 0;
     CK(cudaGetDeviceCount(&ndev));
     const int reps = argc > 1 ? std::max(1, std::atoi(argv[1])) : 7;
+    // argv[2] "big": the foreground is a 256 MiB upload (73 experts back to back, as a staging ring or a loan's
+    // upload), not one expert - does a second stream alone halve its bandwidth for the whole refill?
+    const bool big = argc > 2 && std::strcmp(argv[2], "big") == 0;
     const size_t kExpert = (size_t) 3584 << 10, kRefill = (size_t) 256 << 20;
     const size_t nexp = kRefill / kExpert;
+    const size_t nfg = big ? nexp : 1;
     int fails = 0;
     for (int dev = 0; dev < ndev; ++dev) {
         CK(cudaSetDevice(dev));
         uint8_t *hb = nullptr, *hf = nullptr, *db = nullptr, *df = nullptr;
         CK(cudaHostAlloc((void**) &hb, nexp * kExpert, cudaHostAllocDefault));
-        CK(cudaHostAlloc((void**) &hf, kExpert, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &hf, nfg * kExpert, cudaHostAllocDefault));
         CK(cudaMalloc((void**) &db, nexp * kExpert));
-        CK(cudaMalloc((void**) &df, kExpert));
+        CK(cudaMalloc((void**) &df, nfg * kExpert));
         for (size_t i = 0; i < nexp * kExpert; ++i) hb[i] = (uint8_t) (i * 131 + 7);
-        std::memset(hf, 5, kExpert);
+        std::memset(hf, 5, nfg * kExpert);
         cudaStream_t s2;
         CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
         auto fg = [&]() {   // the foreground copy as refill_queued issues it: legacy stream, then the caller waits
             const auto t = Clock::now();
-            CK(cudaMemcpyAsync(df, hf, kExpert, cudaMemcpyHostToDevice, nullptr));
+            for (size_t i = 0; i < nfg; ++i)
+                CK(cudaMemcpyAsync(df + i * kExpert, hf + i * kExpert, kExpert, cudaMemcpyHostToDevice, nullptr));
             CK(cudaStreamSynchronize(nullptr));
             return ms_since(t);
         };
@@ -113,7 +118,7 @@ int main(int argc, char** argv) {
             rows.push_back(r);
         }
         const double floor = median(rows[0].fg);
-        std::printf("CUDA%d: foreground %.1f MiB, background %zu MiB, %d reps (median)\n", dev, kExpert / 1048576.0,
+        std::printf("CUDA%d: foreground %.1f MiB, background %zu MiB, %d reps (median)\n", dev, nfg * kExpert / 1048576.0,
                     kRefill >> 20, reps);
         std::printf("  %-9s %10s %10s %12s\n", "mode", "fg ms", "fg +ms", "refill ms");
         for (const Row& r : rows)
@@ -123,8 +128,11 @@ int main(int argc, char** argv) {
         const double rate = (double) kRefill / (median(rows[1].all) / 1000.0);   // bytes/s, naive-s0
         const double two_chunks_ms = 2.0 * (4u << 20) / rate * 1000.0;
         const double extra4 = median(rows[4].fg) - floor;
-        std::printf("  arb-4 extra %.3f ms vs two chunks %.3f ms: %s\n", extra4, two_chunks_ms,
-                    extra4 <= two_chunks_ms ? "holds" : "FALSIFIED");
+        if (!big)
+            std::printf("  arb-4 extra %.3f ms vs two chunks %.3f ms: %s\n", extra4, two_chunks_ms,
+                        extra4 <= two_chunks_ms ? "holds" : "FALSIFIED");
+        else
+            std::printf("  big foreground: naive-s2 %.1f ms vs arb-4 %.1f ms (alone %.1f)\n", median(rows[2].fg), median(rows[4].fg), floor);
         CK(cudaStreamDestroy(s2));
         CK(cudaFree(db));
         CK(cudaFree(df));

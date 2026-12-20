@@ -1089,7 +1089,7 @@ inline bool cvec_fuse() {
 // gate_attn reads after the attention.
 inline int pa_q16_needed() {   // halves of T x kQW to keep: 0, 1, or 2 (E1167)
 #if defined(STRATA_USE_HIP)
-    static const int v = [] { const char* e = std::getenv("STRATA_PROMPT_ATTN_RDNA2"); const int m = e ? std::atoi(e) : 0; return m >= 2 && m <= 9 ? (m >= 8 ? 2 : 1) : 0; }();   // E1167: 8 / 9 add q's int16 low parts
+    static const int v = [] { const char* e = std::getenv("STRATA_PROMPT_ATTN_RDNA2"); const int m = e ? std::atoi(e) : 0; return m >= 2 && m <= 10 ? (m >= 8 ? 2 : 1) : 0; }();   // E1167: 8 / 9 add q's int16 low parts ([claude] E1248: 10 its int8 ones)
     return v;
 #else
     return false;

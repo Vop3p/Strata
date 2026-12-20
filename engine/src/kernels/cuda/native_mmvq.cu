@@ -3782,11 +3782,19 @@ constexpr IlRows58 kIlRows58_80[] = {   // CMP 170HX, as kIlRows_80
     {14, {{0, 0, 4, 2, 4}, {0, 0, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 0, 4, 2, 4}}},   // Q6_K
     {11, {{0, 0, 4, 2, 4}, {0, 0, 4, 1, 4}, {0, 0, 1, 1, 1}, {1, 1, 1, 1, 1}}},   // Q3_K
 };
+constexpr IlRows58 kIlRows58_1030[] = {   // gfx1030 (E1254); rows 4 runs as 2 at 5-8 columns
+    {23, {{1, 0, 2, 2, 2}, {1, 0, 4, 2, 2}, {1, 1, 1, 4, 4}, {1, 1, 1, 1, 1}}},   // IQ4_XS
+    {12, {{1, 0, 4, 4, 4}, {1, 0, 1, 1, 1}, {1, 4, 4, 4, 4}, {1, 4, 4, 4, 4}}},   // Q4_K
+    {13, {{1, 0, 1, 4, 4}, {1, 1, 1, 1, 1}, {4, 4, 4, 4, 4}, {1, 4, 4, 4, 4}}},   // Q5_K
+    {14, {{0, 0, 4, 4, 4}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {4, 2, 2, 2, 4}}},   // Q6_K
+    {11, {{2, 4, 4, 4, 4}, {1, 0, 1, 1, 2}, {1, 4, 4, 2, 2}, {1, 2, 4, 4, 4}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
+    {1030, kIlRows58_1030, sizeof(kIlRows58_1030) / sizeof(IlRows58)},   // gfx1030 (E1254)
 };
 // One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (STRATA_MMVQ_IL_T1=0 turns this off).
 struct Il1Rows { int type; uint8_t r[5]; };
@@ -3809,12 +3817,16 @@ constexpr Il1Rows kIl1Rows_80[] = {   // CMP 170HX, as kIlRows_80
     {13, {0, 0, 0, 4, 1}},   // Q5_K
     {11, {0, 0, 2, 2, 2}},   // Q3_K
 };
+constexpr Il1Rows kIl1Rows_1030[] = {   // gfx1030 (E1254)
+    {23, {1, 1, 2, 2, 0}}, {12, {0, 1, 1, 2, 2}}, {13, {0, 1, 0, 2, 0}}, {14, {0, 1, 2, 1, 1}}, {11, {0, 1, 1, 2, 1}},
+};
 struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
 constexpr Il1Arch kIl1Arch[] = {
     {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
+    {1030, kIl1Rows_1030, sizeof(kIl1Rows_1030) / sizeof(Il1Rows)},   // gfx1030 (E1254)
 };
 bool il_env_on(const char* name) {
     const char* v = std::getenv(name);
@@ -3830,6 +3842,14 @@ bool il_89_opt_in() {
     static const bool on = strata::mmvq_il_89_resolve(std::getenv("STRATA_MMVQ_IL_89"), false, 89, strata::qwen_defaults_026());
     return on;
 }
+// gfx1030 (RX 6900 XT, HIP, STRATA_HIP_MMVQ_IL=1030): E1254 mmvq_il_parity --bench --emit-table, cold, bitwise every cell
+constexpr IlRows kIlRows_1030[] = {
+    {23, {{0, 0, 0, 0, 0}, {2, 0, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{1, 0, 1, 1, 1}, {1, 1, 2, 2, 2}, {1, 0, 1, 2, 2}}},   // Q4_K
+    {13, {{0, 0, 4, 4, 4}, {1, 0, 1, 1, 1}, {1, 0, 1, 1, 1}}},   // Q5_K
+    {14, {{1, 0, 1, 1, 1}, {1, 0, 1, 1, 1}, {1, 0, 1, 1, 1}}},   // Q6_K
+    {11, {{0, 0, 2, 2, 2}, {1, 0, 1, 1, 1}, {1, 0, 2, 2, 2}}},   // Q3_K
+};
 struct IlArch { int cc; const IlRows* t; size_t n; };
 constexpr IlArch kIlArch[] = {
     {60, kIlRows_60, sizeof(kIlRows_60) / sizeof(IlRows)},   // Pascal GP100: measured on a Tesla P100
@@ -3842,6 +3862,7 @@ constexpr IlArch kIlArch[] = {
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
     // was measured on an RTX 5070 (48 SMs) and stays that card's
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
+    {1030, kIlRows_1030, sizeof(kIlRows_1030) / sizeof(IlRows)},   // gfx1030 RX 6900 XT (E1254)
 };
 // STRATA_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
 // type 23/12/13/14, ncols 2-4, r* = rows a warp 0/1/2/4 for the five n_out classes).  Parsed once.
@@ -3915,7 +3936,9 @@ int il_cc() {
 #if defined(__HIPCC__)
     static const int hip_cc = [] {
         const char* v = std::getenv("STRATA_HIP_MMVQ_IL");
-        return (v != nullptr && std::atoi(v) != 0) ? 80 : 0;
+        // =1: upstream's sm_80 tables; =1030: the tables measured on an RX 6900 XT (E1254)
+        if (v == nullptr || std::atoi(v) == 0) return 0;
+        return std::atoi(v) == 1030 ? 1030 : 80;
     }();
     return hip_cc;
 #else

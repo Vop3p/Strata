@@ -2361,7 +2361,25 @@ bool pf_hc_region() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_HC_REGION"); return v != nullptr && std::atoi(v) != 0; }();
     return on && !gr_unfused();
 }
-uint64_t hc_set_bytes(size_t T, bool f16_io) {
+// E1237 (opt-in, with STRATA_PF_HC_REGION): where in the region the hyper-connection read's set starts.
+// STRATA_PF_HC_REGION_SKEW=<KiB>: that many KiB past the region's start (the region grows by as much when the set is its
+// largest user); STRATA_PF_HC_REGION_AT=end: at the region's end (256-byte aligned).  Same kernels, same values: only the
+// set's addresses move (E1236: at the region's start its two kernels ran 12 - 15 % slower).
+uint64_t pf_hc_region_skew() {
+    static const uint64_t v = [] {
+        const char* e = std::getenv("STRATA_PF_HC_REGION_SKEW");
+        const uint64_t b = e ? (uint64_t) std::max(0ll, std::atoll(e)) * 1024ull : 0;
+        return (b + 255) & ~255ull;
+    }();
+    return v;
+}
+bool pf_hc_region_at_end() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HC_REGION_AT"); return e != nullptr && std::strcmp(e, "end") == 0; }();
+    return v;
+}
+uint64_t hc_set_bytes_raw(size_t T, bool f16_io);
+uint64_t hc_set_bytes(size_t T, bool f16_io) { return hc_set_bytes_raw(T, f16_io) + (pf_hc_region_at_end() ? 0 : pf_hc_region_skew()); }
+uint64_t hc_set_bytes_raw(size_t T, bool f16_io) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok);
     a.take<float>(T * D, ok);
@@ -2929,7 +2947,15 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (hcr) {   // STRATA_PF_HC_REGION: the hyper-connection read's set, from the region's start like the others
             Alloc h;
-            h.base = base; h.cap = region; h.owned = &m.owned;
+            const uint64_t hb = hc_set_bytes_raw(T, m.f16_io);
+            const uint64_t off = pf_hc_region_at_end() ? ((region - hb) & ~255ull) : pf_hc_region_skew();
+            h.base = base + off; h.cap = region - off; h.owned = &m.owned;
+            static bool said = false;
+            if (!said && (off != 0 || pf_hc_region_at_end())) {
+                said = true;
+                std::fprintf(stderr, "strata prefill: STRATA_PF_HC_REGION placement: the hyper-connection read's set at region offset %llu KiB of %llu MiB (%s)\n",
+                             (unsigned long long) (off >> 10), (unsigned long long) (region >> 20), pf_hc_region_at_end() ? "at the end" : "skew");
+            }
             m.xn16 = h.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = h.take<float>(T * LR, ok);
             m.lo16 = h.take<uint16_t>(T * LR, ok); m.gated = h.take<float>(T * D, ok);
             if (bf16x2_hc(m.f16_io)) { m.xn16_lo = h.take<uint16_t>(T * D, ok); m.lo16_lo = h.take<uint16_t>(T * LR, ok); }

@@ -973,8 +973,13 @@ bool refill_queued(strata::core::ExpertCache& c, int32_t slot, const uint8_t* b,
         ((uintptr_t) dst & 15) == 0) {
         void* dsrc = nullptr;
         if (cudaHostGetDevicePointer(&dsrc, const_cast<uint8_t*>(b), 0) == cudaSuccess && dsrc != nullptr) {
-            const cudaStream_t st = kc_stream();   // E1271l: not stream 0 (see kc_stream); synced here, so the
-            if (st != nullptr) {                   // caller's sync_queued finds it done
+            // [claude] E1271zf: off by default.  Synchronizing every refill copy here serialized the prompt's final refill
+            // (one stage's issue took 340 ms, the stages no longer overlapped): FN 4K +0.22 s / 16K +0.38 s before the
+            // first token.  The non-blocking stream did not cure the decode hang (E1271l/m; the table upload did, E1271o),
+            // so the default is upstream's stream-0 copy again; STRATA_REFILL_KC_STREAM=1 keeps the E1271l variant.
+            static const bool kc_refill = [] { const char* v = std::getenv("STRATA_REFILL_KC_STREAM"); return v != nullptr && v[0] == '1'; }();
+            const cudaStream_t st = kc_refill ? kc_stream() : nullptr;   // E1271l: not stream 0 (see kc_stream); synced
+            if (st != nullptr) {                   // here, so the caller's sync_queued finds it done
                 strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, nb / 4, (void*) st);
                 cudaError_t e = cudaGetLastError();
                 if (e == cudaSuccess) e = cudaStreamSynchronize(st);

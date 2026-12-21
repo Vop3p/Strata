@@ -897,6 +897,24 @@ cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_
 #endif
     return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
 }
+// [claude] E1271k/l: the kernel copies below run on a non-blocking stream of the current card, not the legacy one.  A
+// kernel on stream 0 waits behind every blocking stream's work on the card; on 0.2.36 the pipelined decode reaches these
+// copies (an adaptive round's table upload, a lent slot's refill) while a window is in flight waiting for the host's CPU
+// experts, and the window and the copy then waited on each other (FN decode hung at the first adaptive round).  The plain
+// copies they replace never waited on the windows either.  nullptr when the stream cannot be made (the plain copy then).
+cudaStream_t kc_stream() {
+    static std::mutex mu;
+    static std::map<int, cudaStream_t> streams;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = streams.find(dev);
+    if (it != streams.end()) return it->second;
+    cudaStream_t st = nullptr;
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+    streams[dev] = st;
+    return st;
+}
 // #884, the same switch: every adaptive round ends with a whole residency table uploaded to each card (res_put, a
 // synchronous cudaMemcpy from pageable memory, so a copy-engine job through the driver's staging buffer) - in decode the
 // only host-to-device copy left on SDMA once the swaps themselves copy with a kernel (2x RX 6900 XT: 98,304 bytes, about
@@ -906,7 +924,13 @@ cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_
 // next one writes it.
 cudaError_t res_table_put(int32_t* dst, const int32_t* src, size_t n) {
 #if defined(STRATA_USE_HIP)
-    if (adapt_kernel_copy() && n % 4 == 0 && ((uintptr_t) dst & 15) == 0) {
+    // [claude] E1271o: off.  The pipelined decode uploads the table (pl_adapt -> pl_apply -> res_upload) while window B is
+    // in flight with its wait_flag spin kernels waiting for this thread's CPU experts.  A copy engine job (the cudaMemcpy
+    // below, upstream's code) needs no compute queue; a kernel does, and the host then waited on it while it sat behind
+    // B's spinning kernel - FN decode hung at the first adaptive round on 0.2.36 (E1271k: the switch off, no hang; moving
+    // the kernel to a non-blocking stream did not help, E1271l/m: streams share the card's few hardware queues).
+    static constexpr bool kTableKernel = false;
+    if (kTableKernel && adapt_kernel_copy() && n % 4 == 0 && ((uintptr_t) dst & 15) == 0) {
         static std::mutex mu;
         static int32_t* mirror = nullptr;
         static size_t cap = 0;
@@ -925,9 +949,12 @@ cudaError_t res_table_put(int32_t* dst, const int32_t* src, size_t n) {
         void* dsrc = nullptr;
         if (mirror != nullptr && cudaHostGetDevicePointer(&dsrc, mirror, 0) == cudaSuccess && dsrc != nullptr) {
             std::memcpy(mirror, src, n * sizeof(int32_t));
-            strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) n, nullptr);
-            const cudaError_t e = cudaGetLastError();
-            return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+            const cudaStream_t st = kc_stream();
+            if (st != nullptr) {
+                strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) n, (void*) st);
+                const cudaError_t e = cudaGetLastError();
+                return e != cudaSuccess ? e : cudaStreamSynchronize(st);
+            }
         }
         (void) cudaGetLastError();
     }
@@ -946,6 +973,15 @@ bool refill_queued(strata::core::ExpertCache& c, int32_t slot, const uint8_t* b,
         ((uintptr_t) dst & 15) == 0) {
         void* dsrc = nullptr;
         if (cudaHostGetDevicePointer(&dsrc, const_cast<uint8_t*>(b), 0) == cudaSuccess && dsrc != nullptr) {
+            const cudaStream_t st = kc_stream();   // E1271l: not stream 0 (see kc_stream); synced here, so the
+            if (st != nullptr) {                   // caller's sync_queued finds it done
+                strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, nb / 4, (void*) st);
+                cudaError_t e = cudaGetLastError();
+                if (e == cudaSuccess) e = cudaStreamSynchronize(st);
+                if (e == cudaSuccess) return true;
+                err = std::string("refill kernel copy: ") + cudaGetErrorString(e);
+                return false;
+            }
             strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, nb / 4, nullptr);
             const cudaError_t e = cudaGetLastError();
             if (e == cudaSuccess) return true;

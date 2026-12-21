@@ -1059,7 +1059,6 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     uint32_t* const s_r = smem + SM::o_r;
     float* const s_ad = (float*) (smem + SM::o_d);
     float* const s_as = (float*) (smem + SM::o_s);
-    float* const s_as = (float*) (smem + SM::o_s);   // E1102: the minimum formats' d_x * sum of the block's 32 codes
     int* const s_src = (int*) (smem + SM::o_src);
 
     const int ng = *n_groups;
@@ -1163,12 +1162,6 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
             for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
             s_as[b * SM::SZ_D + ba * 128 + ea] = __uint_as_float(ar[0]) * (float) sum;
         }
-        if constexpr (i8_min_type(T)) {
-            int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
-#pragma unroll
-            for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
-            s_as[b * SM::SZ_S + ba * 128 + ea] = __uint_as_float(ar[0]) * (float) sum;
-        }
     };
 
     float acc[16][NRW];
@@ -1202,7 +1195,6 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         const uint32_t* const Rb = s_r + b * SM::SZ_R;
         const float* const Db = s_ad + b * SM::SZ_D;
         const float* const Sb = s_as + b * SM::SZ_D;
-        const float* const Sb = s_as + b * SM::SZ_S;   // (the minimum formats only)
         auto blk_body = [&](int blk) __attribute__((always_inline)) {
             uint4 rc[NRW], wv[NRW][2];
 #pragma unroll

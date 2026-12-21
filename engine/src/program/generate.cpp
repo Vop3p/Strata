@@ -10324,7 +10324,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (rope_k != nullptr)
+            if (slot_rope_share && !use_shared_k && !slot_slim && slot_cfg_ptr != nullptr && slot_cfg.share_rope_from != nullptr)
                 std::fprintf(stderr, "strata generate: STRATA_SLOT_ROPE_SHARE=1: CUDA%d's slot sessions borrow its main "
                                      "session's RoPE table\n", dev);
             for (int b = 0; b < fit; ++b) {
@@ -21206,20 +21206,23 @@ int main(int argc, char** argv) {
                 for (const PfPart& p : pf_parts) {
                     if (p.first < 0 || p.cache == nullptr) continue;   // this part keeps its own buffers
                     const int64_t live = p.cache->slots();
+                    // #6417: when an elastic grow falls at most one segment short of full_slots(), judge the soft kAutoLendPct
+                    // cap against full_slots() so --prefill auto:32768 does not stick at 16384; the hard floor still protects live.
+                    const int64_t cap_slots =
+                        (p.cache->segmented() && p.cache->segment_bytes() > 0 && p.cache->full_bytes() - p.cache->mapped_bytes() <= p.cache->segment_bytes())
+                            ? p.cache->full_slots()
+                            : live;
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                     // the cap with the auto scan's tail (fit_out_rule.hpp), the floor with today's (the start-up layout)
-                    const int64_t k = part_slots(p, c, o.prefill_auto ? pf_fit_tail : -1), k_floor = part_slots(p, c);
-                    if (k <= 0 || k_floor <= 0 || k_floor + g_lend_keep + p.keep_head > live) return false;
+                    const int64_t k = part_slots(p, c, o.prefill_auto ? pf_fit_tail : -1);
+                    const int64_t k_floor = part_slots(p, c);
 #else
                     const int64_t k = part_slots(p, c);
-                    if (k <= 0 || k + g_lend_keep + p.keep_head > live) return false;
+                    const int64_t k_floor = k;
 #endif
                     if (k <= 0 || k_floor <= 0) return false;
-                    if (g_lend_keep + k_floor > live) return false;
+                    if (g_lend_keep + k_floor + p.keep_head > live) return false;   // [claude] keep_head: STRATA_SLOT_LAZY's slot region
                     if (o.prefill_auto && k * 100 > kAutoLendPct * cap_slots) return false;
-                }
-                return true;
-                    if (o.prefill_auto && k * 100 > kAutoLendPct * live) return false;
                 }
                 return true;
             };
@@ -21350,12 +21353,21 @@ int main(int argc, char** argv) {
                         if (!ok || slot >= live) { keep_out.emplace_back(i, slot); continue; }
                         const int64_t layer = i / g.n_expert;
                         int64_t pick = i;
+#if defined(STRATA_HAVE_Q4S)
+                        const auto& elay = strata::kernels::cpu::expert_layout();
+                        const uint64_t cap = elay.sk ? xc.slot_capacity(slot) : ~uint64_t{0};
+                        if (host_res[(size_t) i] >= 0 || (elay.sk && elay.blob_bytes(layer, i % g.n_expert) > cap)) {
+#else
                         if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
+#endif
                             pick = -1;
                             float best = -1.0f;
                             for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                                 const size_t j = (size_t) (layer * g.n_expert + ex);
                                 if (host_res[j] >= 0) continue;
+#if defined(STRATA_HAVE_Q4S)
+                                if (elay.sk && elay.blob_bytes(layer, ex) > cap) continue;
+#endif
                                 const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                                 if (u > best) { best = u; pick = (int64_t) j; }
                             }
@@ -21366,56 +21378,42 @@ int main(int argc, char** argv) {
                         // call reuses: with queued copies, a later expert's bytes landed in earlier slots (V1b: 905 of 1370
                         // refilled slots wrong, the next request non-finite).  The adaptive tier moves experts out of RAM, which
                         // is why turning it off hid this (E729c).
+#if defined(STRATA_HAVE_Q4S)
+                        if (elay.sk) {   // upstream's split-blob path; synced at once so it stays a blocking copy (E730)
+                            strata::core::BlobPart parts[3];
+                            const int np = srcp->blob_parts(layer, pick % g.n_expert, parts);
+                            if (np <= 0 || !xc.fill_slot_queued_parts(slot, parts, np, ferr) || !xc.sync_queued(ferr)) {
+                                e = "VRAM: refilling the cache failed: " + ferr;
+                                ok = false;
+                                keep_out.emplace_back(i, slot);
+                                continue;
+                            }
+                            host_res[(size_t) pick] = slot;
+                            vv_wrote[slot] = pick;
+                            continue;
+                        }
+                        const int64_t blob_b = (int64_t) elay.blob_bytes(layer, pick % g.n_expert);
+#else
+                        const int64_t blob_b = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+#endif
                         const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
-                        if (b == nullptr || !xc.fill_slot_blocking(slot, b, ferr,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                        if (b == nullptr || !xc.fill_slot_blocking(slot, b, ferr, blob_b)) {
                             e = "VRAM: refilling the cache failed: " + ferr;
                             ok = false;
                             keep_out.emplace_back(i, slot);
                             continue;
                         }
+                        srcp->note_async_read(b, nullptr);   // (the copy has landed: a no-op wait, the stage buffer released)
                         host_res[(size_t) pick] = slot;
                         vv_wrote[slot] = pick;
                         if (vv_on) {   // [claude] E730e debug: read the slot back at once (did the write land here?)
-                            const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+                            const size_t nb = (size_t) blob_b;
                             vv_tmp.resize(nb);
                             if (cudaMemcpy(vv_tmp.data(), xc.device_slot(slot), nb, cudaMemcpyDeviceToHost) != cudaSuccess ||
                                 std::memcmp(vv_tmp.data(), b, nb) != 0)
                                 ++vv_now_bad;
                             ++vv_now_n;
                         }
-                        if (pick < 0) continue;
-#if defined(STRATA_HAVE_Q4S)
-                        const int64_t pex = pick % g.n_expert;
-                        if (elay.sk) {
-                            strata::core::BlobPart parts[3];
-                            const int np = srcp->blob_parts(layer, pex, parts);
-                            if (np <= 0 || !cd.c->fill_slot_queued_parts(slot, parts, np, e)) {
-                                e = "VRAM: refilling a cache failed: " + e;
-                                vram_evicted.swap(keep_out);
-                                relend();
-                                res_upload();
-                                return false;
-                            }
-                            host_res[(size_t) pick] = slot;
-                            continue;
-                        }
-                        const uint8_t* b = srcp->blob_stable(layer, pex);
-                        if (b == nullptr || !cd.c->fill_slot_queued(slot, b, e,
-                                (int64_t) elay.blob_bytes(layer, pex))) {
-#else
-                        const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
-                        if (b == nullptr || !cd.c->fill_slot_queued(slot, b, e,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
-#endif
-                            e = "VRAM: refilling a cache failed: " + e;
-                            vram_evicted.swap(keep_out);
-                            relend();
-                            res_upload();
-                            return false;
-                        }
-                        srcp->note_async_read(b, nullptr);
-                        host_res[(size_t) pick] = slot;
                     }
                     ev.swap(keep_out);
                     // the copies land before any table names their slots (a failed wait: nothing it queued is resident)
@@ -26400,10 +26398,10 @@ int main(int argc, char** argv) {
             }
             int64_t resume = 0;
             bool from_live = false;
+            bool restored_image = false;   // STRATA_CKPT_AT_RESTORE: a parked or SSD image was restored for this request
 #ifdef STRATA_WITH_LOOP
             if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
 #else
-            bool restored_image = false;   // STRATA_CKPT_AT_RESTORE: a parked or SSD image was restored for this request
             if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
 #endif
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
@@ -28372,7 +28370,7 @@ int main(int argc, char** argv) {
                             const bool shared = rope_share_on && same_dev.qsa_states != nullptr && same_dev.qsa_alloc > 0 &&
                                                 same_dev.qsa_states[same_dev.qsa_primary()].cos_tab != nullptr;
                             dp_room_cells[i] = cells;
-                            room_b[i] = strata::core::session_bytes(g, cells, K, lo, hi, shared);
+                            room_b[i] = strata::core::session_bytes(g, cells, K, lo, hi, nullptr, shared);
                         }
                         static int said = 2;
                         if (said > 0) {
@@ -28448,7 +28446,7 @@ int main(int argc, char** argv) {
                     }
                     want_raw = conc_read_chunk;
                 }
-                const int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
+                int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;   // (STRATA_DP_LOAN_STEP may lower it)
                 itl_lent_capped = want < want_raw;
                 // [claude] E1204 STRATA_DP_LOAN_STEP=1 (opt-in): a read the DP path takes lends the DP plan's chunk, not the configured
                 // one.  run_dp_ex cuts the segment into an even number of balanced chunks of dp_step_for(n) tokens (16K: 8192), but the

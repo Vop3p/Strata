@@ -6119,7 +6119,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             cudaStreamWaitEvent(m.cs, m.copied[r % (size_t) m.ring], 0);
         };
         size_t given_upto = 0;   // STRATA_I8_DEFER: the last count handed back to the stager
-        size_t given_upto = 0;   // E891 (STRATA_I8_DEFER): the last count handed back to the stager
         auto give_back = [&](size_t upto) {
             given_upto = upto;
             if (threaded_issue) a_consumed.store(upto, std::memory_order_release);
@@ -6396,7 +6395,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 // E1178 STRATA_HC_QF: the norm writes the down projection's int8 activations and inj (no xn16)
-                bool qf = !r16_live && hc_qf_ok(m.f16_io, m.xn16_lo, T, ldx, xf16, wd, wi);
+                bool qf = hc_qf_ok(m.f16_io, m.xn16_lo, T, ldx, xf16, wd, wi);
                 if (gr_unfused()) {
                     gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
                     inj_ready = false;
@@ -9736,12 +9735,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // can be refilled before it is read.  The stager is held back by those entries meanwhile: when the entries not yet
                             // handed back plus a full group would come near the ring, the early launch is kept.
                             static const bool i8_defer = [] { const char* v = std::getenv("STRATA_I8_DEFER"); return v != nullptr && v[0] == '1'; }();
-                            // E891 (STRATA_I8_DEFER=1, opt-in, the int8 groups only): an entry the routing did not pick no longer launches the
-                            // open int8 group early (a fragment of a group, often one expert of a few rows: the int8 kernels' worst case); its own
-                            // slot gets its event at once, and the hand-back to the stager waits until the group has launched (its slots' events
-                            // are recorded in the flush), so no slot of the open group can be refilled before it is read.  The stager is held back
-                            // by those entries meanwhile: when the open entries plus a full group would come near the ring, the old early launch.
-                            static const bool i8_defer = [] { const char* v = std::getenv("STRATA_I8_DEFER"); return v != nullptr && v[0] == '1'; }();
                             auto release_to = [&](int32_t e_stop) {
                                 while (k < kend && seq[k].e < e_stop) {
                                     const bool defer = i8_defer && i8_l && gg_nslots > 0 &&
@@ -10007,7 +10000,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 } else if (wnn) {
                     // E1178 STRATA_HC_QF: the next half's read as gr_norm_qf when that read can take it
                     bool qfw = false;
-                    if (hc_qf_env() && !r16_live && !use_r16 && !(half == 1 && moe_combine_deferred)) {   // (a deferred MoE combine has not written bo yet)
+                    if (hc_qf_env() && !use_r16 && !(half == 1 && moe_combine_deferred)) {   // (a deferred MoE combine has not written bo yet)
                         const core::LayerView vn(*m.wt, nl);
                         const char* np = half == 0 ? "hc_ffn_" : "hc_attn_";
                         const core::WeightRef* nwd = need(vn, (std::string(np) + "down.weight").c_str(), err);

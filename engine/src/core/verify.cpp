@@ -2915,6 +2915,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bool gdn_q_done = false;
                 const bool gdn_qfuse = g_qfuse() || ((strata::core::r9700_q4_gdn_fuse_q8() || strata::core::kqp_amd_dec()) && !self_commit && !batch_rec_);
                 bool gdn_coop_done = false;
+                bool gdn_wrote_q8 = false;   // [claude] E765: the output norm wrote the out-projection's q8_1 (declared outside !gdn_coop_done: read after it)
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                 if (!batch_rec_ && !tree_rec_ && !self_commit && tb == 0 &&
 #ifdef STRATA_WITH_LOOP
@@ -3048,7 +3049,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 // the recurrence from the untouched state over tokens [0, te); parallel across up to kVerifyMaxT slot runs!
                 int n_gdn_grp = 0;
-                bool gdn_wrote_q8 = false;   // [claude] E765: the output norm wrote the out-projection's q8_1
                 if (batch_rec_ && g_batch_gdn_groups) {
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -4351,6 +4351,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 } else
 #endif
+                {   // (one statement for the else above)
                 // [claude] E759 STRATA_ROUTE_BELL=1 (opt-in): the doorbell below folded into the router's launch, only where
                 // nothing runs between them (no route prior / route-resident / route stats / device plan / stored ring) and
                 // the publish is the plain one with weights (always_publish_ or remote_opt_)
@@ -4367,6 +4368,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    m_x_ + tb * N, m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
                 else
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                }
 #ifdef STRATA_Q4_OPT
                 }
 #endif

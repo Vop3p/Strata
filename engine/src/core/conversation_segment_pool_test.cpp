@@ -13,6 +13,10 @@
 #ifdef _WIN32
 #include <malloc.h>
 #endif
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace strata::core;
 
@@ -57,6 +61,48 @@ struct FakeOs final : SegmentPoolOs {
     bool populate(void*, size_t n) override { if (refuse_populate) return false; ++populates; populated_bytes += n; return true; }
     void release(void* p, size_t n) override { ++releases; released_bytes += n; std::memset(p, 0, n); }
 };
+
+#if defined(__linux__)
+size_t resident_pages(void* p, size_t bytes) {
+    const long page = ::sysconf(_SC_PAGESIZE);
+    check(page > 0, "Linux reports a page size");
+    std::vector<unsigned char> flags((bytes + size_t(page) - 1) / size_t(page));
+    check(::mincore(p, bytes, flags.data()) == 0, "mincore reads this pool's mapped pages");
+    return size_t(std::count_if(flags.begin(), flags.end(), [](unsigned char v) { return (v & 1) != 0; }));
+}
+
+void linux_residency_case(size_t bytes) {
+    LinuxSegmentPoolOs os;
+    SegmentPool pool(os, 8 * MiB);
+    check(pool.active(), "the real Linux pool reserves its arena");
+    check(pool.populate_step(4 * MiB) == 4 * MiB, "Linux populates the warm prefix");
+    auto* p = static_cast<uint8_t*>(pool.allocate(bytes));
+    check(p != nullptr && pool.contains(p), "the Linux allocation belongs to the pool");
+    const size_t page = size_t(::sysconf(_SC_PAGESIZE));
+    const size_t pages = (bytes + page - 1) / page;
+    check(resident_pages(p, bytes) == pages, "the allocated warm pages are resident");
+    std::memset(p, 0x5a, bytes);
+    check(pool.deallocate(p, bytes), "return the Linux range for warm reuse");
+    auto* reused = static_cast<uint8_t*>(pool.allocate(bytes));
+    check(reused == p, "the warm range is reused");
+    check(resident_pages(reused, bytes) == pages, "warm reuse retains the resident pages");
+    check(std::all_of(reused, reused + bytes, [](uint8_t v) { return v == 0x5a; }), "warm reuse retains every byte");
+    const size_t rounded = (bytes + SegmentPool::granule - 1) / SegmentPool::granule * SegmentPool::granule;
+    check(pool.shrink(size_t(-1)) == 4 * MiB - rounded, "shrink releases only idle warm granules");
+    check(resident_pages(reused, bytes) == pages, "shrinking idle neighbours retains live residency");
+    check(std::all_of(reused, reused + bytes, [](uint8_t v) { return v == 0x5a; }), "shrinking neighbours retains live bytes");
+    check(pool.deallocate(reused, bytes), "return the range before reclaim");
+    check(pool.shrink(size_t(-1)) == rounded, "shrink reclaims the now-idle range");
+    check(resident_pages(p, bytes) == 0, "MADV_DONTNEED drops the idle pages from residency");
+    auto* cold = static_cast<uint8_t*>(pool.allocate(bytes));
+    check(cold == p, "the reclaimed address remains reusable");
+    check(resident_pages(cold, bytes) == 0, "cold allocation alone does not populate Linux pages");
+    std::memset(cold, 0x3c, bytes);
+    check(resident_pages(cold, bytes) == pages, "a first write repopulates the reclaimed pages");
+    check(std::all_of(cold, cold + bytes, [](uint8_t v) { return v == 0x3c; }), "the repopulated range retains its bytes");
+    check(pool.deallocate(cold, bytes), "return the repopulated range");
+}
+#endif
 }
 
 int main() {
@@ -289,6 +335,11 @@ int main() {
         segment_pool_uninstall_for_test();
         check(segment_pool() == nullptr, "uninstalled by the test");
     }
+#if defined(__linux__)
+    // Observe real pages as well as FakeOs accounting, including a non-page-aligned request.
+    linux_residency_case(SegmentPool::min_alloc);
+    linux_residency_case(2 * MiB + 1);
+#endif
     std::printf("conversation_segment_pool_test: %d checks passed\n", checks);
     return 0;
 }

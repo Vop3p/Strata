@@ -11033,6 +11033,16 @@ __device__ __forceinline__ float dot8q(const unsigned lo, const unsigned hi, con
     acc = fmaf((float) (int8_t) (hi >> 16), x1.z, acc); acc = fmaf((float) (int8_t) (hi >> 24), x1.w, acc);
     return acc;
 }
+// [claude] E1269: the same 8 products against floats read through the constant address space (scalar loads)
+typedef __attribute__((address_space(4))) const float hcp_cfloat;
+__device__ __forceinline__ float dot8s(const unsigned lo, const unsigned hi, const hcp_cfloat* x) {
+    float acc = 0.0f;
+    acc = fmaf((float) (int8_t) (lo), x[0], acc);       acc = fmaf((float) (int8_t) (lo >> 8), x[1], acc);
+    acc = fmaf((float) (int8_t) (lo >> 16), x[2], acc); acc = fmaf((float) (int8_t) (lo >> 24), x[3], acc);
+    acc = fmaf((float) (int8_t) (hi), x[4], acc);       acc = fmaf((float) (int8_t) (hi >> 8), x[5], acc);
+    acc = fmaf((float) (int8_t) (hi >> 16), x[6], acc); acc = fmaf((float) (int8_t) (hi >> 24), x[7], acc);
+    return acc;
+}
 // E693: rows of bf16 -> int8 codes, one scale (amax / 127) per `len` contiguous values; a block per (segment, row), a
 // thread per value (len <= 320, a multiple of 32).  rint is round-half-even (the microbenchmark's lrintf).
 __global__ void q8_rows_kernel(const uint16_t* src, int ld_src, int len, int8_t* dst, int ld_dst, float* scl, int nseg) {
@@ -11164,9 +11174,14 @@ __device__ __forceinline__ void hcp_q81_store(uint8_t* q8, int c, float xi) {
     y->qs[c % 32] = q;
     if (c % 32 == 0) y->ds = q8_1_ds(d, sum);
 }
-template <int T, bool DP = false, int Q8 = 0>   // Q8: 0 bf16, 1 int8 (E693 scales), 2 int8 on Q8_0's grid (E708)
+// [claude] E1269 CS (STRATA_HCP_CSGPR=1, Q8 2 only): stage C's half `uh` is wave-uniform (threads 0..127 the first
+// half of every row, 128..255 the second) so `lo` is the same for the whole wave and is read with scalar loads (constant
+// address space, after s_dcache_inv: other blocks wrote it before the barrier) - no LDS staging of `lo`, no LDS reads in
+// the dot products.  The halves meet through LDS in the same order as the shuffle (first + second): bitwise the same.
+template <int T, bool DP = false, int Q8 = 0, bool CS = false>   // Q8: 0 bf16, 1 int8 (E693 scales), 2 int8 on Q8_0's grid (E708)
 __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     static_assert(!(DP && Q8), "the double reference reads the bf16 weights");
+    static_assert(!CS || Q8 == 2, "the scalar-lo stage C is written for the Q8_0-grid int8 read");
     using A = typename std::conditional<DP, double, float>::type;
     __shared__ __align__(16) float xs[T][SL];
     __shared__ __align__(16) float lo[T][LR];
@@ -11294,52 +11309,66 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
         }
     }
     if (!grid_sync(f.bar, f.timeout_ticks)) return;
-    for (int idx = tid; idx < T * LR; idx += THREADS) {
-        const int k = idx / LR, r = idx - k * LR;
-        lo[k][r] = f.a[k].lo[r];
+    if constexpr (!CS) {
+        for (int idx = tid; idx < T * LR; idx += THREADS) {
+            const int k = idx / LR, r = idx - k * LR;
+            lo[k][r] = f.a[k].lo[r];
+        }
+        __syncthreads();
     }
-    __syncthreads();
     // (C) the up projection, a thread pair per row (block b: columns 32 b .. 32 b + 31 of all four streams), then the
     // epilogue as gr_up_kernel
     {
         const int d0 = b * UPC;
-        const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
-        // A thread pair splits the hc_lr row in halves of UPH chunks of 8: Flash-Next (hc_lr 320) 20 chunks read five a
-        // batch, as before; q4_lite (hc_lr 256) 16 chunks, four a batch (it read 20 chunks a half before: past the row).
-        constexpr int UPH = LR / 16, UPB = UPH % 5 == 0 ? 5 : 4;
-        static_assert(LR % 16 == 0 && UPH % UPB == 0, "persistent hc read: hc_lr must split into halves of whole batches");
+        const int ur = CS ? (tid & 127) : (tid >> 1);
+        const int uh = CS ? __builtin_amdgcn_readfirstlane(tid >> 7) : (tid & 1);
+        const int uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
+        static_assert(!CS || HC * UPC == 128, "CS: 128 rows a block, a half a wave group");
+        // A thread pair splits the hc_lr row in halves of HH values: Flash-Next (hc_lr 320) 160, q4_lite (hc_lr 256) 128
+        // (this read assumed 160 before and ran past the row on q4_lite).  All counts below follow HH; Flash-Next keeps
+        // its old values (20 bf16 chunks five a batch, ten int8 uint4 loads, five 32-value scale groups).
+        constexpr int HH = LR / 2, UPH = HH / 8, UPB = UPH % 5 == 0 ? 5 : 4, Q4N = HH / 16, QG = HH / 32;
+        static_assert(HH % 32 == 0 && UPH % UPB == 0, "persistent hc read: hc_lr must split into halves of 32-value groups");
         const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * UPH;
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;
-        if constexpr (Q8 == 2) {   // E708: the thread's 160 int8 codes = five 32-value groups, one fp16 scale each
-            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * 160);
-            uint4 w[10];
+        if constexpr (Q8 == 2) {   // E708: the thread's HH int8 codes = QG 32-value groups, one fp16 scale each
+            if constexpr (CS) __builtin_amdgcn_s_dcache_inv();   // [claude] E1269: lo came from other blocks' vector stores
+            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * HH);
+            uint4 w[Q4N];
 #pragma unroll
-            for (int q = 0; q < 10; ++q) w[q] = __ldg(q4 + q);
-            const uint16_t* sh = f.suh + (size_t) ui * (LR / 32) + uh * 5;
+            for (int q = 0; q < Q4N; ++q) w[q] = __ldg(q4 + q);
+            const uint16_t* sh = f.suh + (size_t) ui * (LR / 32) + uh * QG;
 #pragma unroll
-            for (int gq = 0; gq < 5; ++gq) {
+            for (int gq = 0; gq < QG; ++gq) {
                 const float sc = h2f_bits(__ldg(sh + gq));
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    const float* lk = &lo[k][uh * 160] + gq * 32;
+                    if constexpr (CS) {
+                        const hcp_cfloat* lk = (const hcp_cfloat*) (uintptr_t) (f.a[k].lo + uh * HH + gq * 32);
+                        const float s = (dot8s(w[2 * gq].x, w[2 * gq].y, lk) + dot8s(w[2 * gq].z, w[2 * gq].w, lk + 8)) +
+                                        (dot8s(w[2 * gq + 1].x, w[2 * gq + 1].y, lk + 16) + dot8s(w[2 * gq + 1].z, w[2 * gq + 1].w, lk + 24));
+                        v[k] = fmaf(s, sc, v[k]);
+                    } else {
+                    const float* lk = &lo[k][uh * HH] + gq * 32;
                     const float s = (dot8q(w[2 * gq].x, w[2 * gq].y, lk) + dot8q(w[2 * gq].z, w[2 * gq].w, lk + 8)) +
                                     (dot8q(w[2 * gq + 1].x, w[2 * gq + 1].y, lk + 16) + dot8q(w[2 * gq + 1].z, w[2 * gq + 1].w, lk + 24));
                     v[k] = fmaf(s, sc, v[k]);
+                    }
                 }
             }
-        } else if constexpr (Q8 == 1) {   // E693: the thread's 160 int8 codes in ten uint4 loads, one scale a row
-            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * 160);
-            uint4 w[10];
+        } else if constexpr (Q8 == 1) {   // E693: the thread's HH int8 codes in Q4N uint4 loads, one scale a row
+            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * HH);
+            uint4 w[Q4N];
 #pragma unroll
-            for (int q = 0; q < 10; ++q) w[q] = __ldg(q4 + q);
+            for (int q = 0; q < Q4N; ++q) w[q] = __ldg(q4 + q);
 #pragma unroll
-            for (int q = 0; q < 10; ++q)
+            for (int q = 0; q < Q4N; ++q)
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    v[k] += dot8q(w[q].x, w[q].y, &lo[k][uh * 160] + q * 16);
-                    v[k] += dot8q(w[q].z, w[q].w, &lo[k][uh * 160] + q * 16 + 8);
+                    v[k] += dot8q(w[q].x, w[q].y, &lo[k][uh * HH] + q * 16);
+                    v[k] += dot8q(w[q].z, w[q].w, &lo[k][uh * HH] + q * 16 + 8);
                 }
             const float sc = __ldg(f.su + ui);
 #pragma unroll
@@ -11359,8 +11388,18 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
                 }
         }
         float acc[T];
+        if constexpr (CS) {   // [claude] E1269: the second half (waves 4..7) hands its sums to the first through LDS (lo is unused)
+            if (uh == 1) {
+#pragma unroll
+                for (int k = 0; k < T; ++k) lo[k][ur] = v[k];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int k = 0; k < T; ++k) acc[k] = uh == 0 ? v[k] + lo[k][ur] : 0.0f;
+        } else {
 #pragma unroll
         for (int k = 0; k < T; ++k) acc[k] = (float) (v[k] + shfl_xor_persist(v[k], 1));
+        }
         if (uh == 0) {
             const float wn = a0.w_norm[ui];
 #pragma unroll
@@ -11412,19 +11451,29 @@ struct Q8Set {
 };
 std::map<const void*, Q8Set> g_q8[64];   // [claude] key: the BF16 w_down, or WeightRef::hc_i8 (STRATA_HC_I8ONLY)
 using KFn = void (*)(PArgs);
-template <bool DP, int Q8 = 0>
+template <bool DP, int Q8 = 0, bool CS = false>
 KFn kernel_t(int T) {
     switch (T) {
-        case 1: return persist_kernel<1, DP, Q8>;
-        case 2: return persist_kernel<2, DP, Q8>;
-        case 3: return persist_kernel<3, DP, Q8>;
-        case 4: return persist_kernel<4, DP, Q8>;
-        case 5: return persist_kernel<5, DP, Q8>;
-        case 6: return persist_kernel<6, DP, Q8>;
-        case 7: return persist_kernel<7, DP, Q8>;
-        case 8: return persist_kernel<8, DP, Q8>;
+        case 1: return persist_kernel<1, DP, Q8, CS>;
+        case 2: return persist_kernel<2, DP, Q8, CS>;
+        case 3: return persist_kernel<3, DP, Q8, CS>;
+        case 4: return persist_kernel<4, DP, Q8, CS>;
+        case 5: return persist_kernel<5, DP, Q8, CS>;
+        case 6: return persist_kernel<6, DP, Q8, CS>;
+        case 7: return persist_kernel<7, DP, Q8, CS>;
+        case 8: return persist_kernel<8, DP, Q8, CS>;
     }
     return nullptr;
+}
+// [claude] E1269 STRATA_HCP_CSGPR=1: the Q8 2 read's stage C with `lo` in scalar registers (bitwise the default kernel)
+bool csgpr_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HCP_CSGPR");
+        const bool o = v != nullptr && v[0] == '1';
+        if (o) std::fprintf(stderr, "strata hc: STRATA_HCP_CSGPR=1: the int8 persistent read's up projection reads lo with scalar loads (E1269)\n");
+        return o;
+    }();
+    return on;
 }
 bool dp_on() {
     static const bool dp = [] { const char* v = std::getenv("STRATA_HC_PERSIST"); return v != nullptr && std::atoi(v) == 3; }();
@@ -11448,7 +11497,7 @@ void launch(const FusedGrArgs* a, int n_tok, const DevState& st, cudaStream_t s,
     f.qd = nullptr; f.sd = nullptr; f.qu = nullptr; f.su = nullptr; f.sdh = nullptr; f.suh = nullptr;
     if (q8 != nullptr) {
         f.qd = q8->qd; f.sd = q8->sd; f.qu = q8->qu; f.su = q8->su; f.sdh = q8->sdh; f.suh = q8->suh;
-        if (q8->mode == 2) kernel_t<false, 2>(n_tok)<<<NB, THREADS, 0, s>>>(f);
+        if (q8->mode == 2) (csgpr_on() ? kernel_t<false, 2, true>(n_tok) : kernel_t<false, 2>(n_tok))<<<NB, THREADS, 0, s>>>(f);
         else kernel_t<false, 1>(n_tok)<<<NB, THREADS, 0, s>>>(f);
         return;
     }
@@ -11685,8 +11734,8 @@ void fused_gr_persist_init() {
                      hcp::q8_mode() == 2 ? " on Q8_0's grid, an fp16 scale per 32 values" : ", an fp32 scale per 128 columns / up row",
                      worst_q8);
     std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1: the verifier's hyper-connection read runs as one "
-                         "persistent kernel (80 blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
-                         "the check; checked against the default read, max relative difference %.2g)\n", dev, mp, max_t,
+                         "persistent kernel (%d blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
+                         "the check; checked against the default read, max relative difference %.2g)\n", dev, hcp::NB, mp, max_t,
                  timeouts, worst);
 }
 

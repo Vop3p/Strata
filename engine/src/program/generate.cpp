@@ -30817,12 +30817,27 @@ int main(int argc, char** argv) {
                 static const char* pl_trace_path = pipe_dbg_env("STRATA_PIPELINE_TRACE");
                 std::string pl_trace;
                 const Clock::time_point pl_tr0 = Clock::now();
+                if (pl_trace_path != nullptr && pipe_dbg_env("STRATA_PIPELINE_TRACE_LIVE") != nullptr)
+                    if (std::FILE* f = std::fopen((std::string(pl_trace_path) + ".live").c_str(), "a")) {
+                        std::fprintf(f, "# request p0=%lld (live)\n", (long long) (n - 1));
+                        std::fclose(f);
+                    }
                 auto tre = [&](const char* ev, int seq, int x0 = 0, int x1 = 0) {
                     if (pl_trace_path == nullptr) return;
                     char b[96];
                     std::snprintf(b, sizeof b, "%.3f %s %d %d %d\n",
                                   std::chrono::duration<double, std::milli>(Clock::now() - pl_tr0).count(), ev, seq, x0, x1);
                     pl_trace += b;
+                    // [claude] E1271f STRATA_PIPELINE_TRACE_LIVE=1: every event also to <file>.live at once (flushed), so a
+                    // request the stall watchdog ends keeps its events (the block above is written only at a request's end)
+                    static std::FILE* live = [] {
+                        const char* v = pipe_dbg_env("STRATA_PIPELINE_TRACE_LIVE");
+                        if (v == nullptr || std::atoi(v) == 0) return (std::FILE*) nullptr;
+                        std::FILE* f = std::fopen((std::string(pl_trace_path) + ".live").c_str(), "a");
+                        if (f) std::fprintf(stderr, "strata: STRATA_PIPELINE_TRACE_LIVE=1: pipeline events to %s.live as they happen\n", pl_trace_path);
+                        return f;
+                    }();
+                    if (live) { std::fputs(b, live); std::fflush(live); }
                 };
                 auto pump0 = [&](PW& w) -> bool {   // w's front stage in flight
                     if (!w.fl) return true;

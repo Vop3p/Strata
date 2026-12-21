@@ -6668,8 +6668,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdn, cs);
 #ifdef STRATA_WITH_LOOP
                     const int64_t gi = stp.gdn_slot;
-                    ss.flush_gdn_deferred_layer(gi, cs);
-                    float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+                    // [claude] migration 0.2.36: the DP prompt path's foreign layers live in dp_foreign_ (as the #else text);
+                    // the loop build took ss for every layer -> CUDA1 wrote layers 0-2 before its arena (E1271 q4-M1).  A loop's
+                    // extra slots (>= the model's GDN count) are this session's.
+                    const int64_t n_gdn_model = g.n_layers - g.n_qsa_layers();
+                    core::SessionState& gs = (dp && dp_foreign_ != nullptr && gi < n_gdn_model && !owns_gdn(ss, gi)) ? *dp_foreign_ : ss;
+                    gs.flush_gdn_deferred_layer(gi, cs);
+                    float* state = gs.gdn_state + (size_t) (gi - gs.gdn_ord0) * gdn_floats;
 #else
                     core::SessionState& gs = (dp && dp_foreign_ != nullptr && !owns_gdn(ss, gdn_index)) ? *dp_foreign_ : ss;
                     gs.flush_gdn_deferred_layer(gdn_index, cs);
@@ -6830,7 +6835,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // ======================= QSA =======================
 #ifdef STRATA_WITH_LOOP
                     const int64_t qi = stp.qsa_slot;
-                    const core::QsaState& st = ss.qsa_states[qi];
+                    // [claude] migration 0.2.36: foreign QSA layers from dp_foreign_ (E1271 q4-M1: CUDA1 read an empty state, page table null)
+                    const core::QsaState& st = (dp && dp_foreign_ != nullptr && qi < g.n_qsa_layers() && !owns_qsa(ss, qi))
+                                                   ? dp_foreign_->qsa_states[qi] : ss.qsa_states[qi];
 #else
                     const core::QsaState& st = (dp && dp_foreign_ != nullptr && !owns_qsa(ss, qsa_index))
                                                    ? dp_foreign_->qsa_states[qsa_index] : ss.qsa_states[qsa_index];

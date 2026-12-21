@@ -8731,7 +8731,15 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #if defined(__HIPCC__)
     static const bool explicit_q4_opt = std::getenv("STRATA_Q4_OPT") != nullptr;
     // (q4_opt_lossy: q4_opt_enabled() but not under STRATA_HALO_Q4_EXACT=1 on the Strix Halo)
-    const bool q4_d12_ok = strata::core::q4_opt_lossy() && (!strata::core::rdna23_exact() || explicit_q4_opt);
+    // [claude] migration 0.2.36: production's STRATA_I8_Q4K_DOWN=1 (E-series, opt-in) on a card rdna23_active() does not take (RX 6900 XT):
+    // the same Q4_K int8 down kernel, without turning on the rest of q4_opt
+    static const bool own_q4k_down = [] {
+        const char* v = std::getenv("STRATA_I8_Q4K_DOWN");
+        const bool on = v != nullptr && v[0] == '1';
+        if (on) std::fprintf(stderr, "native_expert_i8: STRATA_I8_Q4K_DOWN=1: Q4_K down layers take the int8 kernels (H as q8_1, not the FP16 path)\n");
+        return on;
+    }();
+    const bool q4_d12_ok = own_q4k_down || (strata::core::q4_opt_lossy() && (!strata::core::rdna23_exact() || explicit_q4_opt));
 #else
     const bool q4_d12_ok = strata::core::q4_opt_lossy();
 #endif

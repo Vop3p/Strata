@@ -7635,10 +7635,6 @@ __global__ void __launch_bounds__(256, 2) native_gu_iq3_r97_kernel(
             const float gg = res[warp][lane], uu = res[warp][32 + lane];
             const float xi = rdna23_swiglu_prod(gg, uu);
             float amax = fabsf(xi), sum = xi;
-            if constexpr (RDNA2) {   // the same butterfly per value; amax and sum never mix, so the order between them is free
-                amax = exp_dpp_max32(amax);
-                sum = exp_dpp_sum32(sum);
-            } else {
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));

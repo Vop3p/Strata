@@ -597,6 +597,12 @@ int main(int argc, char** argv) {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
+    // Q4_K as the down format (Ornith-1.5-35B Q4_K_M: Q4_K gate/up with Q4_K down in 20 of 41 layers, Q6_K in the rest), at the Qwen3.6 shape and a small one.
+    // In a q4_lite build these rows run only where q4_opt_lossy() lets Q4_K down through (skipped elsewhere).
+    for (const auto& pr : std::vector<std::pair<int, int>>{{12, 12}, {13, 12}, {14, 12}}) {
+        check(pr.first, pr.second, 512, 256, s, rng);
+        check(pr.first, pr.second, 2048, 512, s, rng);
+    }
     // sixth wave (upstream #8738; {23, 23} and {12, 23} are GSQ-RCO Q4_K_S pairs): i-quant downs (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS) at q4_lite shape (n_embd 2048, n_ff 512: GSQ-RCO and UD-IQ3_S pairs)
     for (const auto& pr : std::vector<std::pair<int, int>>{{19, 16}, {16, 16}, {17, 17}, {18, 18}, {21, 21}, {22, 22}, {21, 23}, {29, 21}, {23, 23}, {12, 23}}) {
         check(pr.first, pr.second, 512, 256, s, rng);

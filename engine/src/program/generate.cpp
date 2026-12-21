@@ -12914,7 +12914,8 @@ int main(int argc, char** argv) {
         // try said.  Nothing changes when the first open works.
         bool stage_open = false;
         st.cache.set_slot_guard(slot_guard);   // STRATA_MMQ_DIRECT: the stages' prompt MMQ reads their own slots
-        if (o.vram_elastic)                    // #533 multi-GPU: this card's cache in segments so the VRAM command resizes it too.
+        // [claude] migration 0.2.36: not under the VMM path (E730, HIP): open_sized takes segments first and HIP has none
+        if (o.vram_elastic && !vram_vmm)       // #533 multi-GPU: this card's cache in segments so the VRAM command resizes it too.
             st.cache.set_segment_bytes(o.vram_segment_mib << 20);
         if (vram_vmm) st.cache.set_vmm_map_bytes(kVmmMapAll);   // [claude] E730: this card's cache resizes on its own
         for (int attempt = 0; !sized.empty(); ++attempt) {

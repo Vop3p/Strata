@@ -700,7 +700,46 @@ cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_
 // next one writes it.
 cudaError_t res_table_put(int32_t* dst, const int32_t* src, size_t n) {
 #if defined(STRATA_USE_HIP)
-    if (adapt_kernel_copy() && n % 4 == 0 && ((uintptr_t) dst & 15) == 0) {
+    // [claude] 2026-12-22 (E1291): the pipelined decode uploads the table (pl_adapt -> pl_apply -> res_upload) while the next
+    // window is in flight, its wait_flag spin kernels waiting for this thread's CPU experts.  Measured on 2x RX 6900 XT (HIP):
+    // the upload on the legacy stream 0 can then wait forever, as a copy kernel and as a plain cudaMemcpy alike - gdb shows
+    // this thread inside hipMemcpy under res_table_put, with STRATA_HIP_ADAPT_KERNEL_COPY=1 and =0 (#267: the first request
+    // after a cold start).  Why stream 0 waits there is not established: the windows' own streams are non-blocking.
+    // Now: a page-locked mirror, an async copy on a non-blocking stream per card that only ever holds these copies, and a wait
+    // for that stream only.  STRATA_RES_TABLE_KERNEL=1: the copy kernel on stream 0, =2: cudaMemcpy on stream 0 (A/B only).
+    static const int table_mode = [] {
+        const char* v = std::getenv("STRATA_RES_TABLE_KERNEL");
+        const int r = v != nullptr ? std::atoi(v) : 0;
+        std::fprintf(stderr, "strata: residency table upload: %s\n",
+                     r == 1 ? "copy kernel (STRATA_RES_TABLE_KERNEL=1)" : r == 2 ? "cudaMemcpy on stream 0 (=2)" : "async copy on its own non-blocking stream");
+        return r;
+    }();
+    const bool table_kernel = table_mode == 1;
+    if (table_mode == 0) {
+        struct Lane { cudaStream_t st = nullptr; int32_t* mirror = nullptr; size_t cap = 0; };
+        static std::mutex lane_mu;
+        static std::map<int, Lane> lanes;
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            std::lock_guard<std::mutex> lock(lane_mu);
+            Lane& l = lanes[dev];
+            if (l.st == nullptr && cudaStreamCreateWithFlags(&l.st, cudaStreamNonBlocking) != cudaSuccess) l.st = nullptr;
+            if (l.cap < n) {
+                if (l.mirror != nullptr) cudaFreeHost(l.mirror);
+                l.mirror = nullptr;
+                l.cap = 0;
+                if (cudaHostAlloc((void**) &l.mirror, n * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess) l.cap = n;
+                else l.mirror = nullptr;
+            }
+            if (l.st != nullptr && l.mirror != nullptr) {
+                std::memcpy(l.mirror, src, n * sizeof(int32_t));
+                const cudaError_t e = cudaMemcpyAsync(dst, l.mirror, n * sizeof(int32_t), cudaMemcpyHostToDevice, l.st);
+                return e != cudaSuccess ? e : cudaStreamSynchronize(l.st);
+            }
+        }
+        (void) cudaGetLastError();   // no stream or no mirror: the plain copy below
+    }
+    if (table_kernel && adapt_kernel_copy() && n % 4 == 0 && ((uintptr_t) dst & 15) == 0) {
         static std::mutex mu;
         static int32_t* mirror = nullptr;
         static size_t cap = 0;
@@ -22030,12 +22069,20 @@ int main(int argc, char** argv) {
                         // chunk needs when it is read in the loan's own chunks; DP: and the DP room is laid out when a read wants it
                         if ((tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
                                                           : want <= p.lent_chunk) &&
-                            (!dp_room_want || p.sp->dp_room_ready()))
+                            (!dp_room_want || p.sp->dp_room_ready()) &&
+                            // [claude] 2026-12-22 STRATA_LOAN_FIT: and its K/V staging pool reaches this segment's end.  A request read
+                            // in two segments (a cut at the last turn) kept the first one's loan, whose pool stops at that segment's
+                            // end rounded up to 16384 cells: run_impl refused the second one and the engine exited.
+                            (Prefill::loan_fit_cells() == 0 || p.sp->layout_fit_cells() == 0 ||
+                             p.sp->layout_fit_cells() >= Prefill::loan_fit_cells()))
                             continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
                         if (!refill_one(p, e)) return false;
+                        any = true;   // [claude] 2026-12-22: host_res changed (its experts are back), so the device tables follow below even
+                                      // when the new loan takes no expert (a small one in the empty slots of an all-resident cache);
+                                      // else the all-resident graph met the old table ("an expert that is not in VRAM")
                     }
                     const strata::core::OnDevice on(p.dev);
                     int64_t want_p = want;
@@ -23706,6 +23753,11 @@ int main(int argc, char** argv) {
                     if (pending.empty() || cudaEventQuery(adapt_ev) != cudaSuccess) return;
                     for (auto& st : stages)
                         if (st->adapt_live && cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
+                    // test only (E1291): hold the first upload until the next window is in flight, the state #267 hangs in
+                    static const bool tab_hold = std::getenv("STRATA_RES_TABLE_HOLD_B") != nullptr;
+                    static bool tab_first = true;
+                    if (tab_hold && tab_first && !B.fl) return;
+                    tab_first = false;
                     for (auto& st : stages) st->adapt_live = false;
                     for (const auto& [i, slot] : pending) {
                         host_res[(size_t) i] = slot;
@@ -23713,7 +23765,10 @@ int main(int argc, char** argv) {
                     }
                     pending.clear();
                     pending_age = 0;
+                    static const bool tab_tr = std::getenv("STRATA_RES_TABLE_TRACE") != nullptr;
+                    if (tab_tr) std::fprintf(stderr, "strata: pl_apply: table upload, A in flight %d, B in flight %d\n", (int) A.fl, (int) B.fl);
                     res_upload();
+                    if (tab_tr) std::fprintf(stderr, "strata: pl_apply: table uploaded\n");
                     stage_record(exch_ev);
                     exch_wait = true;
                 };

@@ -31638,7 +31638,12 @@ int main(int argc, char** argv) {
 #else  // not STRATA_RTX30_CUDA: the base text
                         if ((tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
                                                           : want <= p.lent_chunk) &&
-                            (!dp_room_want || p.sp->dp_room_ready()))
+                            (!dp_room_want || p.sp->dp_room_ready()) &&
+                            // [claude] 2026-12-22 STRATA_LOAN_FIT: and its K/V staging pool reaches this segment's end.  A request read
+                            // in two segments (a cut at the last turn) kept the first one's loan, whose pool stops at that segment's
+                            // end rounded up to 16384 cells: run_impl refused the second one and the engine exited.
+                            (Prefill::loan_fit_cells() == 0 || p.sp->layout_fit_cells() == 0 ||
+                             p.sp->layout_fit_cells() >= Prefill::loan_fit_cells()))
                             continue;
 #endif  // STRATA_RTX30_CUDA
                         // ONLY this participant's loan goes back: `refill` would return the other participants'

@@ -545,6 +545,34 @@ static int dense_i8_rot_block() {   // STRATA_DENSE_I8_ROT_BLOCK=128|256|512 (de
     }();
     return b;
 }
+// E1277 STRATA_DENSE_I8_ROT_BLOCK_K=K:B[,K:B...] (opt-in): the Hadamard block B (128|256|512) for products of that K, overriding
+// STRATA_DENSE_I8_ROT_BLOCK for them (e.g. 8192:128 keeps the hc down projection on 128 so STRATA_HC_QF and QV3 still apply to it).
+// Both the GEMM and strata_dense_i8_preq_ok read it, so a caller's pre-quantization and the GEMM always agree on the block.
+static int dense_i8_rot_block_for(int64_t K) {
+    static const std::vector<std::pair<int64_t, int>> per_k = [] {
+        std::vector<std::pair<int64_t, int>> v;
+        if (const char* e = std::getenv("STRATA_DENSE_I8_ROT_BLOCK_K"))
+            for (const char* p = e; *p;) {
+                char* q = nullptr;
+                const long long k = std::strtoll(p, &q, 10);
+                if (q == p || *q != ':') break;
+                const char* r = q + 1;
+                const long long b = std::strtoll(r, &q, 10);
+                if (q == r) break;
+                if (b == 128 || b == 256 || b == 512) v.emplace_back((int64_t) k, (int) b);
+                p = (*q == ',') ? q + 1 : q;
+            }
+        if (!v.empty()) {
+            std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_ROT_BLOCK_K: %zu K value(s) with their own Hadamard block:", v.size());
+            for (const auto& kb : v) std::fprintf(stderr, " K=%lld->%d", (long long) kb.first, kb.second);
+            std::fprintf(stderr, "\n");
+        }
+        return v;
+    }();
+    for (const auto& kb : per_k)
+        if (kb.first == K) return kb.second;
+    return dense_i8_rot_block();
+}
 static int dense_i8_clip() {   // STRATA_DENSE_I8_CLIP=1: per-row clipping search
     static const int c = [] { const char* v = std::getenv("STRATA_DENSE_I8_CLIP"); return v && v[0] == '1' ? 1 : 0; }();
     return c;
@@ -734,7 +762,7 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
                              "per-token activation scales, sdot4 128x128 kernel; activation slices of %lld rows%s)\n",
                      (long long) R, rot ? "; STRATA_DENSE_I8_ROT=1: both operands rotated by H128 blocks along K" : "");
     int hb = 128;
-    if (rot) for (hb = dense_i8_rot_block(); hb > 128 && K % hb != 0; hb >>= 1) {}
+    if (rot) for (hb = dense_i8_rot_block_for(K); hb > 128 && K % hb != 0; hb >>= 1) {}
     if (rot && K % 128 != 0) {   // only with STRATA_DENSE_I8_ROT64=1 (the check above)
         hb = 64;
         static std::atomic<bool> said64{false};
@@ -1049,7 +1077,7 @@ void strata_dense_i8_free(StrataDenseI8Buf& buf) {
 bool strata_dense_i8_preq_ok(int64_t T, int64_t N, int64_t K) {
     if (strata_dense_i8_mode() != 1 || !dense_i8_rot() || dense_i8_qv2() != 1 || dense_i8_clip() != 0) return false;
     if (T < 128 || N < 64 || K % 128 != 0 || K > 12288) return false;
-    int hb = dense_i8_rot_block();
+    int hb = dense_i8_rot_block_for(K);
     for (; hb > 128 && K % hb != 0; hb >>= 1) {}
     if (hb != 128) return false;
     if (const char* e = std::getenv("STRATA_DENSE_I8_MIN_N"); e && N < std::atoll(e)) return false;

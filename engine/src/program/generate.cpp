@@ -19754,9 +19754,9 @@ int main(int argc, char** argv) {
                 // A persistent prefix stays usable until put() publishes the complete replacement.
                 if (spill.enabled() && !spill.persistent()) {
 #ifdef STRATA_WITH_LOOP
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key, src.checks);
+                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key);
 #else
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.checks);
+                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec);
 #endif
                     gone.insert(gone.end(), on_ssd.begin(), on_ssd.end());
                 }

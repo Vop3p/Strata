@@ -772,7 +772,6 @@ private:
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
     bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false;
-    bool fl_ar_ = false;   // [claude] E1037: the #871 variant pl_launch launched (true: zero-doorbell); service() serves that one
     int fl_T_ = 0;
     int64_t fl_k_ = 0, fl_total_ = 0;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
@@ -1116,7 +1115,6 @@ private:
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
     unsigned long long* rb_ptr_ = nullptr;                        // [claude] E763 B5: the staged pointers (STRATA_FETCH_REBASE)
-    static constexpr int64_t kStagingBlobs = 16;
     int64_t staging_blobs_ = kStagingBlobs;                       // 64 under STRATA_KQP_SPILL=1 + STRATA_KQP_SPILL_EXACT=1
     static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (striding over all)
     uint8_t* hit_xq_ = nullptr;

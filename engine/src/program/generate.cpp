@@ -31650,6 +31650,9 @@ int main(int argc, char** argv) {
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
                         if (!refill_one(p, e)) return false;
+                        any = true;   // [claude] 2026-12-22: host_res changed (its experts are back), so the device tables follow below even
+                                      // when the new loan takes no expert (a small one in the empty slots of an all-resident cache);
+                                      // else the all-resident graph met the old table ("an expert that is not in VRAM")
                     }
                     const strata::core::OnDevice on(p.dev);
                     int64_t want_p = want;

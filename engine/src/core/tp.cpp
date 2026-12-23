@@ -121,7 +121,7 @@ bool tp_flag_store(uint32_t* flag_h, uint32_t* flag_d, int dev, uint32_t value, 
 #endif
 }
 
-bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
+bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err, bool ask_vram) {
     dev[0] = dev0;
     dev[1] = dev1;
     floats = n;
@@ -129,8 +129,8 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
 #if defined(STRATA_USE_HIP)
     // [claude] STRATA_TP_INBOX=vram: the pages in the receiving card's VRAM (see tp.hpp).  Needs peer access both ways;
     // any failure falls back to the pinned pages below with a note.
-    static const bool want_vram = [] { const char* v = std::getenv("STRATA_TP_INBOX"); return v != nullptr && std::strcmp(v, "vram") == 0; }();
-    if (want_vram) {
+    static const bool env_vram = [] { const char* v = std::getenv("STRATA_TP_INBOX"); return v != nullptr && std::strcmp(v, "vram") == 0; }();
+    if (env_vram || ask_vram) {
         bool ok = true;
         int can01 = 0, can10 = 0;
         cudaDeviceCanAccessPeer(&can01, dev0, dev1);
@@ -712,7 +712,16 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                     return copy2d(stg, d0, (void*) f, fpitch, tp_dev[r], hp, hpitch, w, pages, err);
                 };
                 // the VRAM pools: every slot (streamed) or the used pages (resident)
-                const uint64_t vp = F.kv_mode == 1 ? (uint64_t) F.n_slots : pages_used;
+                uint64_t vp = F.kv_mode == 1 ? (uint64_t) F.n_slots : pages_used;
+                if (F.kv_mode == 1 && pages_used < vp && !host_only) {   // a short conversation: only the slots its pages are in
+                    const QsaState& src = to_tp ? F : H;
+                    std::vector<int32_t> pt((size_t) pages_used);
+                    const OnDevice on(to_tp ? d0 : tp_dev[r]);
+                    if (cudaMemcpy(pt.data(), src.page_table, pt.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "tp: reading a page table failed"; return false; }
+                    int32_t top = -1;
+                    for (const int32_t x : pt) top = std::max(top, x);
+                    vp = std::min<uint64_t>(vp, (uint64_t) (top + 1));
+                }
                 if (host_only && F.kv_mode != 1) continue;
                 // [claude] STRATA_TP_MOVE_NOPOOL=1: a streamed layer's VRAM pool is a cache of the host copy (every writer
                 // writes the host copy): the receiving side starts with nothing resident (its map reset, the first

@@ -460,12 +460,18 @@ public:
         float* inbox[2] = {};         ///< this card's inboxes, by exchange parity
         float* peer_inbox[2] = {};    ///< the other card's, as this device addresses them
         uint32_t* flag = nullptr;     ///< raised by the other card when its partial is in my inbox
-        uint32_t* flag_h = nullptr;   ///< ... its host address (the watchdog releases it)
+        uint32_t* flag_h = nullptr;   ///< ... its host address (the watchdog releases it); null: a word in this card's VRAM
         uint32_t* peer_flag = nullptr;
         int64_t own_lb = 0, own_le = 0;        ///< the layers whose experts this card owns
         const int32_t* own_res = nullptr;      ///< device [n_layers * n_expert]: the owner card's slot, both cards alike
         const int32_t* copy_res = nullptr;     ///< device [n_layers * n_expert]: the helper card's slot of a copy, or -1
         const int32_t* own_res_h = nullptr;    ///< the host's own_res (checked before each window)
+        /// The head split (all null: rank 1 runs the whole head): rank 0 holds vocabulary rows [head_row0, V) and stores
+        /// their logits into `head_inbox` (rank 1's VRAM, as this device addresses it); rank 1 computes the rest.
+        const NativeHead* head_half = nullptr;   ///< rank 0's rows
+        int64_t head_row0 = 0, head_rows = 0;
+        float* head_inbox = nullptr;
+        uint32_t* head_flag = nullptr;           ///< in rank 1's VRAM: raised to the window's epoch + kTpHeadK
     };
     bool set_tp(const TpLink& link, std::string& err);
     bool tp() const { return tp_; }
@@ -851,6 +857,9 @@ private:
     uint32_t* h_tp_epoch_ = nullptr; uint32_t* m_tp_epoch_ = nullptr;   // mapped: the window's epoch
     uint32_t* tp_epoch_d_ = nullptr;      ///< device: the graph's copy of it (tp_window_begin)
     unsigned* tp_cnt_ = nullptr;          ///< device: the publishing blocks' counter
+    cudaStream_t tp_flag_cs_ = nullptr;   ///< the host's writes of a flag word in VRAM (STRATA_TP_INBOX=vram)
+    float* tp_logits_ = nullptr;          ///< device: this card's rows of the split head [max_t][rows]
+    static constexpr uint32_t kTpHeadK = 255;
     int32_t* tp_res_ = nullptr;           ///< device [n_expert]: tp_assign_res's row for the layer being planned
     bool tp_init(std::string& err);
     void tp_next_epoch();

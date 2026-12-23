@@ -124,6 +124,33 @@ void NativeHead::unload() {
     device_ = -1;
 }
 
+bool NativeHead::load_rows(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, int64_t row0, int64_t row1, std::string& err) {
+    if (loaded()) { err = "native head is already loaded"; return false; }
+    if (row0 < 0 || row1 <= row0 || row1 > n_out || n_out > INT_MAX) { err = "native head: rows out of range"; return false; }
+    try {
+        const strata::GgufModel model(shards);
+        size_t at = 0;
+        const strata::TensorInfo* t = model.find("output.weight", &at);
+        if (!t || !strata::kernels::native_mmvq_supported((int) t->type) || t->shape.size() != 2 || t->shape[0] != (uint64_t) n_in ||
+            t->shape[1] != (uint64_t) n_out) { err = "native head: expected a natively supported output.weight"; return false; }
+        const strata::GgufFile& gguf = model.shard(at);
+        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) t->type, (int) n_in, (int) n_out), row = bytes / (uint64_t) n_out;
+        if (row * (uint64_t) n_out != bytes || t->offset + bytes > gguf.file_size() - gguf.data_start()) { err = "native head: output.weight payload"; return false; }
+        bytes_ = row * (uint64_t) (row1 - row0);
+        if (cudaMalloc(&weights_, bytes_) != cudaSuccess ||
+            cudaMemcpy(weights_, (const uint8_t*) gguf.tensor_data(*t) + row * (uint64_t) row0, bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            unload();
+            err = "native head: the rows' upload failed";
+            return false;
+        }
+        if (cudaGetDevice(&device_) != cudaSuccess) device_ = -1;
+        type_ = (int) t->type;
+        n_in_ = (int) n_in;
+        n_out_ = (int) (row1 - row0);
+    } catch (const std::exception& e) { err = std::string("native head: ") + e.what(); return false; }
+    return true;
+}
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
                       int peer_device) {
     if (loaded()) { err = "native head is already loaded"; return false; }

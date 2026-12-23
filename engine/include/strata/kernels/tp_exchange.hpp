@@ -22,6 +22,10 @@ int tp_exchange_blocks(int64_t n);
 void tp_exchange(float* mine, float* peer_inbox, const float* my_inbox, uint32_t* peer_flag, const uint32_t* my_flag,
                  const uint32_t* epoch_d, uint32_t k, uint32_t pub, unsigned* cnt, int64_t n, int rank, int mode,
                  void* stream, bool vram = false);
+/// The head split's join on the head card: waits for *flag >= *epoch_d + k (a word in this card's VRAM the other card
+/// raises after its rows), then out[t] = own[t][0, n_own) | inbox[t][0, n_peer) for n rows.
+void tp_head_join(const float* own, const float* inbox, const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, int n, int n_own,
+                  int n_peer, float* out, void* stream);
 /// Spin until *flag >= *epoch_d + k (a mapped host flag the host raises: the TP PLE rows, gathered once for both cards).
 void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, void* stream);
 
@@ -33,5 +37,10 @@ void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, vo
 inline constexpr int kTpAssignMax = 128;
 void tp_assign_res(const int32_t* ids, int n, const int32_t* own, const int32_t* copy, bool helper, int32_t* res,
                    uint32_t* plan_err, void* stream, int bias = 0);
+/// This card's part of a layer's MoE output: out[t] = sum over the token's k experts this card computed (res[ids] >= 0,
+/// tp_assign_res's row) of weight x its row of `parts` [n][k][n_embd], plus `shared` (null: the other card runs the shared
+/// expert).  The other rows of `parts` are not read, so nothing has to zero them.
+void tp_combine(const float* parts, const int32_t* ids, const int32_t* res, const float* weights, const float* shared,
+                float* out, int64_t n_embd, int k, int n, void* stream);
 
 }  // namespace strata::kernels

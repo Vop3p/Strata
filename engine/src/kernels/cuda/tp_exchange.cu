@@ -162,6 +162,64 @@ void tp_assign_res(const int32_t* ids, int n, const int32_t* own, const int32_t*
     check("tp_assign_res");
 }
 
+namespace {
+__global__ void tp_combine_kernel(const float4* __restrict__ parts, const int32_t* __restrict__ ids, const int32_t* __restrict__ res,
+                                  const float* __restrict__ w, const float4* __restrict__ shared, float4* __restrict__ out,
+                                  int n4, int k) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 a = shared != nullptr ? shared[(size_t) t * n4 + i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int j = 0; j < k; ++j) {
+        if (res[ids[t * k + j]] < 0) continue;
+        const float4 p = parts[((size_t) t * k + j) * n4 + i];
+        const float s = w[t * k + j];
+        a.x += s * p.x; a.y += s * p.y; a.z += s * p.z; a.w += s * p.w;
+    }
+    out[(size_t) t * n4 + i] = a;
+}
+}  // namespace
+
+void tp_combine(const float* parts, const int32_t* ids, const int32_t* res, const float* weights, const float* shared,
+                float* out, int64_t n_embd, int k, int n, void* stream) {
+    const int n4 = (int) (n_embd / 4);
+    if (n < 1 || (n_embd & 3) != 0 || (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) out) & 15u) != 0) {
+        std::fprintf(stderr, "tp_combine: invalid arguments\n");
+        std::exit(1);
+    }
+    tp_combine_kernel<<<dim3((unsigned) ((n4 + 127) / 128), (unsigned) n), 128, 0, (cudaStream_t) stream>>>(
+        (const float4*) parts, ids, res, weights, (const float4*) shared, (float4*) out, n4, k);
+    check("tp_combine");
+}
+
+namespace {
+__global__ void __launch_bounds__(256) tp_head_join_kernel(const float4* __restrict__ own, const volatile float4* inbox, const volatile uint32_t* flag,
+                                                            const uint32_t* __restrict__ epoch_d, uint32_t k, int own4, int peer4,
+                                                            float4* __restrict__ out) {
+    const int t = blockIdx.y, stride = gridDim.x * blockDim.x, i0 = blockIdx.x * blockDim.x + threadIdx.x, w = own4 + peer4;
+    for (int i = i0; i < own4; i += stride) out[(size_t) t * w + i] = own[(size_t) t * own4 + i];
+    if (threadIdx.x == 0) {
+        const uint32_t want = *epoch_d + k;
+#if defined(__HIP_PLATFORM_AMD__)
+        while (__hip_atomic_load((const uint32_t*) flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause();
+#else
+        while (*flag < want) strata_spin_pause();
+#endif
+        __threadfence_system();
+    }
+    __syncthreads();
+    __threadfence_system();   // every wave's acquire
+    for (int i = i0; i < peer4; i += stride) out[(size_t) t * w + own4 + i] = const_cast<const float4*>(inbox)[(size_t) t * peer4 + i];
+}
+}  // namespace
+
+void tp_head_join(const float* own, const float* inbox, const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, int n, int n_own,
+                  int n_peer, float* out, void* stream) {
+    if ((n_own & 3) != 0 || (n_peer & 3) != 0) { std::fprintf(stderr, "tp_head_join: rows of 4\n"); std::exit(1); }
+    tp_head_join_kernel<<<dim3(16u, (unsigned) n), 256, 0, (cudaStream_t) stream>>>((const float4*) own, (const volatile float4*) inbox,
+        (const volatile uint32_t*) flag, epoch_d, k, n_own / 4, n_peer / 4, (float4*) out);
+    check("tp_head_join");
+}
+
 void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, void* stream) {
     tp_wait_epoch_kernel<<<1, 1, 0, (cudaStream_t) stream>>>((const volatile uint32_t*) flag, epoch_d, k);
     check("tp_wait_epoch");

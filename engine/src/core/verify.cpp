@@ -1030,6 +1030,8 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     const OnDevice on_device(device_);
+    if (tp_ && tpl_.flag_h == nullptr && tp_flag_cs_ != nullptr) (void) tp_flag_store(nullptr, tpl_.flag, device_, UINT32_MAX, tp_flag_cs_);
+    if (tp_ && tp_head_ && tpl_.head_flag != nullptr && tp_flag_cs_ != nullptr) (void) tp_flag_store(nullptr, tpl_.head_flag, device_, UINT32_MAX, tp_flag_cs_);
     const Clock::time_point t0 = Clock::now();
     for (cudaStream_t s : {cs_, copy_}) {
         if (s == nullptr) continue;
@@ -2609,7 +2611,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         ++tp_k;
         tp_pub += (uint32_t) tp_exchange_blocks(n);
         tp_exchange(buf, tpl_.peer_inbox[tp_k & 1u], tpl_.inbox[tp_k & 1u], tpl_.peer_flag, tpl_.flag, tp_epoch_d_, tp_k, tp_pub,
-                    tp_cnt_, n, tpl_.rank, 0, cs);
+                    tp_cnt_, n, tpl_.rank, 0, cs, tpl_.flag_h == nullptr);
     };
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
@@ -4905,9 +4907,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
 #ifdef STRATA_WITH_LOOP
-        const WeightRef* w_sgi = (tp_sh && !has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const WeightRef* w_sgi = (!tp_ && !has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #else
-        const WeightRef* w_sgi = tp_sh && lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const WeightRef* w_sgi = !tp_ && lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
         bool sg_ready = false;
         bool rsh_coop_done = false;
@@ -5522,10 +5524,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!ac_ran) { err = "verify: moe_ac_done refused"; return false; }
                 }
 #endif
-                if (tp_ && cudaMemsetAsync(parts_out, 0, (size_t) n * K * N * sizeof(float), cs) != cudaSuccess) {
-                    err = "verify: tensor parallel: zeroing the expert rows failed";   // (the other card's rows stay zero)
-                    return false;
-                }
                 if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
             }
             stamp(l, 20, grp);
@@ -5765,6 +5763,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
 #endif
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+        if (tp_) tp_combine(parts_out, ids_ + tb * K, tp_res_, w_ + tb * K, tp_sh ? shared_ + tb * N : nullptr, bo_ + tb * N, N, (int) K, n, cs);
+        else
         if (moe_ac_done_[grp]) {
             // Fused atomic combine already accumulated shared + weighted MoE directly into bo_ + tb * N!
         } else if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
@@ -5909,7 +5909,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
 #endif
         }
-    if (tp_ && !tp_head_) return true;   // TP: both cards hold the same residual; the other one runs the head
+    if (tp_ && !tp_head_) {   // TP: both cards hold the same residual; the other one runs the head (or its first rows)
+        if (tpl_.head_half == nullptr) return true;
+        const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"), *hu = wt.find("output_hc_up.weight");
+        if (!hn || !hd || !hu || hn->data == nullptr || hd->data == nullptr || hu->data == nullptr || hd->kind != WeightKind::Bf16InF32) {
+            err = "verify: tensor parallel: the head split needs the output_hc_* weights on both cards";
+            return false;
+        }
+        const int rows = (int) tpl_.head_rows;
+        try {
+            for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
+                const int HT = std::min(T - h0, (int) kFusedGrMaxT);
+                FusedGrArgs fa[kFusedGrWideT];
+                for (int t = h0; t < h0 + HT; ++t) {
+                    FusedGrArgs& a = fa[t - h0];
+                    a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+                    a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data; a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
+                    a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;
+                    if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
+                }
+                if (!gr_read(fa, HT, xn_ + (size_t) h0 * HC * N, cs)) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);
+                native_mmvq(tpl_.head_half->type(), tpl_.head_half->weights(), xq_, tp_logits_ + (size_t) h0 * rows, (int) N, rows, HT, cs);
+            }
+        } catch (const std::exception& e) { err = std::string("verify head (split): ") + e.what(); return false; }
+        const int64_t nf = (int64_t) T * rows;
+        tp_pub += (uint32_t) tp_exchange_blocks(nf);
+        tp_exchange(tp_logits_, tpl_.head_inbox, nullptr, tpl_.head_flag, nullptr, tp_epoch_d_, kTpHeadK, tp_pub, tp_cnt_, nf, 0, 1, cs, true);
+        return true;
+    }
 #ifdef STRATA_WITH_LOOP
     if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
         float* hout = cyc_out_[(size_t) cyc_visit_];
@@ -5980,10 +6007,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 need_full_logits = true;
             }
         }
-        const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
+        const bool use_bitplane = !tp_ && head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= kVerifyMaxT && bitplane_type_ok && !need_full_logits;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
-        const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
+        const bool single_pass_head = !tp_ && head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
         const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
         const int h_step = (single_pass_head && mix_q8_all && T <= kFusedGrWideT) ? T : kFusedGrMaxT;
@@ -6080,11 +6107,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
                         rec_bitplane = true;
-                    } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
+                    } else if (!tp_ && g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
                                                         (int) n_vocab_, (int) HT, cs);
                     } else {
+                        if (tp_ && tpl_.head_inbox != nullptr)   // TP: the first rows here, the others arrive from rank 0 (joined below)
+                            native_mmvq(head_->type(), head_->weights(), xq_, tp_logits_ + (size_t) h0 * tpl_.head_row0, (int) N, (int) tpl_.head_row0, HT, cs);
+                        else
                         native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
                     }
                 }
@@ -6094,6 +6124,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
       }   // the head's column chunks
+        if (tp_ && tpl_.head_inbox != nullptr)
+            tp_head_join(tp_logits_, tpl_.head_inbox, tpl_.head_flag, tp_epoch_d_, kTpHeadK, T, (int) tpl_.head_row0, (int) tpl_.head_rows, head_logits_, cs);
         if (single_pass_head) {
             try {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
@@ -6948,7 +6980,14 @@ bool Verifier::tp_init(std::string& err) {
         err = "verify: the tensor-parallel words could not be allocated";
         return false;
     }
+    if ((tpl_.flag_h == nullptr || tpl_.head_flag != nullptr) && cudaStreamCreateWithFlags(&tp_flag_cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "verify: the tensor-parallel flag stream"; return false; }
     h_tp_epoch_ = (uint32_t*) h;
+    if (tpl_.head_inbox != nullptr &&
+        cudaMalloc((void**) &tp_logits_, (size_t) max_t_ * (size_t) (tp_head_ ? tpl_.head_row0 : tpl_.head_rows) * sizeof(float)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "verify: the split head's logits could not be allocated";
+        return false;
+    }
     m_tp_epoch_ = (uint32_t*) d;
     *(volatile uint32_t*) h_tp_epoch_ = 0;
     split_ = false;   // one token group: the exchanges are in window order on both cards
@@ -6958,8 +6997,11 @@ bool Verifier::tp_init(std::string& err) {
 // The value the window's exchanges count from, on both cards; nothing runs on either when it moves.
 void Verifier::tp_next_epoch() {
     if (tp_epoch_ > 0xF0000000u) {   // (long before it could wrap)
-        *(volatile uint32_t*) tpl_.flag_h = 0;
-        *(volatile uint32_t*) next_->tpl_.flag_h = 0;
+        for (Verifier* v : {this, next_}) {
+            const OnDevice on(v->device_);
+            (void) tp_flag_store(v->tpl_.flag_h, v->tpl_.flag, v->device_, 0, nullptr);
+            if (v->tp_head_ && v->tpl_.head_flag != nullptr) (void) tp_flag_store(nullptr, v->tpl_.head_flag, v->device_, 0, nullptr);
+        }
         tp_epoch_ = 0;
     }
     tp_epoch_ += 256;
@@ -8394,7 +8436,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // only its own layers' state (and the PLE history, on the stage with layer 1), never a hand-off or the final
         // rows, on the stage's own stream - which its next window follows, and run() syncs before the next stage
         // starts.  Each stage records its own event; wait_commit walks them all.
-        if (!g_commit_async || (next_ != nullptr && !g_split_commit_async)) {
+        if (!tp_ && (!g_commit_async || (next_ != nullptr && !g_split_commit_async))) {   // (TP: the next window follows on the same streams)
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {

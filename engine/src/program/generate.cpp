@@ -10354,7 +10354,9 @@ int main(int argc, char** argv) {
     strata::core::ModelGeometry tp_g[2];
     strata::core::SessionState tp_ss[2];
     strata::core::TpWeights tp_w[2];
-    strata::core::TpPages tp_pages;
+    strata::core::TpPages tp_pages, tp_head_pages;
+    strata::core::NativeHead tp_head_half;   // STRATA_TP_HEAD_SPLIT (on; =0 off): vocabulary rows [V/2, V) on CUDA0
+    int64_t tp_head_v = 0;
     int32_t* tp_copy_res[2] = {nullptr, nullptr};   // device: the hot experts' second copies (tp_assign), both cards alike
     int tp_dev[2] = {0, 0};
     if (tp_env) {
@@ -11349,6 +11351,17 @@ int main(int argc, char** argv) {
             if (!P.ready()) return tp_fail("CUDA" + std::to_string(st0.dev) + "'s PLE run is not ready");
         }
         if (!tp_pages.alloc(tp_dev[0], tp_dev[1], (int64_t) strata::kernels::kVerifyMaxT * g.n_embd, err)) return tp_fail(err);
+        const char* hs = std::getenv("STRATA_TP_HEAD_SPLIT");
+        const strata::core::WeightRef* wo = wt.find("output.weight");
+        if (!(hs != nullptr && hs[0] == '0') && st0.head.loaded() && wo != nullptr && wo->ne1 % 8 == 0 && !o.native_head_shards.empty()) {
+            const int64_t v = wo->ne1, r0 = v / 2;
+            const strata::core::OnDevice on(tp_dev[0]);
+            if (!tp_head_pages.alloc(tp_dev[0], tp_dev[1], (int64_t) std::min<int64_t>(8, strata::kernels::kVerifyMaxT) * (v - r0), err, true)) return tp_fail(err);
+            if (tp_head_pages.vram && !tp_head_half.load_rows(o.native_head_shards, g.n_embd, v, r0, v, err)) return tp_fail(err);
+            if (tp_head_pages.vram) tp_head_v = v;
+            std::fprintf(stderr, "strata generate: STRATA_TP_DECODE: the head split %s (CUDA%d: rows %lld-%lld, %.0f MiB)\n", tp_head_v > 0 ? "on" : "off: no peer access",
+                         tp_dev[0], (long long) r0, (long long) v - 1, (double) tp_head_half.weight_bytes() / 1048576.0);
+        }
     }
 
     if (batch_direct_slot) {
@@ -18785,6 +18798,13 @@ int main(int argc, char** argv) {
                 L.own_res = r == 0 ? d_res : st0.d_res;
                 L.copy_res = tp_copy_res[r];
                 L.own_res_h = host_res.data();
+                if (tp_head_v > 0 && o.spec <= 8) {
+                    L.head_half = r == 0 ? &tp_head_half : nullptr;
+                    L.head_row0 = tp_head_v / 2;
+                    L.head_rows = tp_head_v - L.head_row0;
+                    L.head_inbox = tp_head_pages.inbox_d[1][0][r];
+                    L.head_flag = tp_head_pages.flag_d[1][r];
+                }
                 strata::core::VerifyHits vt = vh;
                 if (r == 1) {
                     vt.d_res = st0.d_res;
@@ -34705,9 +34725,12 @@ int main(int argc, char** argv) {
             // (with STRATA_IQ_MT_MIN=1 bit for bit; sampled requests with the same Philox draw per position).
             bool pl_ran = false;
             // (admit_slot: the first token of a request that goes on in a slot; lent_slot: a slot's checkpoint is mounted)
-            const bool tp_now = tp_on && admit_slot < 0 && !batch_on() && lent_slot < 0 && !cancelled && produced_n < cap_now() &&
-                                !req_loop_on && !use_df2 &&
-                                std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+            const char* tp_not = !tp_on || cancelled || produced_n >= cap_now() ? ""
+                               : admit_slot >= 0 ? "" : batch_on() ? "a slot is running"
+                               : req_loop_on || use_df2 ? "another drafter or adapter"
+                               : !std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }) ? "an expert is not in VRAM" : nullptr;
+            const bool tp_now = tp_not == nullptr;
+            if (tp_not != nullptr && tp_not[0] != '\0') std::fprintf(stderr, "strata tp: this request decodes on the layer split: %s\n", tp_not);
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok && !tp_now;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
@@ -36411,6 +36434,7 @@ int main(int argc, char** argv) {
                             for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                         sl.checks.clear();
                     }
+                    lent_slot = -1;   // (the main session has what was mounted from it)
                     for (int r = 0; r < 2; ++r) {
                         const strata::core::OnDevice on(tp_dev[r]);
                         strata::core::session_zero(tp_ss[r], tp_g[r], nullptr, nullptr);
@@ -37849,7 +37873,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
                                  (long long) aov_flips, ver.ms_gate);
                 for (int st = 0; st < n_stages; ++st) {   // every stage's GPU profile, not only the first card's
-                    const std::string pr = stage_ver(st).profile_report();
+                    const std::string pr = tp_now && st < 2 ? tpv[st]->profile_report() : stage_ver(st).profile_report();
                     if (pr.empty()) continue;
                     if (st == 0) std::fprintf(stderr, "strata decode GPU stages (ms/window):%s\n", pr.c_str());   // text as before
                     else std::fprintf(stderr, "strata decode GPU stages, stage %d (ms/window):%s\n", st, pr.c_str());

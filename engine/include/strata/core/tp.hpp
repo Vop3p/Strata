@@ -58,7 +58,8 @@ struct TpPages {
     TpPages& operator=(const TpPages&) = delete;
     /// `floats` per inbox (kVerifyMaxT x n_embd for the block output).  Needs both devices' peer access to host memory
     /// only (no GPU-to-GPU peer access).
-    bool alloc(int dev0, int dev1, int64_t floats, std::string& err);
+    /// `want_vram`: as STRATA_TP_INBOX=vram for this pair of pages, whatever the variable says.
+    bool alloc(int dev0, int dev1, int64_t floats, std::string& err, bool want_vram = false);
 };
 /// [claude] a host store of a TP flag word: a volatile store when the flag is pinned host memory (`flag_h`), else (the VRAM
 /// pages) a memset of the device word on `dev` through `stream` (null: a synchronous one).  False when the device write failed.

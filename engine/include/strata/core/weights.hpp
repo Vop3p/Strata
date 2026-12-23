@@ -183,6 +183,7 @@ public:
 private:
     friend class NativeDense;
     std::map<std::string, WeightRef> table_;
+    friend class TpWeights;   // tensor parallel: a copy of the table with sliced tensors (tp.hpp)
     mutable const WeightTable* dp_fallback_ = nullptr;
     mutable std::map<std::string, WeightRef> dp_staged_;
     LoadReport report_;

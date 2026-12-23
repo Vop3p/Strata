@@ -102,6 +102,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/tree_verify_kernels.cu
+                          src/kernels/cuda/tp_exchange.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/rdna_gr.cu
@@ -359,7 +360,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp
-    src/core/cpu_moe_pool.cpp)
+    src/core/cpu_moe_pool.cpp src/core/tp.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
@@ -1486,6 +1487,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(vram_ledger_test tests/program/vram_ledger_test.cpp)
   target_include_directories(vram_ledger_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME vram_ledger_test COMMAND vram_ledger_test)
+  # E1303 STRATA_TP_DECODE: the hot experts' second copies (host bookkeeping, no GPU) and the half geometry
+  add_executable(replica_pool_test tests/program/replica_pool_test.cpp)
+  target_include_directories(replica_pool_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  add_test(NAME replica_pool_test COMMAND replica_pool_test)
+  add_executable(tp_geometry_test tests/core/tp_geometry_test.cpp)
+  target_link_libraries(tp_geometry_test PRIVATE strata_engine)
+  add_test(NAME tp_geometry_test COMMAND tp_geometry_test)
   # E759 STRATA_ROUTE_BELL: the router with the doorbell folded in, bitwise against the two launches
   add_executable(route_bell_parity src/kernels/route_bell_parity.cpp)
   target_include_directories(route_bell_parity PRIVATE ${_strata_gpu_include_directories})

@@ -25,4 +25,13 @@ void tp_exchange(float* mine, float* peer_inbox, const float* my_inbox, uint32_t
 /// Spin until *flag >= *epoch_d + k (a mapped host flag the host raises: the TP PLE rows, gathered once for both cards).
 void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, void* stream);
 
+/// One layer's expert assignment (tp_assign.hpp's rule, costs 1 + rows) as this card's residency row: res[e] for every
+/// routed expert e = its slot in THIS card's cache when this card computes it, else -1 (resident_plan's partial plan
+/// reads it).  `helper`: this card is not the layer's owner.  `own` / `copy`: the layer's rows of the two tables both
+/// cards hold (the owner's slot; the helper's slot of the copy, -1: none).  An expert nobody holds sets *plan_err
+/// (mapped).  n <= kTpAssignMax.
+inline constexpr int kTpAssignMax = 128;
+void tp_assign_res(const int32_t* ids, int n, const int32_t* own, const int32_t* copy, bool helper, int32_t* res,
+                   uint32_t* plan_err, void* stream, int bias = 0);
+
 }  // namespace strata::kernels

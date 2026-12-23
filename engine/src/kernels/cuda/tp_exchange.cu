@@ -126,6 +126,42 @@ void tp_exchange(float* mine, float* peer_inbox, const float* my_inbox, uint32_t
     check("tp_exchange");
 }
 
+namespace {
+__global__ void tp_assign_res_kernel(const int32_t* __restrict__ ids, int n, const int32_t* __restrict__ own,
+                                     const int32_t* __restrict__ copy, int helper, int32_t* __restrict__ res,
+                                     volatile uint32_t* plan_err, int bias) {
+    __shared__ int s_id[kTpAssignMax], s_all[kTpAssignMax], s_can[kTpAssignMax];
+    const int t = threadIdx.x;
+    const bool on = t < n;
+    const int e = on ? ids[t] : -1;
+    if (on) s_id[t] = e;
+    __syncthreads();
+    int f = t, rows = 0;
+    if (on)
+        for (int j = n - 1; j >= 0; --j)
+            if (s_id[j] == e) { f = j; ++rows; }
+    const bool first = on && f == t;
+    const int cost = first ? 1 + rows : 0;
+    const int cs = first ? copy[e] : -1;
+    if (on) { s_all[t] = cost; s_can[t] = cs >= 0 ? cost : 0; }
+    __syncthreads();
+    if (!first) return;
+    int all = 0, before = 0;
+    for (int j = 0; j < n; ++j) { all += s_all[j]; if (j < t) before += s_can[j]; }
+    const bool help = cs >= 0 && 2 * before + cost <= all + bias;
+    const int os = own[e];
+    res[e] = helper ? (help ? cs : -1) : (help ? -1 : os);
+    if (!help && os < 0 && plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+}
+}  // namespace
+
+void tp_assign_res(const int32_t* ids, int n, const int32_t* own, const int32_t* copy, bool helper, int32_t* res,
+                   uint32_t* plan_err, void* stream, int bias) {
+    if (n < 1 || n > kTpAssignMax) { std::fprintf(stderr, "tp_assign_res: %d entries, at most %d\n", n, kTpAssignMax); std::exit(1); }
+    tp_assign_res_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(ids, n, own, copy, helper ? 1 : 0, res, plan_err, bias);
+    check("tp_assign_res");
+}
+
 void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, void* stream) {
     tp_wait_epoch_kernel<<<1, 1, 0, (cudaStream_t) stream>>>((const volatile uint32_t*) flag, epoch_d, k);
     check("tp_wait_epoch");

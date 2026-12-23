@@ -447,7 +447,28 @@ public:
         if (next_) next_->set_slot_history(slot, tail, n);
     }
     const int32_t* batch_out() const { return b_out_; }
-    bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
+    bool last_stage() const { return g_ != nullptr && (tp_ ? tp_head_ : le_ == g_->n_layers); }
+
+    // ---- TENSOR PARALLEL (core/tp.hpp; STRATA_TP_DECODE): two cards run every layer at half the heads, and each layer's
+    // routed experts are shared out by tp_assign (the owner card holds all of them, the other card copies of the hot
+    // ones).  Both cards add their partial block outputs twice a layer (tp_exchange): after the mixer's out-projection
+    // and after the MoE.  This verifier's geometry, session and weight table are the half's.  rank 0 is driven (run,
+    // commit); rank 1 is its `next_`, runs the head, and is launched beside it (chain_overlap).  Every expert must be
+    // resident on its owner card.  Before init, on both cards, after set_next on rank 0.
+    struct TpLink {
+        int rank = 0;
+        float* inbox[2] = {};         ///< this card's inboxes, by exchange parity
+        float* peer_inbox[2] = {};    ///< the other card's, as this device addresses them
+        uint32_t* flag = nullptr;     ///< raised by the other card when its partial is in my inbox
+        uint32_t* flag_h = nullptr;   ///< ... its host address (the watchdog releases it)
+        uint32_t* peer_flag = nullptr;
+        int64_t own_lb = 0, own_le = 0;        ///< the layers whose experts this card owns
+        const int32_t* own_res = nullptr;      ///< device [n_layers * n_expert]: the owner card's slot, both cards alike
+        const int32_t* copy_res = nullptr;     ///< device [n_layers * n_expert]: the helper card's slot of a copy, or -1
+        const int32_t* own_res_h = nullptr;    ///< the host's own_res (checked before each window)
+    };
+    bool set_tp(const TpLink& link, std::string& err);
+    bool tp() const { return tp_; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
     /// the same stream and the drafter reads nothing it writes, so it overlaps the draft. Whoever reads or writes
     /// the session from another stream or the host afterwards (a new request, a checkpoint, a snapshot, the prompt
@@ -823,6 +844,16 @@ private:
     bool device_pcie_fill_batch_ = false; ///< STRATA_BATCH_U70=1 batch mode enabled
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
+    // tensor parallel (set_tp)
+    bool tp_ = false, tp_head_ = false;
+    TpLink tpl_;
+    uint32_t tp_epoch_ = 0;               ///< rank 0's: + 256 a window (a window exchanges at most 2 x n_layers times)
+    uint32_t* h_tp_epoch_ = nullptr; uint32_t* m_tp_epoch_ = nullptr;   // mapped: the window's epoch
+    uint32_t* tp_epoch_d_ = nullptr;      ///< device: the graph's copy of it (tp_window_begin)
+    unsigned* tp_cnt_ = nullptr;          ///< device: the publishing blocks' counter
+    int32_t* tp_res_ = nullptr;           ///< device [n_expert]: tp_assign_res's row for the layer being planned
+    bool tp_init(std::string& err);
+    void tp_next_epoch();
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool device_pcie_fill_ = false;       ///< STRATA_DEVICE_PCIE_FILL=1 (default off): on-device lookup+fill for pinned PCIe-only misses

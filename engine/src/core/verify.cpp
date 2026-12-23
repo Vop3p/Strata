@@ -18,6 +18,8 @@
 #include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/kernels/tp_exchange.hpp"
+#include "strata/core/tp.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
@@ -1020,7 +1022,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
     // reaches them with no API call; UINT32_MAX is past every ring.  (E-6's skip words are device memory, but
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
-    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
+    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_, tpl_.flag_h})   // + an overlapped split's hand-off wait, the TP exchange
         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
     // an autonomous peer window (STRATA_PEER_AUTONOMOUS): the second card's wait kernels spin on the doorbell word h_seq_, which the
     // graph's doorbell kernels increment (UINT32_MAX + 1 would wrap to 0): a value far past every ring that survives the increments
@@ -2186,7 +2188,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // wait_flag_ge spins, PCIe empty launches, or moe_hit_add copies.
     all_resident_ = false;
     ar_off_ = false;
-    h_res_ = hits.h_res;
+    h_res_ = tp_ ? nullptr : hits.h_res;   // (TP: its own tables, checked in tp_next_epoch)
     if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
         strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
@@ -2217,6 +2219,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
         } else
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
+    }
+    if (tp_) {
+        if (!tp_init(err)) return false;
+        all_resident_ = true;
     }
     if (g_side_mixer() > 0 &&
         (((gprio || (green_ != nullptr && green_->active())) ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
@@ -2592,6 +2598,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool side_mixer = side_mixer_mode >= 1;
     const bool batch_side = batch_rec_ && batch_side_mixer_on();
     const bool side_proj = side_mixer_mode >= 2 && (!batch_rec_ || batch_side);   // fork b063c13: the GDN gate projection, the QSA queries
+    // TENSOR PARALLEL: exchange k of the window (the same numbering on both cards); `tp_pub`: the blocks published so far
+    const bool tp_sh = !tp_ || (tp_shexp_mode() == 1) == (tpl_.rank == 1);   // the shared expert runs whole on one card
+    uint32_t tp_k = 0, tp_pub = 0;
+    if (tp_) {
+        if (loop_on || batch_rec_ || tree_rec_ || G != 1) { err = "verify: tensor parallel runs one conversation's plain windows only"; return false; }
+        tp_window_begin(tp_epoch_d_, tp_cnt_, m_tp_epoch_, cs);
+    }
+    auto tp_add = [&](float* buf, int64_t n) {   // buf = this card's partial + the other card's
+        ++tp_k;
+        tp_pub += (uint32_t) tp_exchange_blocks(n);
+        tp_exchange(buf, tpl_.peer_inbox[tp_k & 1u], tpl_.inbox[tp_k & 1u], tpl_.peer_flag, tpl_.flag, tp_epoch_d_, tp_k, tp_pub,
+                    tp_cnt_, n, tpl_.rank, 0, cs);
+    };
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
         if (cudaEventRecord(e, from) == cudaSuccess && cudaStreamWaitEvent(to, e, 0) == cudaSuccess) return true;
@@ -4813,6 +4832,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                 LoopTarget::kAttn, n, cs, cd_omega_ + tb);
 #endif
+        if (tp_) tp_add(bo_ + tb * N, (int64_t) n * N);   // TP: the mixer's two half-width partial sums
         stamp(l, 16, grp);
         const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
@@ -4865,7 +4885,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             !sh9_want &&
 #endif
-            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr && tp_sh;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         sh9_[grp].forked = sh_fork;
 #endif
@@ -4885,9 +4905,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
 #ifdef STRATA_WITH_LOOP
-        const WeightRef* w_sgi = (!has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const WeightRef* w_sgi = (tp_sh && !has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #else
-        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const WeightRef* w_sgi = tp_sh && lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
         bool sg_ready = false;
         bool rsh_coop_done = false;
@@ -4895,7 +4915,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if (ar_on() && dec_batch && !sh_fork && !rs_on_ && NE == 256 && K == 8 && N == 2048 && g.n_ff == 512 &&
+        if (ar_on() && !tp_ && dec_batch && !sh_fork && !rs_on_ && NE == 256 && K == 8 && N == 2048 && g.n_ff == 512 &&
             q8_ffn && hits_.d_res != nullptr && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
             w_router->data != nullptr && strata::kernels::cpu::expert_layout().native &&
             (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
@@ -4995,8 +5015,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const int ar_router_exact = strata::core::ar_router_exact_mode();
                 const bool rp_supported = (ar_on() && !rs_on_ && hits_.d_res != nullptr) && route_and_plan_256x8_supported();
                 const bool ar_want_fused_plan = strata::core::ar_router_want_fused_plan(
-                    ar_on(), rs_on_, hits_.d_res != nullptr, rp_supported, ar_router_exact);
-                if (ar_router_exact != 0 && ar_on() && NE == 256 && K == 8) {
+                    ar_on() && !tp_, rs_on_, hits_.d_res != nullptr, rp_supported, ar_router_exact);   // (TP: tp_assign_res plans)
+                if (ar_router_exact != 0 && ar_on() && !tp_ && NE == 256 && K == 8) {
                     const bool rf_on = router_gemv_and_plan_256x8_enabled();
                     static const bool ar_router_logged = [ar_router_exact, rf_on]() noexcept {
                         const char* desc = (ar_router_exact == 1)
@@ -5136,6 +5156,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (layer_ar_here) {
 #ifdef STRATA_Q4_OPT
+            if (tp_) {   // both cards share the layer's experts out alike; each plans its own
+                const bool helper = l < tpl_.own_lb || l >= tpl_.own_le;
+                static const int sh_cost = [] { const char* e = std::getenv("STRATA_TP_SH_COST"); return e != nullptr ? std::atoi(e) : 0; }();
+                tp_assign_res(ids_ + tb * K, n * (int) K, tpl_.own_res + l * g.n_expert, tpl_.copy_res + l * g.n_expert, helper,
+                              tp_res_, m_plan_err_, cs, (helper == tp_sh ? -1 : 1) * sh_cost * n);
+                resident_plan(ids_ + tb * K, n * (int) K, (int) K, tp_res_, (int) g.n_expert, hits_.cache_base, slot_off_d_,
+                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                              nullptr, 0, cs, nullptr, true);
+            } else
             if (!plan_fused)
 #endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -5197,7 +5226,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 17, grp);
         if (ssw && !ar_on() && !device_plan_) gpu_stamp(m_ss_, ssi(l, grp, 0), cs);   // [claude] E990: the doorbell has rung
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
-        if (!rsh_coop_done) {
+        if (!tp_sh) sg_gated_[grp] = false;   // TP: the other card runs it; this card's `shared_` rows stay zero (tp_init)
+        if (!rsh_coop_done && tp_sh) {
             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
             if (!wgi || !wsg || !wsu || !wsd) return false;
@@ -5492,6 +5522,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!ac_ran) { err = "verify: moe_ac_done refused"; return false; }
                 }
 #endif
+                if (tp_ && cudaMemsetAsync(parts_out, 0, (size_t) n * K * N * sizeof(float), cs) != cudaSuccess) {
+                    err = "verify: tensor parallel: zeroing the expert rows failed";   // (the other card's rows stay zero)
+                    return false;
+                }
                 if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
             }
             stamp(l, 20, grp);
@@ -5714,7 +5748,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             sh9_[grp].forked &&
 #endif
-            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
+            tp_sh && sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -5774,6 +5808,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                 LoopTarget::kMlp, n, cs, cd_omega_ + tb);
 #endif
+        if (tp_) tp_add(bo_ + tb * N, (int64_t) n * N);   // TP: each card's experts (and the shared expert, on one)
         stamp(l, 24, grp);
 #ifdef STRATA_WITH_LOOP
         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
@@ -5874,6 +5909,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
 #endif
         }
+    if (tp_ && !tp_head_) return true;   // TP: both cards hold the same residual; the other one runs the head
 #ifdef STRATA_WITH_LOOP
     if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
         float* hout = cyc_out_[(size_t) cyc_visit_];
@@ -6210,6 +6246,7 @@ void Verifier::invalidate_solo_graphs() {
 // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
 void Verifier::refresh_ar() {
+    if (tp_) return;   // every expert is on its owner card (tp_next_epoch); no doorbell variant
     if (all_resident_ && h_res_ != nullptr && g_ != nullptr) {
         const int64_t ne = g_->n_expert;
         const int32_t* r = h_res_ + lb_ * ne;
@@ -6878,11 +6915,56 @@ bool Verifier::handoff_failed(std::string& err) const {
 
 bool Verifier::chain_overlap() const {
 #ifdef STRATA_WITH_LOOP
+    if (tp_) return next_ != nullptr;   // TP: both cards run the window at once, joined by the exchanges in their graphs
     return next_ != nullptr && !cyclic() && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
 #else
     return next_ != nullptr && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
 #endif
            next_->hflag_in_h_ == hflag_out_h_ && next_->device_ != device_ && !next_->ple_stage();
+}
+
+// ================================ TENSOR PARALLEL (verify.hpp set_tp, core/tp.hpp) ================================
+bool Verifier::set_tp(const TpLink& link, std::string& err) {
+    if (g_ != nullptr) { err = "verify: set_tp must come before init"; return false; }
+    if ((link.rank != 0 && link.rank != 1) || (link.rank == 0) != (next_ != nullptr) || link.flag == nullptr || link.peer_flag == nullptr ||
+        link.inbox[0] == nullptr || link.peer_inbox[0] == nullptr || link.own_res == nullptr || link.copy_res == nullptr ||
+        link.own_res_h == nullptr) { err = "verify: set_tp arguments"; return false; }
+    if (always_publish_ || tp_shexp_split()) { err = "verify: tensor parallel: not with pipelined windows or a split shared expert"; return false; }
+    tp_ = true;
+    tp_head_ = link.rank == 1;
+    tpl_ = link;
+    return true;
+}
+
+bool Verifier::tp_init(std::string& err) {
+    void *h = nullptr, *d = nullptr;
+    const size_t ne = (size_t) g_->n_expert;
+    if (cudaHostAlloc(&h, 64, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess ||
+        cudaMalloc((void**) &tp_epoch_d_, 64) != cudaSuccess || cudaMalloc((void**) &tp_cnt_, 64) != cudaSuccess ||
+        cudaMalloc((void**) &tp_res_, ne * sizeof(int32_t)) != cudaSuccess || cudaMemset(tp_epoch_d_, 0, 64) != cudaSuccess ||
+        cudaMemset(tp_cnt_, 0, 64) != cudaSuccess || cudaMemset(tp_res_, 0xff, ne * sizeof(int32_t)) != cudaSuccess ||
+        cudaMemset(shared_, 0, (size_t) max_t_ * (size_t) g_->n_embd * sizeof(float)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "verify: the tensor-parallel words could not be allocated";
+        return false;
+    }
+    h_tp_epoch_ = (uint32_t*) h;
+    m_tp_epoch_ = (uint32_t*) d;
+    *(volatile uint32_t*) h_tp_epoch_ = 0;
+    split_ = false;   // one token group: the exchanges are in window order on both cards
+    return true;
+}
+
+// The value the window's exchanges count from, on both cards; nothing runs on either when it moves.
+void Verifier::tp_next_epoch() {
+    if (tp_epoch_ > 0xF0000000u) {   // (long before it could wrap)
+        *(volatile uint32_t*) tpl_.flag_h = 0;
+        *(volatile uint32_t*) next_->tpl_.flag_h = 0;
+        tp_epoch_ = 0;
+    }
+    tp_epoch_ += 256;
+    *(volatile uint32_t*) h_tp_epoch_ = tp_epoch_;
+    *(volatile uint32_t*) next_->h_tp_epoch_ = tp_epoch_;
 }
 
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
@@ -7048,6 +7130,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
+        if (tp_) {
+            tp_next_epoch();
+            for (int64_t i = 0; i < g.n_layers * g.n_expert; ++i)
+                if (tpl_.own_res_h[i] < 0) { err = "verify: tensor parallel: an expert is not in VRAM (a prompt loan is still out)"; return false; }
+        }
         const OnDevice on_next(next_->device_);
         next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
         next_->sel_long_ = sel_long_;

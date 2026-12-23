@@ -33,7 +33,7 @@ namespace strata::core {
 int tp_shexp_mode() {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_TP_SHEXP");
-        if (v == nullptr) return 1;
+        if (v == nullptr) return 2;   // (the fork: 1.  Here card 1 also runs the head, and card 0 has no CPU rows to wait for)
         const std::string s(v);
         return s == "split" ? 0 : s == "card0" || s == "0" ? 2 : 1;
     }();

@@ -18916,7 +18916,12 @@ int main(int argc, char** argv) {
         }
         // the conversation's state between the stages' sessions and the pair's (cells [0, cells))
         int64_t tp_moved_cells = 0;   // the cells the last move to the pair carried: the stages' host K/V still holds them
-        auto tp_move = [&](bool to_tp, int64_t cells, std::string& e) -> bool {
+        // The tokens whose K/V the pair's host copies hold (since its last reply).  A next request that starts with the same
+        // tokens needs only the pages after them; pictures and control vectors are not in the tokens, so those move in full.
+        // STRATA_TP_MOVE_FULL=1: every page, every time.
+        std::vector<int32_t> tp_same;
+        static const bool tp_move_full = [] { const char* v = std::getenv("STRATA_TP_MOVE_FULL"); return v != nullptr && v[0] == '1'; }();
+        auto tp_move = [&](bool to_tp, int64_t cells, std::string& e, int64_t same = 0) -> bool {
             const auto t0 = std::chrono::steady_clock::now();
             strata::core::SessionState* sst[2] = {&ss, &stages[0]->ss};
             strata::core::SessionState* tst[2] = {&tp_ss[0], &tp_ss[1]};
@@ -18926,7 +18931,7 @@ int main(int argc, char** argv) {
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "tensor parallel: a device sync before the state move failed"; return false; }
             }
             if (!strata::core::tp_state_move(g, tp_g, sst, tp_dev, 2, slb, tst, tp_dev, std::min<int64_t>(cells, o.max_context), to_tp, e,
-                                             to_tp ? 0 : std::max<int64_t>(0, tp_moved_cells - 1) / strata::kernels::qsa_real_shapes().page_size)) return false;
+                                             std::max<int64_t>(0, (to_tp ? same : tp_moved_cells) - 1) / strata::kernels::qsa_real_shapes().page_size)) return false;
             tp_moved_cells = to_tp ? cells : 0;
             static const bool say = std::getenv("STRATA_TP_TIMING") != nullptr;
             if (say) std::fprintf(stderr, "strata tp: state %s in %.1f ms (%lld cells)\n", to_tp ? "to the pair" : "back to the stages",
@@ -36445,13 +36450,19 @@ int main(int argc, char** argv) {
                         if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR tensor parallel: resetting the pair's sessions failed\n"); return 1; }
                     }
                     tp_room_tp = true;
+                    tp_same.clear();
                 }
-                if (!tp_move(true, p + 1, err) || !tpv[0]->set_logit_bias(req_bias, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                int64_t same = 0;
+                if (!tp_move_full && req_imgs.empty() && !strata::kernels::cvec().loaded())
+                    same = std::min<int64_t>(p, std::mismatch(consumed.begin(), consumed.end(), tp_same.begin(), tp_same.end()).first - consumed.begin());
+                tp_same.clear();
+                if (!tp_move(true, p + 1, err, same) || !tpv[0]->set_logit_bias(req_bias, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 if (tpc.on)
                     for (int r = 0; r < 2; ++r) {   // no loan is out now; a cache that is smaller than it was keeps the copies below its end
                         tpc.c[r].pool->reclaim();
                         (void) tpc.c[r].pool->lend((r == 0 ? xcache : stages[0]->cache).slots(), INT32_MAX);
                     }
+                if (req_imgs.empty()) tp_same.assign(consumed.begin(), consumed.begin() + (std::ptrdiff_t) std::min<int64_t>(p, (int64_t) consumed.size()));
                 tpv[0]->set_sampling(req_sp);
                 tpv[0]->set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
                 if (use_mtp) mtp.set_source_R(tpv[0]->final_R_all());
@@ -37680,6 +37691,8 @@ int main(int argc, char** argv) {
             }
             if (tp_now) {
                 if (!ver.wait_commit(err) || !tp_move(false, p + 1, err)) { exit_if_gpu_fatal(err); std::printf("ERR %s\n", err.c_str()); return 1; }
+                if (!cancelled && req_imgs.empty())
+                    tp_same.assign(consumed.begin(), consumed.begin() + (std::ptrdiff_t) std::min<int64_t>(p, (int64_t) consumed.size()));
                 if (use_mtp) mtp.set_source_R(ver_layers.final_R_all());
                 if (tpc.on && dec_timing)
                     std::fprintf(stderr, "strata tp: copies usable at the reply's end: %lld + %lld of %lld + %lld (%lld filled so far)\n",

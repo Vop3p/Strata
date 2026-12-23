@@ -178,6 +178,7 @@
 #include "strata/program/gpu_report.hpp"
 #include "strata/program/kv_stream_telemetry.hpp"
 #include "strata/prefill/loan_rules.hpp"
+#include "strata/core/tp.hpp"
 #include "strata/prefill/fit_out_rule.hpp"
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/equal_cut_rule.hpp"
@@ -8869,7 +8870,11 @@ int main(int argc, char** argv) {
     // 64 MiB left two RTX 5070 Ti under Linux short of it) and, with the decode pipelined, two copies of the first
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
     // estimate).  Allocated after the caches, so kept out of them.
-    const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
+    // [claude] STRATA_TP_DECODE=1 (opt-in): a request that is alone decodes tensor parallel - both cards run every layer at
+    // half the heads and share out each window's experts (core/tp.hpp, Verifier::set_tp).  The prompt path, the batch slots
+    // and the conversation cache keep the layer split: the state moves over after the prompt and back at the reply's end.
+    static const bool tp_env = [] { const char* v = std::getenv("STRATA_TP_DECODE"); return v != nullptr && v[0] == '1'; }();
+    const int64_t kPipeWindowMib = (o.pipeline_windows > 0 ? 160 : 0) + (tp_env ? 224 : 0);
     const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
         return (size_t) s0.gdn_alloc * ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
@@ -10342,6 +10347,93 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: layer split: CUDA%d holds its weights%s [%lld, %lld)%s; "
                              "%.2f GiB free\n", st.dev, batch_direct_slot ? ", direct-slot layers" : ", session",
                      (long long) st.lb, (long long) st.le, last ? " and the head" : "", (double) fb / 1073741824.0);
+    }
+
+    bool tp_on = false;
+    strata::core::ModelGeometry tp_g[2];
+    strata::core::SessionState tp_ss[2];
+    strata::core::TpWeights tp_w[2];
+    strata::core::TpPages tp_pages;
+    int32_t* tp_copy_res[2] = {nullptr, nullptr};   // device: the hot experts' second copies (tp_assign), both cards alike
+    int tp_dev[2] = {0, 0};
+    if (tp_env) {
+        const char* why = !multi_gpu || stages.size() != 1 || split_same ? "it needs a layer split on two GPUs"
+                        : !o.serve ? "it needs --serve"
+                        : o.mtp.empty() || o.spec < 2 ? "it needs --mtp with --spec 2 or more"
+                        : o.peer_device >= 0 ? "not with --peer-device"
+                        : o.native_dense_gguf.empty() ? "it needs native dense weights"
+                        : batch_direct_slot ? "not with STRATA_BATCH_DIRECT_SLOT" : nullptr;
+        if (why != nullptr) std::fprintf(stderr, "strata generate: STRATA_TP_DECODE is off: %s\n", why);
+        tp_on = why == nullptr;
+    }
+    if (tp_on) {
+        GpuStage& st0 = *stages[0];
+        tp_dev[1] = st0.dev;
+        auto tp_fail = [&](const std::string& m) { std::fprintf(stderr, "strata generate: STRATA_TP_DECODE: %s\n", m.c_str()); return 1; };
+        for (int r = 0; r < 2; ++r) {
+            const strata::core::OnDevice on(tp_dev[r]);
+            if (!strata::core::tp_geometry(g, r, 2, tp_g[r], err)) return tp_fail(err);
+            strata::core::SessionState& own = r == 0 ? ss : st0.ss;
+            const uint64_t bytes = strata::core::session_bytes(tp_g[r], o.max_context, K, 0, g.n_layers, nullptr, true);
+            void* buf = nullptr;
+            if (cudaMalloc(&buf, bytes) != cudaSuccess ||
+                strata::core::session_init(tp_g[r], o.max_context, K, buf, tp_ss[r], 0, g.n_layers, nullptr, true,
+                                           &own.qsa_states[own.qsa_primary()]) == 0)
+                return tp_fail("CUDA" + std::to_string(tp_dev[r]) + "'s session (" + std::to_string(bytes >> 20) + " MiB) failed");
+            strata::core::session_zero(tp_ss[r], tp_g[r], nullptr, r == 0 ? main_cs : (void*) st0.stream);
+            if (cudaDeviceSynchronize() != cudaSuccess) return tp_fail("zeroing a session failed");
+            // the weights: this card's layers as they are, the other card's small tensors copied over, the projections at half width
+            if (!tp_w[r].build(r == 0 ? wt : st0.wt, g, r, 2, o.native_dense_gguf, err, r == 0 ? &st0.wt : &wt)) return tp_fail(err);
+            const int64_t fl = r == 0 ? split_at[0] : 0, fh = r == 0 ? g.n_layers : split_at[0];
+            if (hc_i8 && !make_hc_i8(tp_w[r].table(), fl, fh, tp_dev[r])) return tp_fail(err);
+            if (cudaMalloc((void**) &tp_copy_res[r], (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t)) != cudaSuccess ||
+                cudaMemset(tp_copy_res[r], 0xff, (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t)) != cudaSuccess)
+                return tp_fail("the copy table failed");
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            std::fprintf(stderr, "strata generate: STRATA_TP_DECODE: CUDA%d: session %llu MiB (%lld of %lld GDN k-heads, %lld of %lld "
+                                 "kv-heads, every layer), %.0f MiB of weights, %.0f MiB read in place; %.2f GiB free\n", tp_dev[r],
+                         (unsigned long long) (bytes >> 20), (long long) tp_g[r].ssm_k_heads, (long long) g.ssm_k_heads,
+                         (long long) tp_g[r].n_head_kv, (long long) g.n_head_kv, (double) tp_w[r].bytes() / 1048576.0,
+                         (double) tp_w[r].aliased() / 1048576.0, (double) fb / 1073741824.0);
+        }
+        if (ss.ple.ready()) {   // both cards run layer 1: each session its own PLE run
+            tp_ss[0].ple = ss.ple;
+            tp_ss[0].ple.hist = tp_ss[0].ple_hist;
+            const strata::core::OnDevice on(st0.dev);
+            strata::core::PleRun& P = tp_ss[1].ple;
+            P = ss.ple;
+            auto fw = [&](const char* name) { return st0.wt.find(name); };
+            const strata::core::WeightRef *wk = fw("blk.1.ple_key.weight"), *wv = fw("blk.1.ple_value.weight"),
+                                          *wnk = fw("blk.1.ple_norm_key.weight"), *wnq = fw("blk.1.ple_norm_query.weight"),
+                                          *wnc = fw("blk.1.ple_norm_conv.weight"), *wc = fw("blk.1.ple_conv1d.weight");
+            float *emb = nullptr, *scr = nullptr;
+            if (!wk || !wv || !wnk || !wnq || !wnc || !wc ||
+                cudaMalloc((void**) &emb, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+                cudaMalloc((void**) &scr, strata::core::ple_run_scratch_bytes()) != cudaSuccess)
+                return tp_fail("CUDA" + std::to_string(st0.dev) + "'s PLE run failed");
+            P.w = strata::kernels::PleWeights{};
+            if (!wk->quantized()) P.w.key_bf16 = (const uint16_t*) wk->data;
+            else if (wk->data != nullptr) {
+                P.w.key_codes = (const uint8_t*) wk->data;
+                P.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
+            }
+            if (ss.ple.w.key_native_data != nullptr && wk->quantized() && wk->native_data != nullptr) {
+                P.w.key_native_data = wk->native_data;
+                P.w.key_native_type = wk->native_type;
+                P.w.key_native_q8_1 = wk->native_q8_1;
+            }
+            P.w.value_bf16 = (const uint16_t*) wv->data;
+            P.w.norm_key = (const float*) wnk->data;
+            P.w.norm_query = (const float*) wnq->data;
+            P.w.norm_conv = (const float*) wnc->data;
+            P.w.conv1d_f16 = (const uint16_t*) wc->data;
+            P.hist = tp_ss[1].ple_hist;
+            P.emb_dev = emb;
+            P.scratch = scr;
+            if (!P.ready()) return tp_fail("CUDA" + std::to_string(st0.dev) + "'s PLE run is not ready");
+        }
+        if (!tp_pages.alloc(tp_dev[0], tp_dev[1], (int64_t) strata::kernels::kVerifyMaxT * g.n_embd, err)) return tp_fail(err);
     }
 
     // The dual data-parallel prompt path (STRATA_DP_PREFILL=1; nicejunjie's design, nicejunjie/Strata-rdna3): two GPUs, each
@@ -18649,6 +18741,60 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
+        std::unique_ptr<strata::core::Verifier> tpv[2];
+        if (tp_on && (host_res.empty() || d_res == nullptr || std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))) {
+            std::fprintf(stderr, "strata serve: STRATA_TP_DECODE is off: it needs every expert in VRAM on its layer's card\n");
+            tp_on = false;
+        }
+        if (tp_on) {
+            GpuStage& st0 = *stages[0];
+            for (int r = 0; r < 2; ++r) tpv[r] = std::make_unique<strata::core::Verifier>(resolved_policy);
+            tpv[0]->set_next(tpv[1].get(), nullptr);
+            for (int r = 1; r >= 0; --r) {
+                const strata::core::OnDevice on(tp_dev[r]);
+                strata::core::Verifier::TpLink L;
+                L.rank = r;
+                for (int p = 0; p < 2; ++p) { L.inbox[p] = tp_pages.inbox_d[r][p][r]; L.peer_inbox[p] = tp_pages.inbox_d[1 - r][p][r]; }
+                L.flag = tp_pages.flag_d[r][r];
+                L.flag_h = tp_pages.flag_h[r];
+                L.peer_flag = tp_pages.flag_d[1 - r][r];
+                L.own_lb = r == 0 ? 0 : split_at[0];
+                L.own_le = r == 0 ? split_at[0] : g.n_layers;
+                L.own_res = r == 0 ? d_res : st0.d_res;
+                L.copy_res = tp_copy_res[r];
+                L.own_res_h = host_res.data();
+                strata::core::VerifyHits vt = vh;
+                if (r == 1) {
+                    vt.d_res = st0.d_res;
+                    vt.cache_base = st0.cache.device_slot(0);
+                    vt.slot_off = st0.cache.slot_offsets();
+                    vt.n_slots = st0.cache.slots();
+                }
+                if (!tpv[r]->set_tp(L, err) ||
+                    !tpv[r]->init(tp_w[r].table(), tp_g[r], tp_ss[r], vt, r == 1 && st0.head.loaded() ? &st0.head : nullptr, o.spec, err)) {
+                    std::fprintf(stderr, "strata serve: STRATA_TP_DECODE: CUDA%d: %s\n", tp_dev[r], err.c_str());
+                    return 1;
+                }
+            }
+            std::fprintf(stderr, "strata serve: STRATA_TP_DECODE=1: a request alone decodes on both cards at once (every layer at half the "
+                                 "heads, two exchanges a layer); --pipeline-windows and the batch slots serve the others\n");
+        }
+        // the conversation's state between the stages' sessions and the pair's (cells [0, cells))
+        auto tp_move = [&](bool to_tp, int64_t cells, std::string& e) -> bool {
+            const auto t0 = std::chrono::steady_clock::now();
+            strata::core::SessionState* sst[2] = {&ss, &stages[0]->ss};
+            strata::core::SessionState* tst[2] = {&tp_ss[0], &tp_ss[1]};
+            const int64_t slb[2] = {0, split_at[0]};
+            for (int r = 0; r < 2; ++r) {
+                const strata::core::OnDevice on(tp_dev[r]);
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "tensor parallel: a device sync before the state move failed"; return false; }
+            }
+            if (!strata::core::tp_state_move(g, tp_g, sst, tp_dev, 2, slb, tst, tp_dev, std::min<int64_t>(cells, o.max_context), to_tp, e)) return false;
+            static const bool say = std::getenv("STRATA_TP_TIMING") != nullptr;
+            if (say) std::fprintf(stderr, "strata tp: state %s in %.1f ms (%lld cells)\n", to_tp ? "to the pair" : "back to the stages",
+                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), (long long) cells);
+            return true;
+        };
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
@@ -34429,7 +34575,9 @@ int main(int argc, char** argv) {
             // and a window row computes what it would in any other window, so every emitted token is the serial loop's
             // (with STRATA_IQ_MT_MIN=1 bit for bit; sampled requests with the same Philox draw per position).
             bool pl_ran = false;
-            const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
+            const bool tp_now = tp_on && !cancelled && produced_n < cap_now() && !req_loop_on && !use_df2 &&
+                                std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+            const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok && !tp_now;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
                                   : mtp.coupled() ? "coupled draft sampling"
@@ -36117,6 +36265,15 @@ int main(int argc, char** argv) {
                     dm.set_chain_rule(mtp.chain_rule_);
                 }
             }
+            strata::core::Verifier& ver_layers = ver;
+            if (tp_now) {
+                if (!tp_move(true, p + 1, err) || !tpv[0]->set_logit_bias(req_bias, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                tpv[0]->set_sampling(req_sp);
+                tpv[0]->set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+                if (use_mtp) mtp.set_source_R(tpv[0]->final_R_all());
+            }
+            {
+            strata::core::Verifier& ver = tp_now ? *tpv[0] : ver_layers;   // (the loop below: this request's verifier)
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -37336,6 +37493,11 @@ int main(int argc, char** argv) {
 #endif  // STRATA_RTX30_CUDA
                 x = outv[(size_t) a];
                 p += a + 1;
+            }
+            if (tp_now) {
+                if (!ver.wait_commit(err) || !tp_move(false, p + 1, err)) { exit_if_gpu_fatal(err); std::printf("ERR %s\n", err.c_str()); return 1; }
+                if (use_mtp) mtp.set_source_R(ver_layers.final_R_all());
+            }
             }
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)

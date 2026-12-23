@@ -76,7 +76,9 @@ public:
     TpWeights(const TpWeights&) = delete;
     TpWeights& operator=(const TpWeights&) = delete;
     bool build(const WeightTable& full, const ModelGeometry& g, int rank, int nranks,
-               const std::vector<std::string>& shards, std::string& err);
+               const std::vector<std::string>& shards, std::string& err, const WeightTable* other = nullptr);
+    /// `other` (build): the other card's table; a tensor `full` skipped (a stage-trimmed layer) is copied from it.
+    WeightTable& table() { return table_; }
     const WeightTable& table() const { return table_; }
     uint64_t bytes() const { return bytes_; }
     uint64_t aliased() const { return aliased_; }   ///< [claude] slices that point into the full matrices (STRATA_TP_ALIAS)

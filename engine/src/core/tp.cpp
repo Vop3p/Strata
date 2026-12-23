@@ -250,9 +250,24 @@ std::vector<Range> qkv_rows(const ModelGeometry& g, int rank, int nranks, uint64
 }  // namespace
 
 bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank, int nranks,
-                      const std::vector<std::string>& shards, std::string& err) {
+                      const std::vector<std::string>& shards, std::string& err, const WeightTable* other) {
     if (!owned_.empty()) { err = "tp: weights already built"; return false; }
     table_ = full;   // the map of references: the small tensors keep their (device) pointers
+    if (other != nullptr)
+        for (auto& [name, r] : table_.table_) {
+            if (r.data != nullptr || r.native_data != nullptr) continue;
+            const WeightRef* p = other->find(name);
+            if (p == nullptr || p->data == nullptr || p->bytes == 0) continue;
+            void* d = take(p->bytes, err);
+            if (d == nullptr) return false;
+            if (cudaMemcpy(d, p->data, p->bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "tp: " + name + ": the copy from the other card failed";
+                return false;
+            }
+            r.data = d;
+            r.bytes = p->bytes;
+        }
     const uint64_t S = (uint64_t) g.ssm_state_size, HD = (uint64_t) g.head_dim;
     int kb0 = 0, ke0 = 0;
     k_range(g, rank, kb0, ke0);

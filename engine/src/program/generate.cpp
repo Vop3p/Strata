@@ -18915,6 +18915,7 @@ int main(int argc, char** argv) {
             tpv[0]->set_pre_launch([&](cudaStream_t, std::string& e) { return tpc_tick(e); });
         }
         // the conversation's state between the stages' sessions and the pair's (cells [0, cells))
+        int64_t tp_moved_cells = 0;   // the cells the last move to the pair carried: the stages' host K/V still holds them
         auto tp_move = [&](bool to_tp, int64_t cells, std::string& e) -> bool {
             const auto t0 = std::chrono::steady_clock::now();
             strata::core::SessionState* sst[2] = {&ss, &stages[0]->ss};
@@ -18924,7 +18925,9 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(tp_dev[r]);
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "tensor parallel: a device sync before the state move failed"; return false; }
             }
-            if (!strata::core::tp_state_move(g, tp_g, sst, tp_dev, 2, slb, tst, tp_dev, std::min<int64_t>(cells, o.max_context), to_tp, e)) return false;
+            if (!strata::core::tp_state_move(g, tp_g, sst, tp_dev, 2, slb, tst, tp_dev, std::min<int64_t>(cells, o.max_context), to_tp, e,
+                                             to_tp ? 0 : std::max<int64_t>(0, tp_moved_cells - 1) / strata::kernels::qsa_real_shapes().page_size)) return false;
+            tp_moved_cells = to_tp ? cells : 0;
             static const bool say = std::getenv("STRATA_TP_TIMING") != nullptr;
             if (say) std::fprintf(stderr, "strata tp: state %s in %.1f ms (%lld cells)\n", to_tp ? "to the pair" : "back to the stages",
                                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), (long long) cells);

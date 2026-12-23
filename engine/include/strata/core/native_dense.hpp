@@ -62,6 +62,8 @@ public:
     /// `cls` 0 = the prompt path (a scratch pair shared by its streams, ordered by events: `hc_bf16_release` after the
     /// last GEMM that reads the slot), 1 = the layer / session read (its own pair: it is captured into graphs, where an
     /// event wait on an outside event is illegal). The scratches are allocated by `load`, never on first use.
+    /// A BF16 projection as the Q8_0 rows `load` serves it with (#4741); `n` a multiple of 32.  (tensor parallel: core/tp.cpp)
+    static std::vector<uint8_t> q8_0_rows_of_bf16(const uint16_t* x, uint64_t n);
     static const uint16_t* hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls);
     static void hc_bf16_release(void* stream, int slot, int cls);
     /// [claude] STRATA_HC_I8ONLY: the current device's hc_bf16_view scratches (two classes x two slots of `elems` bf16 values)

@@ -45,6 +45,8 @@ public:
         return n;
     }
     void give_back(int64_t lo, int64_t hi) { each(lo, hi, [](Slot& s) { if (s.lent > 0) --s.lent; }); }
+    /// Every loan is over (between a prompt and its reply): the slots are the pool's again, their copies gone.
+    void reclaim() { for (Slot& s : s_) s.lent = 0; }
     /// The hottest missing copies whose slot is free, at most `max`.
     std::vector<Fill> missing(int64_t max) const {
         std::vector<Fill> f;

@@ -3,6 +3,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/native_dense.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -369,7 +370,12 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                     if (!mine || (it0 != table_.table_.end() && it0->second.native_data != nullptr)) continue;
                     kind = 5;
                 }
-                if (!strata::kernels::native_mmvq_supported(t.type)) { err = "tp: " + t.name + ": format not native"; return false; }
+                // a BF16 projection is served as Q8_0, as NativeDense::load serves it (#4741): the same quantizer, the same codes
+                const bool q8 = t.type == 30 && t.shape[0] % 32 == 0;
+                const uint32_t ty = q8 ? 8u : (uint32_t) t.type;
+                std::vector<uint8_t> q8_rows;
+                if (q8) q8_rows = NativeDense::q8_0_rows_of_bf16((const uint16_t*) gguf.tensor_data(t), t.shape[0] * t.shape[1]);
+                if (!strata::kernels::native_mmvq_supported((int) ty)) { err = "tp: " + t.name + ": format not native"; return false; }
                 if (!done.insert(t.name).second) { err = "tp: duplicate tensor " + t.name; return false; }
                 auto it = table_.table_.find(t.name);
                 if (it == table_.table_.end()) { err = "tp: " + t.name + " is not in the table"; return false; }
@@ -377,9 +383,9 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                 const uint64_t n_in = t.shape[0], n_out = t.shape[1];
                 if (n_in != (uint64_t) r.ne0 || n_out != (uint64_t) r.ne1) { err = "tp: " + t.name + ": shape differs from the pack"; return false; }
                 int be = 0, bb = 0;
-                if (!strata::block_geometry(t.type, be, bb) || n_in % (uint64_t) be) { err = "tp: " + t.name + ": block geometry"; return false; }
+                if (!strata::block_geometry(ty, be, bb) || n_in % (uint64_t) be) { err = "tp: " + t.name + ": block geometry"; return false; }
                 const uint64_t row_bytes = n_in / (uint64_t) be * (uint64_t) bb;
-                const uint8_t* src = gguf.tensor_data(t);
+                const uint8_t* src = q8 ? q8_rows.data() : (const uint8_t*) gguf.tensor_data(t);
                 uint64_t new_in = n_in, new_out = n_out;
                 std::vector<Range> rows, cols;   // cols: n_in element ranges (kind 2 / 4)
                 if (kind == 0) {
@@ -404,13 +410,13 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                 }
                 for (const Range& c : cols)
                     if (c.begin % (uint64_t) be || c.count % (uint64_t) be) { err = "tp: " + t.name + ": a reduction slice cuts a block"; return false; }
-                const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) t.type, (int) new_in, (int) new_out);
+                const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) ty, (int) new_in, (int) new_out);
                 // [claude] STRATA_TP_ALIAS (default on; 0 = copy every slice): a slice that is ONE contiguous range of
                 // rows of a full matrix this card already holds natively (the DP prompt path keeps every layer's dense
                 // weights on both cards) points into that matrix instead of a copy - the same bytes, no VRAM
                 static const bool alias_env = [] { const char* v = std::getenv("STRATA_TP_ALIAS"); return v == nullptr || v[0] != '0'; }();
-                if (alias_env && cols.empty() && rows.size() == 1 && r.native_data != nullptr && r.native_type == (int) t.type &&
-                    strata::kernels::native_mmvq_weight_bytes((int) t.type, (int) n_in, (int) n_out) == n_out * row_bytes &&
+                if (alias_env && cols.empty() && rows.size() == 1 && r.native_data != nullptr && r.native_type == (int) ty &&
+                    strata::kernels::native_mmvq_weight_bytes((int) ty, (int) n_in, (int) n_out) == n_out * row_bytes &&
                     bytes == rows[0].count * row_bytes && rows[0].begin + rows[0].count <= n_out &&
                     (rows[0].begin * row_bytes) % 256 == 0 && [&] {
                         // the full matrix must hold the file's bytes as they are (no repacked layout): its slice's first
@@ -460,7 +466,7 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                 }
                 if (st != cudaSuccess) { err = "tp: " + t.name + ": upload: " + cudaGetErrorString(st); return false; }
                 r.native_data = dst;
-                r.native_type = (int) t.type;
+                r.native_type = (int) ty;
                 r.ne0 = (int64_t) new_in;
                 r.ne1 = (int64_t) new_out;
                 r.elements = (int64_t) (new_in * new_out);

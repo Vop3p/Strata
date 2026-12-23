@@ -930,6 +930,8 @@ bool NativeDense::hc_scratch_reserve(int64_t elems, std::string& err) {   // [cl
     return true;
 }
 
+std::vector<uint8_t> NativeDense::q8_0_rows_of_bf16(const uint16_t* x, uint64_t n) { return q8_0_of_bf16(x, n); }
+
 const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls) {
     if (w.data != nullptr) return (const uint16_t*) w.data;
     if (w.hc_i8 != nullptr) {   // [claude] STRATA_HC_I8ONLY: the read's int8 copies back to bf16 (slot 0: down, 1: up)

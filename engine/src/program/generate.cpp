@@ -24117,7 +24117,8 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < stages.size(); ++i)
                     kv_stream_collect_session(stages[i]->dev, &stages[i]->ss);
                 // STRATA_SLOT_LAZY: an idle slot's session is expert-cache memory, so its counters would be weight bytes
-                for (size_t k = 0; !slot_lazy && k < bslot_ss.size(); ++k) {
+                // STRATA_TP_DECODE: the same while the pair's sessions are laid over the slots'
+                for (size_t k = 0; !slot_lazy && !(tp_on && tp_room_shared && tp_room_tp) && k < bslot_ss.size(); ++k) {
                     const int dev = k == 0 ? 0 : stages[k - 1]->dev;
                     for (const auto& u : bslot_ss[k]) kv_stream_collect_session(dev, u.get());
                 }
@@ -24126,7 +24127,7 @@ int main(int argc, char** argv) {
             return kv_stream_tracker.totals();
         };
         auto sample_slot_kv_stream = [&](int slot, bool mark_reset_after) {
-            if (o.batch <= 1 || g.n_qsa_layers() <= 0 || slot < 0 || bslot_ss.empty() || slot_lazy) return;   // as in sample_batch_kv_stream
+            if (o.batch <= 1 || g.n_qsa_layers() <= 0 || slot < 0 || bslot_ss.empty() || slot_lazy || (tp_on && tp_room_shared && tp_room_tp)) return;   // as in sample_batch_kv_stream
             kv_stream_tracker.begin_pass();
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 if ((size_t) slot >= bslot_ss[k].size()) continue;

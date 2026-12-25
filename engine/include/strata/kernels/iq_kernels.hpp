@@ -154,6 +154,10 @@ bool native_i8_dense_supported(int type, int64_t n_in, int64_t n_out) noexcept;
 /// The down form of the int8 tile kernels as a dense product; Q8_0 only (STRATA_MTP_PREFILL_WIDE).
 void native_i8_dense_down(int d_type, int64_t n_in, int64_t n_out, int tm, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                           const int32_t* ent_dst, int64_t n_rows, const void* x_img, int32_t* tile_off, float* out, void* stream);
+/// E1329 (HIP): [n_out][n_in] GGUF rows times 1 to 16 columns, the rows read once (kernels/cuda/i8_rows.cuh).  x_q8_1: ggml Q8_1 blocks [n_cols][n_in / 32]; out
+/// [n_cols][n_out] is written.  rows: output rows a wave holds, 2 or 4; 0: the measured choice.  An output row's bytes do not depend on n_out or its place.
+bool native_i8_rows_supported(int type, int64_t n_in, int64_t n_out) noexcept;
+void native_i8_rows(int type, int64_t n_in, int64_t n_out, int n_cols, const void* w, const void* x_q8_1, float* out, int rows, void* stream);
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream);

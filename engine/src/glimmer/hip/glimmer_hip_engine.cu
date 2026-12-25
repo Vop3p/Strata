@@ -381,10 +381,18 @@ inline bool glimmer_i8_prefill_covers(int qtype, int n_in, int n_out) noexcept {
 #endif
 }
 
-// STRATA_GLIMMER_I8_PREFILL=2: also the steps of 4 to 16 tokens (a draft's verification), in tiles of 32 columns
+// STRATA_GLIMMER_I8_PREFILL=2: also the steps of 4 to 16 tokens (a draft and its verification), with native_i8_rows
 inline bool glimmer_i8_verify_on() noexcept {
     static const bool on = [] { const char* e = std::getenv("STRATA_GLIMMER_I8_PREFILL"); return e && std::atoi(e) >= 2; }();
     return on && glimmer_i8_prefill_on();
+}
+inline bool glimmer_i8_steps_cover(int qtype, int n_in, int n_out) noexcept {
+#ifdef STRATA_GLIMMER_I8_KERNELS
+    return glimmer_i8_verify_on() && strata::kernels::native_i8_rows_supported(qtype, n_in, n_out);
+#else
+    (void)qtype; (void)n_in; (void)n_out;
+    return false;
+#endif
 }
 
 struct DeviceWorkspace {
@@ -434,8 +442,6 @@ struct DeviceWorkspace {
     __half* x_f16 = nullptr;
     bool q8_1_valid = false;
     ActBufFormat x_f16_fmt = ActBufFormat::Invalid;
-    std::unordered_map<const void*, int> i8_steps;   // the target's matrices (n_in <= n_ff, what i8_img holds); the draft's stay on their own path
-    uint32_t* i8_img = nullptr;   // STRATA_GLIMMER_I8_PREFILL=2: a step's activations as the tile kernels read them
     // int8 prefill (glimmer_i8_prefill_on): the one-group launch arrays, written once per matrix / width and then only read
     unsigned long long* i8_ptrs = nullptr;                    // [kI8Ptrs] one weight address per matrix
     int32_t* i8_grp = nullptr;                                // [2 * (kI8MaxT + 1)] {0, T} per width
@@ -1229,7 +1235,7 @@ struct GlimmerEngine::Impl {
           disable_tc16(opts.disable_tc16 ||
                        (std::getenv("GLIMMER_NO_TC16") != nullptr &&
                         std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0)),
-          draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
+          draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 7 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
                             ? opts.draft_offer_k
                             : 15),
           prof_ops(opts.profile_ops ||
@@ -2080,7 +2086,7 @@ struct GlimmerEngine::Impl {
         }
 
 #ifdef STRATA_GLIMMER_I8_KERNELS
-        if (glimmer_i8_verify_on()) i8_verify_init();
+        if (glimmer_i8_verify_on()) std::fprintf(stderr, "strata-glimmer: STRATA_GLIMMER_I8_PREFILL=2: steps of 4 to 16 tokens (draft and verification) read the weights once\n");
 #endif
 
         // 11. Populate EngineRuntimeInfo diagnostic summary.
@@ -2195,7 +2201,7 @@ struct GlimmerEngine::Impl {
             if (!m.d_ptr || !m.owns_mem || m.n_in <= 0 || m.n_out <= 0 || (m.n_in & 255) != 0) return;
             const int dst_qt = glimmer_repack_target_qtype(m.qtype);
             if (dst_qt == 0) return;
-            if (!ws[m.device].has_wmma && glimmer_i8_prefill_covers(m.qtype, m.n_in, m.n_out)) return;   // read as in the file
+            if (!ws[m.device].has_wmma && (glimmer_i8_prefill_covers(m.qtype, m.n_in, m.n_out) || glimmer_i8_steps_cover(m.qtype, m.n_in, m.n_out))) return;   // read as in the file
             const size_t rb = glimmer_repack_row_bytes(dst_qt, m.n_in);
             if (rb == 0) return;
             const size_t nb = rb * static_cast<size_t>(m.n_out);
@@ -2477,36 +2483,6 @@ struct GlimmerEngine::Impl {
         }
         return it->second;
     }
-    // a decode step on the Q8_1 activations the step has made: 4 <= T <= 16
-    void project_i8_verify(DeviceWorkspace& w, const GpuMatrix& mat, float* y_f32, int T) {
-        const int slot = i8_slot_of(w, mat, T), blocks = T * mat.n_in / 32;
-        if (T > kMaxDraft || mat.n_in > std::max(model.cfg.n_ff, model.cfg.n_embd)) throw std::runtime_error("int8 step: the activations do not fit");
-        hip_tp::k_q81_to_i8<<<(blocks * 9 + 255) / 256, 256, 0, w.stream>>>(static_cast<const uint32_t*>(static_cast<const void*>(w.q8_1)), w.i8_img, blocks);
-        strata::kernels::native_i8_dense_down(mat.qtype, mat.n_in, mat.n_out, 2, w.i8_ptrs + slot, w.i8_grp + 2 * static_cast<size_t>(T), w.i8_one, w.i8_ent,
-                                              T, w.i8_img, w.i8_one + 1, y_f32, w.stream);
-    }
-    // before the first step (a step may be captured as a graph): the target's matrices, whole and in halves, are known to the card
-    void i8_verify_init() {
-        for (int d = 0; d < n_ws(); ++d) {
-            auto& w = ws[d];
-            if (w.has_wmma) continue;
-            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
-            const auto add = [&](const GpuMatrix& m) {
-                if (m.d_ptr == nullptr || !glimmer_i8_prefill_covers(m.qtype, m.n_in, m.n_out)) return;
-                w.i8_steps[m.d_ptr] = i8_slot_of(w, m, 16);
-                if (tp && glimmer_i8_prefill_covers(m.qtype, m.n_in, m.n_out / 2)) {
-                    const GpuMatrix h = tp_half(m, d);
-                    w.i8_steps[h.d_ptr] = i8_slot_of(w, h, 16);
-                }
-            };
-            const GlimmerModelData& m = d == 0 || !dp ? model : *dp_model;
-            for (const auto& l : m.layers)
-                if (l.device == d) for (const GpuMatrix* x : {&l.wq, &l.wkv, &l.wgate, &l.wo, &l.wffn_gate, &l.wffn_up, &l.wffn_down}) add(*x);
-            w.i8_img = w.alloc<uint32_t>(static_cast<size_t>(kMaxDraft) * static_cast<size_t>(std::max(model.cfg.n_ff, model.cfg.n_embd)) / 32u * 9u);
-        }
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        std::fprintf(stderr, "strata-glimmer: STRATA_GLIMMER_I8_PREFILL=2: steps of 4 to 16 tokens multiply in int8 tiles of 32 columns\n");
-    }
     void project_i8_prefill(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32, int T) {
         const int slot = i8_slot_of(w, mat, T);
         if (w.x_f16_fmt != ActBufFormat::I8Img) {   // (36 bytes per 32 values: fits the shared activation scratch)
@@ -2592,9 +2568,8 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 #ifdef STRATA_GLIMMER_I8_KERNELS
-            if (T <= 16 && !is_batched_decode && !w.has_wmma && mat.nvfp4_scale == 1.0f && glimmer_i8_verify_on() && w.i8_img != nullptr &&
-                w.i8_steps.count(mat.d_ptr) != 0 && glimmer_i8_prefill_covers(qt, K, N)) {
-                project_i8_verify(w, mat, y_f32, T);
+            if (T <= 16 && !is_batched_decode && !w.has_wmma && mat.nvfp4_scale == 1.0f && glimmer_i8_steps_cover(qt, K, N)) {
+                strata::kernels::native_i8_rows(qt, K, N, T, mat.d_ptr, w.q8_1, y_f32, 0, w.stream);
                 return;
             }
 #endif
@@ -5583,10 +5558,10 @@ bool GlimmerEngine::eval_teacher_forced(
     std::vector<TopCand> heap;
     heap.reserve(static_cast<size_t>(K) + 1u);
 
-    auto record_pos = [&](int p_idx) {
+    auto record_pos = [&](int p_idx, int row = 0) {
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            impl_->h_logits.data(), tw.logits,
+            impl_->h_logits.data(), tw.logits + static_cast<size_t>(row) * static_cast<size_t>(vocab),
             static_cast<size_t>(vocab) * sizeof(float),
             cudaMemcpyDeviceToHost, tw.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
@@ -5656,7 +5631,16 @@ bool GlimmerEngine::eval_teacher_forced(
 
     // Positions 1..tf_count-1: teacher-forced 1-token decode steps with cont_ids[0..tf_count-2].
     int pos = n_prompt;
-    for (int p = 1; p < tf_count; ++p) {
+    // STRATA_GLIMMER_NLL_STEP=2..16: that many tokens a step, as a draft's verification reads them
+    const char* se = std::getenv("STRATA_GLIMMER_NLL_STEP");
+    const int step = se ? std::clamp(std::atoi(se), 1, Impl::kMaxDraft) : 1;
+    for (int p = 1; step > 1 && p < tf_count; p += step) {
+        const int n = std::min(step, tf_count - p);
+        impl_->forward_target(cont_ids.data() + p - 1, n, pos, n == 1 ? LogitMode::LastRaw : LogitMode::AllRaw, false);
+        for (int k = 0; k < n; ++k) record_pos(p + k, k);
+        pos += n;
+    }
+    for (int p = 1; step <= 1 && p < tf_count; ++p) {
         const int32_t tok = cont_ids[static_cast<size_t>(p - 1)];
         impl_->forward_target(&tok, 1, pos, LogitMode::LastRaw, false);
         ++pos;

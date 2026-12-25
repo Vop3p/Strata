@@ -48,12 +48,4 @@ __global__ void __launch_bounds__(256) k_tp_join(const uint4* __restrict__ src, 
     const volatile uint4* in = reinterpret_cast<const volatile uint4*>(sh->data[1 - card][seq & 1]);
     for (int i = i0; i < i1; i += 256) dst[(i / half) * 2 * half + (1 - card) * half + i % half] = const_cast<const uint4*>(in)[i];
 }
-
-// Q8_1 activation blocks (half2 {scale, sum}, 32 codes) as the image the int8 tile kernels read: the scale as one FP32
-__global__ void k_q81_to_i8(const uint32_t* __restrict__ x, uint32_t* __restrict__ y, int blocks) {   // 9 dwords a block
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= blocks * 9) return;
-    const uint32_t v = x[i];
-    y[i] = i % 9 != 0 ? v : __float_as_uint(__half2float(__ushort_as_half(static_cast<unsigned short>(v & 0xffffu))));
-}
 }  // namespace strata::glimmer::hip_tp

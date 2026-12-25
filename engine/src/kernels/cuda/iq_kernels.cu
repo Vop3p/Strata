@@ -8693,6 +8693,7 @@ void native_expert_set_mode(int mode, int phase) {
 namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 #include "i8_expert.cuh"   // OWN-I8: our own int8 dot-product kernels (native_expert_i8 below)
+#include "i8_rows.cuh"
 #include "moe_sh9_q4.cuh"   // w4-moe-shared-9th: 9th-route Q8_0 shared expert in q4_lite MoE
 // OWN-I8: STRATA_EXPERT_I8, read once: 1 = on, 0 = off, -1 = not set (then the card class decides: i8_expert_rule.hpp)
 std::atomic<bool> g_i8_mmq_free{false};   // set before main by a build without MMQ (native_expert_i8_set_mmq_free)
@@ -9027,6 +9028,36 @@ void native_i8_dense_down(int d_type, int64_t n_in, int64_t n_out, int tm, const
         default: i8_launch<8, false>(tm, a, s); break;
     }
     check("native_i8_dense_down");
+}
+
+bool native_i8_rows_supported(int type, int64_t n_in, int64_t n_out) noexcept {
+#if defined(__HIPCC__)
+    const bool t = type == 8 || type == 10 || type == 11 || type == 12 || type == 14 || type == 16 || type == 17 || type == 18 || type == 19 || type == 21 || type == 22 ||
+                   type == 23 || type == 29 || type == 42;
+    return t && n_in > 0 && n_out > 0 && n_in % 128 == 0 && n_in % i8_block_vals(type) == 0;
+#else
+    (void) type; (void) n_in; (void) n_out;
+    return false;
+#endif
+}
+void native_i8_rows(int type, int64_t n_in, int64_t n_out, int n_cols, const void* w, const void* x_q8_1, float* out, int rows, void* stream) {
+#if defined(__HIPCC__)
+    if (!native_i8_rows_supported(type, n_in, n_out) || n_cols < 1 || n_cols > 16) {
+        std::fprintf(stderr, "native_i8_rows: type %d at %lld x %lld, %d columns is not covered\n", type, (long long) n_in, (long long) n_out, n_cols);
+        std::exit(1);
+    }
+    if (rows <= 0) rows = n_cols > 8 && (type == 10 || type == 12 || type == 14) ? 4 : 2;   // measured (E1329)
+    const uint32_t rb = (uint32_t) ((n_in / i8_block_vals(type)) * i8_block_bytes(type));
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (type) {
+#define I8RW_T(T) case T: i8_rows_launch<T>(w, x_q8_1, out, n_cols, (int) n_out, (int) (n_in / 32), rb, rows, s); break
+        I8RW_T(8); I8RW_T(10); I8RW_T(11); I8RW_T(12); I8RW_T(14); I8RW_T(16); I8RW_T(17); I8RW_T(18); I8RW_T(19); I8RW_T(21); I8RW_T(22); I8RW_T(23); I8RW_T(29); I8RW_T(42);
+#undef I8RW_T
+    }
+    check("native_i8_rows");
+#else
+    (void) type; (void) n_in; (void) n_out; (void) n_cols; (void) w; (void) x_q8_1; (void) out; (void) rows; (void) stream;
+#endif
 }
 
 void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }

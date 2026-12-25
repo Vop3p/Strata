@@ -4295,7 +4295,19 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos) {
+    // STRATA_GLIMMER_DRAFT_SAMPLE=1 (off by default; temperature > 0, selector on the host): the draft is drawn from its 16 candidates and their
+    // probabilities go to the Leviathan test (after PR #11602).  STRATA_GLIMMER_DRAFT_TEMP: the draft's temperature over the target's (0.85)
+    static float draft_sample_scale() {
+        static const float v = [] {
+            const char *on = std::getenv("STRATA_GLIMMER_DRAFT_SAMPLE"), *t = std::getenv("STRATA_GLIMMER_DRAFT_TEMP");
+            const float x = !on || std::atoi(on) == 0 ? 0.0f : t ? std::clamp(static_cast<float>(std::atof(t)), 0.05f, 4.0f) : 0.85f;
+            if (x > 0.0f) std::fprintf(stderr, "strata-glimmer: STRATA_GLIMMER_DRAFT_SAMPLE: sampled drafts, %.2f x the request's temperature\n", static_cast<double>(x));
+            return x;
+        }();
+        return v;
+    }
+
+    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos, const SampleOptions* sample = nullptr, std::mt19937_64* rng = nullptr) {
         const auto& dc = model.df_cfg;
         const int M = dc.block_size; // 16
         const int H = dc.n_embd;
@@ -4354,7 +4366,7 @@ struct GlimmerEngine::Impl {
             host_selector.select_chain15(
                 h_df_cands.get(), h_df_gate.get(),
                 h_df_ids_sel.get(), h_df_cand_q_sel.get(),
-                anchor_id, h_df_cand_cnt.get());
+                anchor_id, h_df_cand_cnt.get(), sample && rng ? sample->temperature * draft_sample_scale() : 0.0f, rng, sample ? sample->top_p : 1.0f);
 
             const int td = model.num_gpus - 1;
             auto& tw = ws[td];
@@ -6020,7 +6032,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 }
             }
             if (!from_suffix) {
-                draft_ids = impl_->draft_propose(tok, pos);
+                // (the exponential race accepts only its own draw: the draft stays the most likely token there)
+                const bool draw = opts.temperature > 0.0f && !impl_->use_ze_spec && Impl::draft_sample_scale() > 0.0f;
+                draft_ids = impl_->draft_propose(tok, pos, draw ? &opts : nullptr, draw ? &rng : nullptr);
                 if (static_cast<int>(draft_ids.size()) > df_verify_w) {
                     draft_ids.resize(static_cast<size_t>(df_verify_w));
                 }

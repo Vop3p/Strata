@@ -7,6 +7,8 @@
 // magnitude, and two runs of the persistent read must agree bit for bit. Where the card does not hold the 80 blocks at
 // once (or on CUDA, where the read is not built) the read reports that it did not run and the test passes as a skip.
 // `--off`: with STRATA_HC_PERSIST unset the persistent read must never run (the default path is untouched).
+// `--slices`: the int8 read (STRATA_HC_PERSIST_Q8=2) of T tokens in one launch against T - 1 and 1 in two, as a card that does not
+// hold the widest instance runs it: reports how far apart the rows are (within 1e-5 of the largest value passes).
 // GPU, synthetic, no model.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -58,6 +60,8 @@ T* dev(size_t n) {
 
 int main(int argc, char** argv) {
     const bool off = argc > 1 && std::strcmp(argv[1], "--off") == 0;
+    const bool slices = argc > 1 && std::strcmp(argv[1], "--slices") == 0;
+    if (slices) setenv("STRATA_HC_PERSIST_Q8", "2", 1);
     if (off) unsetenv("STRATA_HC_PERSIST");
     else setenv("STRATA_HC_PERSIST", "1", 1);
     if (!off) setenv("STRATA_HCP_Q81", "1", 1);   // [claude] E760: read once, before the first persistent read
@@ -89,7 +93,12 @@ int main(int argc, char** argv) {
     float* dmix = dev<float>((size_t) TM * N);
 
     int bad = 0, ran = 0;
-    for (int T = 1; T <= TM; ++T) {
+    size_t q8_bytes = 0;
+    if (slices && !k::fused_gr_persist_q8_prepare(dwd, dwu, dwi, q8_bytes)) {
+        std::printf("SKIP: the int8 persistent read is not used on this card\n");
+        return 0;
+    }
+    for (int T = slices ? 2 : 1; T <= TM; ++T) {
         k::FusedGrArgs a[TM];
         for (int t = 0; t < T; ++t) {
             a[t] = k::FusedGrArgs{};
@@ -107,6 +116,46 @@ int main(int argc, char** argv) {
             a[t].rs = drs + (size_t) t * HC;
             a[t].inject_out = dio + (size_t) t * HC;
             a[t].mixed = dmix + (size_t) t * N;
+        }
+        if (slices) {
+            std::vector<float> s[2];
+            bool took = true;
+            for (int w = 0; w < 2; ++w) {
+                ck(cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice), "R");
+                ck(cudaMemset(dmix, 0xff, (size_t) TM * N * 4), "mix");
+                ck(cudaMemset(dio, 0xff, (size_t) TM * HC * 4), "io");
+                ck(cudaMemset(dlo, 0xff, (size_t) TM * LR * 4), "lo");
+                ck(cudaDeviceSynchronize(), "sync");
+                if (w == 0) took = k::fused_gr_read_persist(a, T, nullptr) && took;
+                else took = k::fused_gr_read_persist(a, T - 1, nullptr) && k::fused_gr_read_persist(a + T - 1, 1, nullptr) && took;
+                ck(cudaDeviceSynchronize(), "read");
+                s[w].resize((size_t) T * (N + HC + D + LR));
+                float* h = s[w].data();
+                ck(cudaMemcpy(h, dmix, (size_t) T * N * 4, cudaMemcpyDeviceToHost), "d2h mix");
+                ck(cudaMemcpy(h + (size_t) T * N, dio, (size_t) T * HC * 4, cudaMemcpyDeviceToHost), "d2h io");
+                ck(cudaMemcpy(h + (size_t) T * (N + HC), dR, (size_t) T * D * 4, cudaMemcpyDeviceToHost), "d2h R");
+                ck(cudaMemcpy(h + (size_t) T * (N + HC + D), dlo, (size_t) T * LR * 4, cudaMemcpyDeviceToHost), "d2h lo");
+            }
+            const char* name[4] = {"mixed", "inject", "R", "lo"};
+            const size_t at[5] = {0, (size_t) T * N, (size_t) T * (N + HC), (size_t) T * (N + HC + D), (size_t) T * (N + HC + D + LR)};
+            bool ok = took;
+            for (int p = 0; p < 4; ++p) {
+                size_t nd = 0, last = 0;   // `last`: of them in the token that ran alone
+                double mx = 0.0, ref = 0.0;
+                for (size_t i = at[p]; i < at[p + 1]; ++i) {
+                    if (std::memcmp(&s[0][i], &s[1][i], 4) != 0) { ++nd; last += i - at[p] >= (at[p + 1] - at[p]) / T * (T - 1); }
+                    mx = std::fmax(mx, std::fabs((double) s[0][i] - s[1][i]));
+                    ref = std::fmax(ref, std::fabs((double) s[0][i]));
+                }
+                const double r = mx / (ref > 0 ? ref : 1.0);
+                ok = ok && std::isfinite(mx) && r < 1e-5;
+                std::printf("T=%d vs %d+1: %-6s %zu of %zu differ (%zu in the last token), max relative difference %.2g\n", T, T - 1,
+                            name[p], nd, at[p + 1] - at[p], last, r);
+            }
+            std::printf("T=%d: %s\n", T, ok ? "ok" : took ? "FAIL" : "NOT TAKEN  FAIL");
+            ++ran;
+            bad += !ok;
+            continue;
         }
         // 0: the default read, 1 and 2: the persistent read twice; each output is mixed | inject | R
         std::vector<float> out[3];

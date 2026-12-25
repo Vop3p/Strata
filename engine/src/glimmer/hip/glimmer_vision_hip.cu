@@ -9,6 +9,8 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <cstdlib>
+#include <cstdio>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -134,9 +136,9 @@ __global__ void __launch_bounds__(256) bf16_gemm_tiled(
     }
 }
 
-// One ViT encoder layer's bidirectional multi-head self-attention (single-pass online softmax):
-// 8-lane sub-group owns one (head, query), splitting head_dim <= 128 across 8 lanes x 16 elems.
-__global__ void __launch_bounds__(256) attn_heads_kernel(
+// 16-key LDS-tiled 1-pass online-softmax ViT bidirectional multi-head self-attention:
+// 32 queries per 256-thread block (8 lanes/query) share each 16-key K/V tile in LDS (16 KiB).
+__global__ void __launch_bounds__(256) attn_heads_tiled_online_kernel(
     const float* __restrict__ Q,
     const float* __restrict__ K,
     const float* __restrict__ V,
@@ -144,9 +146,13 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(
     int P, int H, int D, float scale) {
     constexpr int LQ = 8;
     constexpr int E = 16;
-    const int lane = static_cast<int>(threadIdx.x) & (LQ - 1);
-    const int t = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) / LQ) +
-                  (static_cast<int>(threadIdx.x) / LQ);
+    constexpr int BK = 16;
+    __shared__ float sK[BK][128];
+    __shared__ float sV[BK][128];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & (LQ - 1);
+    const int t = static_cast<int>(blockIdx.x) * (256 / LQ) + (tid / LQ);
     const bool active = (t < P);
     const int tt = active ? t : 0;
     const int d0 = static_cast<int>(blockIdx.y) * D;
@@ -160,46 +166,86 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(
         o[i] = 0.f;
     }
 
-    auto dot = [&](const float* row) {
-        float s = 0.f;
-#pragma unroll
-        for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) s = fmaf(q[i], row[lane + LQ * i], s);
-        }
-#pragma unroll
-        for (int off = LQ / 2; off > 0; off >>= 1) {
-            s += __shfl_xor(s, off, LQ);
-        }
-        return s * scale;
-    };
-
     float mx = -3.402823466e+38f;
     float sum = 0.f;
-    for (int s = 0; s < P; ++s) {
-        const float d = dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0);
-        const float mx_new = fmaxf(mx, d);
-        const float alpha = (mx > -1e30f) ? expf(mx - mx_new) : 0.f;
-        const float w = expf(d - mx_new);
-        sum = sum * alpha + w;
-        const float* row = V + static_cast<size_t>(s) * static_cast<size_t>(H) + d0;
+
+    for (int s0 = 0; s0 < P; s0 += BK) {
+        const int cur_k = min(BK, P - s0);
+        for (int idx = tid; idx < cur_k * D; idx += 256) {
+            const int j = idx / D;
+            const int dd = idx - j * D;
+            const size_t goff = static_cast<size_t>(s0 + j) * static_cast<size_t>(H) + d0 + dd;
+            sK[j][dd] = K[goff];
+            sV[j][dd] = V[goff];
+        }
+        __syncthreads();
+
+        for (int j = 0; j < cur_k; ++j) {
+            float dot_s = 0.f;
 #pragma unroll
-        for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) {
-                o[i] = fmaf(w, row[lane + LQ * i], o[i] * alpha);
+            for (int i = 0; i < E; ++i) {
+                const int dd = lane + LQ * i;
+                if (dd < D) dot_s = fmaf(q[i], sK[j][dd], dot_s);
+            }
+#pragma unroll
+            for (int off = LQ / 2; off > 0; off >>= 1) {
+                dot_s += __shfl_xor(dot_s, off, LQ);
+            }
+            const float score = dot_s * scale;
+            const float new_mx = fmaxf(mx, score);
+            const float rescale = (mx > -1e30f) ? expf(mx - new_mx) : 0.f;
+            const float p = expf(score - new_mx);
+            sum = sum * rescale + p;
+            mx = new_mx;
+#pragma unroll
+            for (int i = 0; i < E; ++i) {
+                const int dd = lane + LQ * i;
+                if (dd < D) o[i] = fmaf(p, sV[j][dd], o[i] * rescale);
             }
         }
-        mx = mx_new;
+        __syncthreads();
     }
 
-    const float inv = (sum > 0.f) ? (1.0f / sum) : 0.0f;
     if (active) {
+        const float inv = (sum > 0.f) ? (1.0f / sum) : 0.f;
         float* op = O + static_cast<size_t>(tt) * static_cast<size_t>(H) + d0;
 #pragma unroll
         for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) op[lane + LQ * i] = o[i] * inv;
+            const int dd = lane + LQ * i;
+            if (dd < D) op[dd] = o[i] * inv;
         }
     }
 }
+
+// STRATA_GLIMMER_VISION_CARD=N: pictures are encoded on card N, a layer's weights at a time, and everything is freed
+// after each picture.  Unset: card 0, weights kept there when they fit.
+int vision_card() {
+    static const int card = [] {
+        const char* e = std::getenv("STRATA_GLIMMER_VISION_CARD");
+        int n = 0;
+        if (e == nullptr || *e == '\0') return -1;
+        const int c = std::atoi(e);
+        if (hipGetDeviceCount(&n) != hipSuccess || c < 0 || c >= n) {
+            std::fprintf(stderr, "[glimmer] STRATA_GLIMMER_VISION_CARD=%s: no such card (%d visible), using card 0\n", e, n);
+            return -1;
+        }
+        std::fprintf(stderr, "[glimmer] STRATA_GLIMMER_VISION_CARD: pictures are encoded on card %d, its memory is freed after each\n", c);
+        return c;
+    }();
+    return card;
+}
+
+// Makes the vision card current and gives the caller's card back.
+struct VisionCardScope {
+    int prev = 0;
+    VisionCardScope() {
+        (void)hipGetDevice(&prev);
+        (void)hipSetDevice(std::max(0, vision_card()));
+    }
+    ~VisionCardScope() {
+        if (vision_card() >= 0) (void)hipSetDevice(prev);
+    }
+};
 
 size_t query_free_vram() {
     size_t free_b = 0, total_b = 0;
@@ -285,7 +331,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
                  int T, bool x_staged) {
     if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
     std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)hipSetDevice(0);
+    VisionCardScope card_scope;
 
     const uint16_t* d_w = nullptr;
     auto wit = g_wcache.find(cache_key);
@@ -296,7 +342,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
         const size_t wn = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
         const size_t wbytes = wn * sizeof(uint16_t);
         const size_t free_b = query_free_vram();
-        if (!g_used_streaming && free_b >= wbytes + kPersistReserveBytes) {
+        if (vision_card() < 0 && !g_used_streaming && free_b >= wbytes + kPersistReserveBytes) {
             uint16_t* d = nullptr;
             if (hipMalloc(&d, wbytes) == hipSuccess) {
                 if (hipMemcpy(d, w_bf16_host, wbytes, hipMemcpyHostToDevice) == hipSuccess) {
@@ -399,7 +445,7 @@ bool attention_heads(const float* q_host, const float* k_host,
         return false;
     }
     std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)hipSetDevice(0);
+    VisionCardScope card_scope;
 
     const size_t full_n = static_cast<size_t>(P) * static_cast<size_t>(H);
     const size_t full_bytes = 4u * full_n * sizeof(float);
@@ -442,7 +488,7 @@ bool attention_heads(const float* q_host, const float* k_host,
             return false;
         }
         const dim3 grid(static_cast<unsigned>((P + kPerBlock - 1) / kPerBlock), static_cast<unsigned>(n_head));
-        hipLaunchKernelGGL(attn_heads_kernel, grid, dim3(kThreads), 0, 0, g_qd, g_kd, g_vd, g_od, P, H, D, scale);
+        hipLaunchKernelGGL(attn_heads_tiled_online_kernel, grid, dim3(kThreads), 0, 0, g_qd, g_kd, g_vd, g_od, P, H, D, scale);
         if (hipGetLastError() != hipSuccess) return false;
         if (hipMemcpy(out_host, g_od, full_n * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
             (void)hipGetLastError();
@@ -481,7 +527,7 @@ bool attention_heads(const float* q_host, const float* k_host,
             return false;
         }
         const dim3 grid(static_cast<unsigned>((P + kPerBlock - 1) / kPerBlock), static_cast<unsigned>(hc));
-        hipLaunchKernelGGL(attn_heads_kernel, grid, dim3(kThreads), 0, 0, g_qd, g_kd, g_vd, g_od, P, cur_h, D, scale);
+        hipLaunchKernelGGL(attn_heads_tiled_online_kernel, grid, dim3(kThreads), 0, 0, g_qd, g_kd, g_vd, g_od, P, cur_h, D, scale);
         if (hipGetLastError() != hipSuccess) return false;
         if (hipMemcpy(ho.data(), g_od, cur_n * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
             (void)hipGetLastError();
@@ -498,7 +544,7 @@ bool attention_heads(const float* q_host, const float* k_host,
 
 void end_image_encode() {
     std::lock_guard<std::mutex> lock(g_vis_mu);
-    if (g_used_streaming) {
+    if (g_used_streaming || vision_card() >= 0) {
         free_scratch_locked();
         g_used_streaming = false;
     } else {

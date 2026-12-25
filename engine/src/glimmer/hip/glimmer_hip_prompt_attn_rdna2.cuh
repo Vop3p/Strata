@@ -21,6 +21,7 @@ namespace strata::glimmer::hip_pa {
 #define GLIMMER_PA_RDNA2 0
 #endif
 constexpr int G = 16, HD = 128, CH = 32;   // query heads per KV head, dims a head, cells per chunk = lanes
+constexpr int kMaxSplit = 256;             // runs of the cells in the split form
 constexpr int KST = HD + 8;                // staged K row stride in bytes: 34 dwords, so 32 lanes spread over the LDS banks
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 typedef uint32_t u16x __attribute__((ext_vector_type(16)));
@@ -82,7 +83,7 @@ __device__ __forceinline__ float first(float v) { return __builtin_bit_cast(floa
 //   FP16: qx [T][n_kv][64 dim pairs][16 heads], qs [T][n_kv]                 = scale_log2 x 2^(e - 14), max|q| < 2^e
 //   int8: qx [T][n_kv][32 dim quads][16 heads], qs [T][n_kv][4 groups][16]   = scale_log2 x max|q| / 127
 template <bool QI8>
-__global__ void __launch_bounds__(256) k_pa_q(const float* __restrict__ q, uint32_t* __restrict__ qx, float* __restrict__ qs, int n_kv, float scale_log2) {
+__global__ void __launch_bounds__(256) k_pa_q(const float* __restrict__ q, uint32_t* __restrict__ qx, float* __restrict__ qs, int n_kv, float scale_log2) {   // n_kv: the KV heads whose queries q holds
     const int t = threadIdx.x;
     const size_t cell = (size_t) blockIdx.x * n_kv + blockIdx.y;
     q += cell * G * HD;
@@ -119,17 +120,30 @@ __global__ void __launch_bounds__(256) k_pa_q(const float* __restrict__ q, uint3
     }
 }
 
-template <bool KV8, bool QI8>
+// PART: a few queries over many cells (decoding): the cells are cut into n_split runs, one wave each (blockIdx.z), which leave their sums in
+// part_o [T][kvn][n_split][16][128], the log2 maximum in part_m and the weights' sum in part_l [T][kvn][n_split][16] for k_pa_join
+template <bool KV8, bool QI8, bool PART = false>
 __global__ void __launch_bounds__(CH) k_pa_rdna2(const uint32_t* __restrict__ qx, const float* __restrict__ qs, const char* __restrict__ ck, const char* __restrict__ cv,
-                                                 float* __restrict__ out, const int* __restrict__ d_pos, int n_kv, int sw_win, int kv_cap) {
+                                                 float* __restrict__ out, const int* __restrict__ d_pos, int n_kv, int sw_win, int kv_cap,
+                                                 int kv0 = 0, int n_split = 1, float* __restrict__ part_m = nullptr, float* __restrict__ part_l = nullptr) {
 #if GLIMMER_PA_RDNA2
     static_assert(KV8 || !QI8);
     __shared__ __align__(16) char kst[CH * KST];        // the chunk's K (FP16: half of it), one row per cell
     __shared__ __align__(16) uint32_t ps[CH / 2][G];    // p of cells (2j, 2j + 1) per head, an FP16 pair
     __shared__ __align__(16) uint32_t vsc[4][CH / 2];   // V scales of cells (2j, 2j + 1) per 32 dims, an FP16 pair
-    const int row = blockIdx.x, kvh = blockIdx.y, lane = threadIdx.x;
-    const size_t cell = (size_t) row * n_kv + kvh;
-    const int end = *d_pos + row + 1, beg = sw_win > 0 && end > sw_win ? end - sw_win : 0;
+    const int row = blockIdx.x, kvh = blockIdx.y + kv0, lane = threadIdx.x;
+    const size_t cell = (size_t) row * gridDim.y + blockIdx.y;   // q, out and the parts hold the launched KV heads only
+    int end = *d_pos + row + 1, beg = sw_win > 0 && end > sw_win ? end - sw_win : 0;
+    const size_t part = PART ? (cell * n_split + blockIdx.z) * G : 0;
+    if constexpr (PART) {
+        const int run = ((end - beg + n_split - 1) / n_split + CH - 1) & ~(CH - 1);
+        beg = min(end, beg + (int) blockIdx.z * run);
+        end = min(end, beg + run);
+        if (beg >= end) {
+            if (lane < G) { part_m[part + lane] = -INFINITY; part_l[part + lane] = 0.0f; }
+            return;
+        }
+    }
     const int mask = kv_cap > 0 && (kv_cap & (kv_cap - 1)) == 0 ? kv_cap - 1 : 0;
     const int stride = KV8 ? n_kv * (HD + 8) : n_kv * HD * 2, head_off = kvh * (KV8 ? HD : HD * 2), scale_off = n_kv * HD + kvh * 8;
     const auto at = [&](int c, int c0) -> long long {   // byte offset of a cell's row; past the end: the chunk's first cell, weight 0
@@ -282,6 +296,16 @@ __global__ void __launch_bounds__(CH) k_pa_rdna2(const uint32_t* __restrict__ qx
         }
         wsync();
     }
+    if constexpr (PART) {
+        float4* o = reinterpret_cast<float4*>(out + part * HD) + lane;
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            o[h * CH] = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
+            const float l = wsum(lsum[h]);
+            if (lane == 0) { part_m[part + h] = mrun[h]; part_l[part + h] = l; }
+        }
+        return;
+    }
     float4* o = reinterpret_cast<float4*>(out + cell * G * HD) + lane;
 #pragma unroll
     for (int h = 0; h < G; ++h) {
@@ -291,6 +315,38 @@ __global__ void __launch_bounds__(CH) k_pa_rdna2(const uint32_t* __restrict__ qx
 #else
     __builtin_trap();
 #endif
+}
+
+// the runs of one (query, head) put together: block = (query, head), 256 threads = 128 dims x the even / odd runs
+__global__ void __launch_bounds__(256) k_pa_join(const float* __restrict__ part_o, const float* __restrict__ part_m, const float* __restrict__ part_l,
+                                                 float* __restrict__ out, int n_split) {
+    __shared__ float w[kMaxSplit], half[HD];
+    __shared__ float wm[8], wl[8];
+    const int h = blockIdx.y & 15, t = threadIdx.x;
+    const size_t cell = (size_t) blockIdx.x * (gridDim.y >> 4) + (blockIdx.y >> 4), base = cell * n_split;
+    float m = -INFINITY, l = 0.0f;
+    if (t < n_split) { m = part_m[(base + t) * G + h]; l = part_l[(base + t) * G + h]; }
+    const float mine = m;
+    m = wmax(m);
+    if ((t & 31) == 0) wm[t >> 5] = m;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, wm[i]);
+    const float a = mine > -INFINITY ? exp2f(mine - m) : 0.0f, d = wsum(a * l);
+    if (t < n_split) w[t] = a;
+    if ((t & 31) == 0) wl[t >> 5] = d;
+    __syncthreads();
+    float den = 0.0f, v = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) den += wl[i];
+    const int dim = t & (HD - 1);
+    for (int s = t >> 7; s < n_split; s += 2) {
+        const float ws = w[s];
+        if (ws != 0.0f) v = fmaf(part_o[((base + s) * G + h) * HD + dim], ws, v);
+    }
+    if (t >= HD) half[dim] = v;
+    __syncthreads();
+    if (t < HD) out[(cell * G + h) * HD + dim] = den > 0.0f ? (v + half[dim]) / den : 0.0f;
 }
 
 // bytes of scratch one launch of up to T queries needs (64-byte aligned; the scales follow the largest qx)
@@ -314,6 +370,22 @@ inline bool launch(int kv_fmt, bool qi8, const float* q, const void* ck, const v
     if (qi8) k_pa_rdna2<true, true><<<g, CH, 0, s>>>(qx, qs, k, v, out, d_pos, n_kv, sw_win, kv_cap);
     else if (kv_fmt == 1) k_pa_rdna2<true, false><<<g, CH, 0, s>>>(qx, qs, k, v, out, d_pos, n_kv, sw_win, kv_cap);
     else k_pa_rdna2<false, false><<<g, CH, 0, s>>>(qx, qs, k, v, out, d_pos, n_kv, sw_win, kv_cap);
+    return hipGetLastError() == hipSuccess;
+}
+// T queries (a decode step: 1 to 16) of the KV heads [kv0, kv0 + kvn), the cells in n_split runs; q and out [T][kvn x 16][128], part_* T x kvn x
+// n_split x 16 (x 128)
+inline int splits(int T, int sw_win) { return T == 1 ? (sw_win > 0 ? 64 : 256) : (sw_win > 0 ? 32 : 64); }
+inline bool launch_split(int kv_fmt, const float* q, const void* ck, const void* cv, float* out, const int* d_pos, int T, int n_kv, int sw_win, int kv_cap, float scale,
+                         void* scratch, float* part_o, float* part_m, float* part_l, int n_split, int kv0, int kvn, hipStream_t s) {
+    if (kv_fmt > 1 || kv_fmt < 0 || T < 1 || n_split < 1 || n_split > kMaxSplit || scratch == nullptr || part_o == nullptr) return false;
+    uint32_t* qx = static_cast<uint32_t*>(scratch);
+    float* qs = reinterpret_cast<float*>(static_cast<char*>(scratch) + (size_t) T * kvn * G * HD * 2);
+    const dim3 g((unsigned) T, (unsigned) kvn), gs((unsigned) T, (unsigned) kvn, (unsigned) n_split);
+    const char *k = static_cast<const char*>(ck), *v = static_cast<const char*>(cv);
+    k_pa_q<false><<<g, 256, 0, s>>>(q, qx, qs, kvn, scale * 1.4426950408889634f);
+    if (kv_fmt == 1) k_pa_rdna2<true, false, true><<<gs, CH, 0, s>>>(qx, qs, k, v, part_o, d_pos, n_kv, sw_win, kv_cap, kv0, n_split, part_m, part_l);
+    else k_pa_rdna2<false, false, true><<<gs, CH, 0, s>>>(qx, qs, k, v, part_o, d_pos, n_kv, sw_win, kv_cap, kv0, n_split, part_m, part_l);
+    k_pa_join<<<dim3((unsigned) T, (unsigned) (kvn * G)), 256, 0, s>>>(part_o, part_m, part_l, out, n_split);
     return hipGetLastError() == hipSuccess;
 }
 }  // namespace strata::glimmer::hip_pa

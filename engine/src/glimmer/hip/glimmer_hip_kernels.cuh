@@ -1191,14 +1191,14 @@ __global__ void __launch_bounds__(256, 2) k_gqa_attention_q8_split_s1(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale, int num_splits,
-    int split_stride = 0, int kv0 = 0) {
+    int split_stride = 0) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 16;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
     const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
     const float scale2 = scale * kLog2e;
     const int pos0 = *d_pos;
-    const int kvh  = blockIdx.x + kv0;   // kv0: the first KV head of a launch over a part of them
+    const int kvh  = blockIdx.x;
     const int row0 = blockIdx.y * kRowTile;
     const int sp   = blockIdx.z;
     const int tile_r = min(kRowTile, T - row0);
@@ -1395,10 +1395,9 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
     int n_gpu_splits, int split_stride,
     const float* __restrict__ ext_o,  // [T, n_head, head_dim] or nullptr (u_ext)
     const float* __restrict__ ext_m,  // [T, n_head] or nullptr (m_ext, natural log)
-    const float* __restrict__ ext_l,  // [T, n_head] or nullptr (l_ext)
-    int h0 = 0)                       // the first head of a launch over a part of them
+    const float* __restrict__ ext_l)  // [T, n_head] or nullptr (l_ext)
 {
-    const int h   = static_cast<int>(blockIdx.x) + h0;
+    const int h   = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
     const int d   = static_cast<int>(threadIdx.x);
     const int n_sp = min(n_gpu_splits, 64);
@@ -1493,14 +1492,14 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_fp16_split_s1(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale, int num_splits,
-    int split_stride = 0, int kv0 = 0) {
+    int split_stride = 0) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 32;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
     const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
     const float scale2 = scale * kLog2e;
     const int pos0 = *d_pos;
-    const int kvh  = blockIdx.x + kv0;   // kv0: the first KV head of a launch over a part of them
+    const int kvh  = blockIdx.x;
     const int row0 = blockIdx.y * kRowTile;
     const int sp   = blockIdx.z;
     const int tile_r = min(kRowTile, T - row0);

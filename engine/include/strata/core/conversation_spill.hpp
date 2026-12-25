@@ -68,6 +68,16 @@ inline uint64_t spill_default_budget(uint64_t free_bytes, uint64_t floor_bytes) 
     return b;
 }
 
+/// The smallest SSD tier worth opening: under it the tier stays off ("the disk is full").
+inline constexpr uint64_t kSpillMinCap = uint64_t(64) << 20;
+
+/// The SSD tier's cap at start from `free_bytes`: `--conversation-spill-mib` (`flag_mib` > 0) or the default, above the floor.
+inline uint64_t spill_start_cap(uint64_t free_bytes, int64_t flag_mib, uint64_t floor_bytes) {
+    if (flag_mib > 0)
+        return std::min<uint64_t>((uint64_t) flag_mib << 20, free_bytes > floor_bytes ? free_bytes - floor_bytes : 0);
+    return spill_default_budget(free_bytes, floor_bytes);
+}
+
 /// What the tier holds and has promised: `used` (written entries) + `reserved` (writes in flight) never pass `cap`.
 struct SpillBudget {
     uint64_t cap = 0, used = 0, reserved = 0;
@@ -303,7 +313,8 @@ public:
     /// that folder is deleted.  The folders of other fingerprints go.  Reads leave the entries in place; a per-process folder
     /// (persist null, or the stable one held by another engine) behaves as before.
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
-              const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr) {
+              const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr,
+              const std::function<uint64_t(uint64_t)>& size = {}) {   // `size`: the cap from the bytes the tier already holds (#10986)
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         budget_ = SpillBudget{cap, 0, 0};
@@ -313,7 +324,7 @@ public:
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
-            const size_t n = adopt_locked(*persist);
+            const size_t n = adopt_locked(*persist, ns_.dir(), false, size ? &size : nullptr);
             if (adopted) *adopted = n;
         }
         return ok;
@@ -627,7 +638,8 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (!(ns_.persistent() && entries_[i].live.ids == ids && entries_[i].live.imgs == imgs) &&   // (#11200: not extended)
+                superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
         return out;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
@@ -636,6 +648,25 @@ public:
         const size_t n = entries_.size();
         while (!entries_.empty()) drop_locked(entries_.size() - 1);
         return n;
+    }
+    /// The bytes the persistent folder of `persist` holds in complete entries; 0 when another engine holds it (#10986).
+    static uint64_t retained_bytes(const std::filesystem::path& root, const SessionFileIdentity& persist) {
+        namespace fs = std::filesystem;
+        const fs::path dir = root / spill_detail::persist_name(persist.model);
+        std::error_code ec;
+        if (fs::is_symlink(dir, ec) || !fs::is_directory(dir, ec)) return 0;
+        const spill_detail::LockHandle h = spill_detail::try_lock(dir / ".lock");
+        if (h == spill_detail::no_lock()) return 0;
+        uint64_t b = 0;
+        {
+            ConversationSpill probe;
+            std::lock_guard<std::mutex> lk(probe.mu_);
+            probe.adopt_locked(persist, dir, true);
+            b = probe.budget_.used;
+            probe.entries_.clear();
+        }
+        spill_detail::unlock(h);
+        return b;
     }
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -811,13 +842,17 @@ private:
     }
     /// Only canonical, complete groups in the locked fingerprint folder are indexed. A crash before publication
     /// leaves temporary or orphaned stage files. They cannot authorize a read, even beside a valid serial.
-    size_t adopt_locked(const SessionFileIdentity& id) {
+    // `probe`: only lists what `dir` holds (nothing removed or evicted).  `size`: the cap follows from the bytes held (#10986);
+    // under kSpillMinCap nothing is removed and the tier stays off.
+    size_t adopt_locked(const SessionFileIdentity& id, const std::filesystem::path& dir, bool probe = false,
+                        const std::function<uint64_t(uint64_t)>* size = nullptr) {
+        if (probe || size) budget_.cap = UINT64_MAX;
         namespace fs = std::filesystem;
         struct Found { Entry e; fs::file_time_type t; };
         std::vector<Found> found;
         std::error_code ec;
         std::vector<fs::path> all;
-        for (fs::directory_iterator it(ns_.dir(), ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
         if (ec) return 0;
         std::set<fs::path> listed;
         for (const auto& p : all) {
@@ -830,10 +865,10 @@ private:
                 if (digit > 9 || serial > (UINT64_MAX - digit) / 10) { serial = 0; break; }
                 serial = serial * 10 + digit;
             }
-            if (!serial || serial == UINT64_MAX || meta_path(ns_.file_for(serial)) != p) continue;
+            if (!serial || serial == UINT64_MAX || meta_path(dir / ns_.file_for(serial).filename()) != p) continue;
             Found f;
             f.e.serial = serial;
-            f.e.file = ns_.file_for(serial);
+            f.e.file = dir / ns_.file_for(serial).filename();
             std::string b;
             if (!session_index_read(p.string(), (size_t) std::min<uint64_t>(kMaxIndex, budget_.cap), b) ||
                 !decode_index(b, f.e, id, budget_.cap)) continue;
@@ -841,7 +876,7 @@ private:
             if (ec) continue;
             bool complete = true;
             for (size_t k = 0; k < f.e.parts(); ++k) {
-                const auto path = ns_.file_for(serial, k);
+                const auto path = dir / ns_.file_for(serial, k).filename();
                 if (!fs::is_regular_file(fs::symlink_status(path, ec)) || ec || fs::hard_link_count(path, ec) != 1 || ec ||
                     fs::file_size(path, ec) != (f.e.layout.empty() ? f.e.bytes : f.e.layout[k].bytes) || ec) {
                     complete = false;
@@ -850,15 +885,22 @@ private:
             }
             if (!complete) continue;
             listed.insert(p);
-            for (size_t k = 0; k < f.e.parts(); ++k) listed.insert(ns_.file_for(serial, k));
+            for (size_t k = 0; k < f.e.parts(); ++k) listed.insert(dir / ns_.file_for(serial, k).filename());
             found.push_back(std::move(f));
         }
-        for (const auto& p : all)
+        if (size) {
+            uint64_t held = 0;
+            for (const auto& f : found) held += f.e.charge();
+            budget_.cap = (*size)(held);
+            if (budget_.cap < kSpillMinCap) { budget_.cap = 0; return 0; }
+        }
+        if (!probe) for (const auto& p : all)
             if (p.filename() != ".lock" && !listed.count(p)) fs::remove(p, ec);
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
         for (auto& f : found) {
             f.e.used = ++tick_;
             if (f.e.serial >= next_serial_) next_serial_ = f.e.serial + 1;
+            if (f.e.charge() > budget_.cap) { if (!probe) remove_files(f.e); continue; }
             while (budget_.used > budget_.cap - f.e.charge()) drop_locked(lru_locked());
             budget_.used += f.e.charge();
             entries_.push_back(std::move(f.e));
@@ -1021,5 +1063,30 @@ private:
     bool busy_ = false, stop_ = false;
     std::thread th_;   // (last: it starts once the rest exists)
 };
+
+/// The SSD tier's start (generate.cpp and its test): the cap from `avail` free bytes (spill_start_cap), off under kSpillMinCap.
+/// A persistent tier counts its own retained files as free space (they are disk it already has): the minimum is checked
+/// with them read-only before anything is opened, and again on what open() adopted; under it nothing is removed and the
+/// tier stays off.  Another replica's folder is never counted.  Returns the cap (0: off, `why` says why).
+inline uint64_t spill_start(ConversationSpill& spill, const std::filesystem::path& root, uint64_t avail, int64_t flag_mib,
+                            uint64_t floor_bytes, const SessionFileIdentity* persist, std::string& why,
+                            size_t* cleaned = nullptr, size_t* adopted = nullptr) {
+    const uint64_t cap = spill_start_cap(avail, flag_mib, floor_bytes);
+    const uint64_t retained = persist ? ConversationSpill::retained_bytes(root, *persist) : 0;
+    if (spill_start_cap(avail + retained, flag_mib, floor_bytes) < kSpillMinCap) {
+        why = retained ? "the disk is full (also counting the " + std::to_string(retained >> 20) + " MiB the tier holds)"
+                       : "the disk is full";
+        return 0;
+    }
+    const std::function<uint64_t(uint64_t)> own = [&](uint64_t b) { return spill_start_cap(avail + b, flag_mib, floor_bytes); };
+    if (!spill.open(root, cap, why, cleaned, persist, adopted, persist ? own : std::function<uint64_t(uint64_t)>{})) return 0;
+    const uint64_t got = spill.budget().cap;
+    if (got < kSpillMinCap) {   // (a folder held by another engine, or files changed since the look: its files stay)
+        spill.close();
+        why = "the disk is full";
+        return 0;
+    }
+    return got;
+}
 
 }  // namespace strata::core

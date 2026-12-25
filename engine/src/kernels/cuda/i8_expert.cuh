@@ -742,12 +742,12 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
             d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
             s_ad[b * SM::SZ_D + tid] = __uint_as_float(ar[0]);
             if constexpr (T == 10) {   // Q2_K: two independent 16-value signed activation sums packed as int16x2 in one raw 32-bit word
-                int sum0 = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
+                int sum0 = STRATA_DP4A((int) ar[1], 0x01010101, 0);
 #pragma unroll
-                for (int k = 2; k < 5; ++k) sum0 = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum0);
-                int sum1 = ggml_cuda_dp4a((int) ar[5], 0x01010101, 0);
+                for (int k = 2; k < 5; ++k) sum0 = STRATA_DP4A((int) ar[k], 0x01010101, sum0);
+                int sum1 = STRATA_DP4A((int) ar[5], 0x01010101, 0);
 #pragma unroll
-                for (int k = 6; k < 9; ++k) sum1 = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum1);
+                for (int k = 6; k < 9; ++k) sum1 = STRATA_DP4A((int) ar[k], 0x01010101, sum1);
                 ((uint32_t*) s_as)[b * SM::SZ_D + tid] = i8_q2k_pack_sums(sum0, sum1);
             } else if constexpr (i8_min_type(T)) {   // d_x * the sum of the block's 32 codes (exact integer sum, then one float multiply)
                 int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);

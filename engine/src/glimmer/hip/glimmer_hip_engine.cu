@@ -3031,7 +3031,7 @@ struct GlimmerEngine::Impl {
             return;
         }
         if (w.pa_scratch != nullptr && T > 16 && T <= kMaxChunk && gqa16_std && (lkv == KvMode::Fp16 || lkv == KvMode::Q8_0) &&
-            hip_pa::launch(static_cast<int>(lfmt), false, w.q, ck_ptr, cv_ptr, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+            hip_pa::launch(static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                            sw_win, kv_cap, attn_scale, w.pa_scratch, w.stream)) {
             return;
         }

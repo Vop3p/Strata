@@ -4,9 +4,7 @@
 // (WhatIsMyOldUserName): one wave32 per (query, KV head), lane = key cell for q.k and lane = 4 dims for p.v, an online softmax over chunks of
 // 32 cells, q read with scalar loads as the uniform operand of the dot products.
 //   KV8 = false: K/V are FP16.  KV8 = true: int8 codes with an FP16 scale per 32 dims (k_qk_norm_rope_kv8's cells).
-//   QI8 = false: q rounded to FP16 (per query and KV head times a power of two), v_dot2_f32_f16.
-//   QI8 = true (KV8 only): q as int8 per (head, 32 dims), v_dot4_i32_i8 on the stored K codes.
-// p and code x scale of V each take one FP16 rounding; all sums are FP32.
+// q is rounded to FP16 (per query and KV head times a power of two), v_dot2_f32_f16; p and code x scale of V each take one FP16 rounding; all sums are FP32.
 #include "glimmer_hip_compat.hpp"
 
 #include <cstdint>
@@ -25,7 +23,6 @@ constexpr int kMaxSplit = 256;             // runs of the cells in the split for
 constexpr int KST = HD + 8;                // staged K row stride in bytes: 34 dwords, so 32 lanes spread over the LDS banks
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 typedef uint32_t u16x __attribute__((ext_vector_type(16)));
-typedef float f16x __attribute__((ext_vector_type(16)));
 
 __device__ __forceinline__ h2 as_h2(uint32_t x) { return __builtin_bit_cast(h2, x); }
 __device__ __forceinline__ uint32_t perm(uint32_t hi, uint32_t lo, uint32_t sel) {
@@ -42,13 +39,6 @@ __device__ __forceinline__ h2 codes(uint32_t hi, uint32_t lo, uint32_t sel) {
 __device__ __forceinline__ float dot2(uint32_t a, h2 b, float c) {
 #if GLIMMER_PA_RDNA2
     return __builtin_amdgcn_fdot2(as_h2(a), b, c, false);
-#else
-    __builtin_trap(); return c;
-#endif
-}
-__device__ __forceinline__ int dot4(uint32_t a, uint32_t b, int c) {
-#if GLIMMER_PA_RDNA2
-    return __builtin_amdgcn_sdot4((int) a, (int) b, c, false);
 #else
     __builtin_trap(); return c;
 #endif
@@ -79,55 +69,41 @@ __device__ __forceinline__ float wsum(float v) {
 }
 __device__ __forceinline__ float first(float v) { return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, v))); }
 
-// q [T][n_kv * 16][128] f32 -> qx, the 16 heads of a KV head side by side so that one 16-dword scalar load feeds all of them:
-//   FP16: qx [T][n_kv][64 dim pairs][16 heads], qs [T][n_kv]                 = scale_log2 x 2^(e - 14), max|q| < 2^e
-//   int8: qx [T][n_kv][32 dim quads][16 heads], qs [T][n_kv][4 groups][16]   = scale_log2 x max|q| / 127
-template <bool QI8>
+// q [T][n_kv * 16][128] f32 -> qx [T][n_kv][64 dim pairs][16 heads] FP16: the 16 heads of a KV head side by side, so that one 16-dword scalar load feeds all of
+// them; qs [T][n_kv] = scale_log2 x 2^(e - 14), max|q| < 2^e
 __global__ void __launch_bounds__(256) k_pa_q(const float* __restrict__ q, uint32_t* __restrict__ qx, float* __restrict__ qs, int n_kv, float scale_log2) {   // n_kv: the KV heads whose queries q holds
     const int t = threadIdx.x;
     const size_t cell = (size_t) blockIdx.x * n_kv + blockIdx.y;
     q += cell * G * HD;
     float v[G * HD / 256];
-    if constexpr (QI8) {
+    __shared__ float sm[8];
+    float m = 0.0f;
 #pragma unroll
-        for (int i = 0; i < G * HD / 256; ++i) {   // a wave's 32 values are one (head, group)
-            const int at = t + 256 * i, h = at / HD, d = at % HD, g = d / 32;
-            v[i] = q[at];
-            const float m = wmax(fabsf(v[i])), inv = m > 0.0f ? 127.0f / m : 0.0f;
-            reinterpret_cast<int8_t*>(qx + cell * (HD / 4) * G)[(d >> 2) * G * 4 + h * 4 + (d & 3)] = (int8_t) __float2int_rn(v[i] * inv);
-            if ((t & 31) == 0) qs[(cell * 4 + g) * G + h] = m * (1.0f / 127.0f) * scale_log2;
-        }
-    } else {
-        __shared__ float sm[8];
-        float m = 0.0f;
+    for (int i = 0; i < G * HD / 256; ++i) { v[i] = q[t + 256 * i]; m = fmaxf(m, fabsf(v[i])); }
+    m = wmax(m);
+    if ((t & 31) == 0) sm[t >> 5] = m;
+    __syncthreads();
 #pragma unroll
-        for (int i = 0; i < G * HD / 256; ++i) { v[i] = q[t + 256 * i]; m = fmaxf(m, fabsf(v[i])); }
-        m = wmax(m);
-        if ((t & 31) == 0) sm[t >> 5] = m;
-        __syncthreads();
+    for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
+    int e = 0;
+    if (m > 0.0f) frexpf(m, &e);
+    const float up = ldexpf(1.0f, 14 - e);
+    _Float16* o = reinterpret_cast<_Float16*>(qx + cell * (HD / 2) * G);
 #pragma unroll
-        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
-        int e = 0;
-        if (m > 0.0f) frexpf(m, &e);
-        const float up = ldexpf(1.0f, 14 - e);
-        _Float16* o = reinterpret_cast<_Float16*>(qx + cell * (HD / 2) * G);
-#pragma unroll
-        for (int i = 0; i < G * HD / 256; ++i) {
-            const int at = t + 256 * i, h = at / HD, d = at % HD;
-            o[(d >> 1) * G * 2 + h * 2 + (d & 1)] = (_Float16) (v[i] * up);
-        }
-        if (t == 0) qs[cell] = ldexpf(scale_log2, e - 14);
+    for (int i = 0; i < G * HD / 256; ++i) {
+        const int at = t + 256 * i, h = at / HD, d = at % HD;
+        o[(d >> 1) * G * 2 + h * 2 + (d & 1)] = (_Float16) (v[i] * up);
     }
+    if (t == 0) qs[cell] = ldexpf(scale_log2, e - 14);
 }
 
 // PART: a few queries over many cells (decoding): the cells are cut into n_split runs, one wave each (blockIdx.z), which leave their sums in
 // part_o [T][kvn][n_split][16][128], the log2 maximum in part_m and the weights' sum in part_l [T][kvn][n_split][16] for k_pa_join
-template <bool KV8, bool QI8, bool PART = false>
+template <bool KV8, bool PART = false>
 __global__ void __launch_bounds__(CH) k_pa_rdna2(const uint32_t* __restrict__ qx, const float* __restrict__ qs, const char* __restrict__ ck, const char* __restrict__ cv,
                                                  float* __restrict__ out, const int* __restrict__ d_pos, int n_kv, int sw_win, int kv_cap,
                                                  int kv0 = 0, int n_split = 1, float* __restrict__ part_m = nullptr, float* __restrict__ part_l = nullptr) {
 #if GLIMMER_PA_RDNA2
-    static_assert(KV8 || !QI8);
     __shared__ __align__(16) char kst[CH * KST];        // the chunk's K (FP16: half of it), one row per cell
     __shared__ __align__(16) uint32_t ps[CH / 2][G];    // p of cells (2j, 2j + 1) per head, an FP16 pair
     __shared__ __align__(16) uint32_t vsc[4][CH / 2];   // V scales of cells (2j, 2j + 1) per 32 dims, an FP16 pair
@@ -150,9 +126,8 @@ __global__ void __launch_bounds__(CH) k_pa_rdna2(const uint32_t* __restrict__ qx
         c = c < end ? c : c0;
         return (long long) (kv_cap <= 0 ? c : mask > 0 ? c & mask : (int) ((unsigned) c % (unsigned) kv_cap)) * stride;
     };
-    const u16x* qr = reinterpret_cast<const u16x*>(qx + cell * (QI8 ? HD / 4 : HD / 2) * G);
-    const f16x* qg = reinterpret_cast<const f16x*>(qs + (QI8 ? cell * 4 * G : 0));
-    const float qdown = QI8 ? 1.0f : qs[cell];
+    const u16x* qr = reinterpret_cast<const u16x*>(qx + cell * (HD / 2) * G);
+    const float qdown = qs[cell];
     float acc[G][4], lsum[G], mrun[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) {
@@ -197,46 +172,30 @@ __global__ void __launch_bounds__(CH) k_pa_rdna2(const uint32_t* __restrict__ qx
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const float ks = KV8 ? (float) __builtin_bit_cast(_Float16, (uint16_t) ((g < 2 ? ksr.x : ksr.y) >> (16 * (g & 1)))) : 1.0f;
-            if constexpr (QI8) {
-                int ip[G];
+            float part[G];
 #pragma unroll
-                for (int h = 0; h < G; ++h) ip[h] = 0;
+            for (int h = 0; h < G; ++h) part[h] = KV8 ? 0.0f : sc[h];
+            if (!KV8 && g == 2) { wsync(); stage_k(1); wsync(); }
 #pragma unroll 1
-                for (int s = 0; s < 4; ++s) {
+            for (int s = 0; s < 4; ++s) {
+                h2 k[4];
+                if constexpr (KV8) {
                     const uint2 kw = *reinterpret_cast<const uint2*>(kr + g * 32 + s * 8);
-                    const u16x q0 = qr[g * 8 + s * 2], q1 = qr[g * 8 + s * 2 + 1];
-#pragma unroll
-                    for (int h = 0; h < G; ++h) ip[h] = dot4(q1[h], kw.y, dot4(q0[h], kw.x, ip[h]));
-                }
-                const f16x qh = qg[g];
-#pragma unroll
-                for (int h = 0; h < G; ++h) sc[h] = fmaf((float) ip[h] * ks, qh[h], sc[h]);
-            } else {
-                float part[G];
-#pragma unroll
-                for (int h = 0; h < G; ++h) part[h] = KV8 ? 0.0f : sc[h];
-                if (!KV8 && g == 2) { wsync(); stage_k(1); wsync(); }
-#pragma unroll 1
-                for (int s = 0; s < 4; ++s) {
-                    h2 k[4];
-                    if constexpr (KV8) {
-                        const uint2 kw = *reinterpret_cast<const uint2*>(kr + g * 32 + s * 8);
-                        k[0] = codes(kw.x, kw.x, 0x0c010c00u); k[1] = codes(kw.x, kw.x, 0x0c030c02u);
-                        k[2] = codes(kw.y, kw.y, 0x0c010c00u); k[3] = codes(kw.y, kw.y, 0x0c030c02u);
-                    } else {
-                        const uint2 a = *reinterpret_cast<const uint2*>(kr + (g & 1) * 64 + s * 16), b = *reinterpret_cast<const uint2*>(kr + (g & 1) * 64 + s * 16 + 8);
-                        k[0] = as_h2(a.x); k[1] = as_h2(a.y); k[2] = as_h2(b.x); k[3] = as_h2(b.y);
-                    }
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const u16x qv = qr[g * 16 + s * 4 + j];
-#pragma unroll
-                        for (int h = 0; h < G; ++h) part[h] = dot2(qv[h], k[j], part[h]);
-                    }
+                    k[0] = codes(kw.x, kw.x, 0x0c010c00u); k[1] = codes(kw.x, kw.x, 0x0c030c02u);
+                    k[2] = codes(kw.y, kw.y, 0x0c010c00u); k[3] = codes(kw.y, kw.y, 0x0c030c02u);
+                } else {
+                    const uint2 a = *reinterpret_cast<const uint2*>(kr + (g & 1) * 64 + s * 16), b = *reinterpret_cast<const uint2*>(kr + (g & 1) * 64 + s * 16 + 8);
+                    k[0] = as_h2(a.x); k[1] = as_h2(a.y); k[2] = as_h2(b.x); k[3] = as_h2(b.y);
                 }
 #pragma unroll
-                for (int h = 0; h < G; ++h) sc[h] = KV8 ? fmaf(part[h], ks, sc[h]) : part[h];
+                for (int j = 0; j < 4; ++j) {
+                    const u16x qv = qr[g * 16 + s * 4 + j];
+#pragma unroll
+                    for (int h = 0; h < G; ++h) part[h] = dot2(qv[h], k[j], part[h]);
+                }
             }
+#pragma unroll
+            for (int h = 0; h < G; ++h) sc[h] = KV8 ? fmaf(part[h], ks, sc[h]) : part[h];
         }
         // ---- online softmax per head, log2 domain
         float alpha[G];
@@ -350,26 +309,24 @@ __global__ void __launch_bounds__(256) k_pa_join(const float* __restrict__ part_
 }
 
 // bytes of scratch one launch of up to T queries needs (64-byte aligned; the scales follow the largest qx)
-inline size_t scratch_bytes(int T, int n_kv) { return (size_t) T * n_kv * G * (HD * 2 + 4 * sizeof(float)); }
+inline size_t scratch_bytes(int T, int n_kv) { return (size_t) T * n_kv * (G * HD * 2 + 64); }
 inline bool device_ok() {   // the current device is gfx103x
     int d = 0;
     hipDeviceProp_t p{};
     return hipGetDevice(&d) == hipSuccess && hipGetDeviceProperties(&p, d) == hipSuccess && std::strncmp(p.gcnArchName, "gfx103", 6) == 0;
 }
 // kv_fmt: 0 FP16, 1 int8 (KvCacheFmt).  False when it does not apply (the caller keeps its path).
-inline bool launch(int kv_fmt, bool qi8, const float* q, const void* ck, const void* cv, float* out, const int* d_pos, int T, int n_head, int n_kv, int head_dim, int sw_win,
+inline bool launch(int kv_fmt, const float* q, const void* ck, const void* cv, float* out, const int* d_pos, int T, int n_head, int n_kv, int head_dim, int sw_win,
                    int kv_cap, float scale, void* scratch, hipStream_t s) {
     if (kv_fmt > 1 || kv_fmt < 0 || head_dim != HD || n_kv <= 0 || n_head != n_kv * G || T < 1 || scratch == nullptr) return false;
-    qi8 = qi8 && kv_fmt == 1;
     uint32_t* qx = static_cast<uint32_t*>(scratch);
     float* qs = reinterpret_cast<float*>(static_cast<char*>(scratch) + (size_t) T * n_kv * G * HD * 2);
     const float sl = scale * 1.4426950408889634f;
     const dim3 g((unsigned) T, (unsigned) n_kv);
     const char *k = static_cast<const char*>(ck), *v = static_cast<const char*>(cv);
-    if (qi8) k_pa_q<true><<<g, 256, 0, s>>>(q, qx, qs, n_kv, sl); else k_pa_q<false><<<g, 256, 0, s>>>(q, qx, qs, n_kv, sl);
-    if (qi8) k_pa_rdna2<true, true><<<g, CH, 0, s>>>(qx, qs, k, v, out, d_pos, n_kv, sw_win, kv_cap);
-    else if (kv_fmt == 1) k_pa_rdna2<true, false><<<g, CH, 0, s>>>(qx, qs, k, v, out, d_pos, n_kv, sw_win, kv_cap);
-    else k_pa_rdna2<false, false><<<g, CH, 0, s>>>(qx, qs, k, v, out, d_pos, n_kv, sw_win, kv_cap);
+    k_pa_q<<<g, 256, 0, s>>>(q, qx, qs, n_kv, sl);
+    if (kv_fmt == 1) k_pa_rdna2<true><<<g, CH, 0, s>>>(qx, qs, k, v, out, d_pos, n_kv, sw_win, kv_cap);
+    else k_pa_rdna2<false><<<g, CH, 0, s>>>(qx, qs, k, v, out, d_pos, n_kv, sw_win, kv_cap);
     return hipGetLastError() == hipSuccess;
 }
 // T queries (a decode step: 1 to 16) of the KV heads [kv0, kv0 + kvn), the cells in n_split runs; q and out [T][kvn x 16][128], part_* T x kvn x
@@ -382,9 +339,9 @@ inline bool launch_split(int kv_fmt, const float* q, const void* ck, const void*
     float* qs = reinterpret_cast<float*>(static_cast<char*>(scratch) + (size_t) T * kvn * G * HD * 2);
     const dim3 g((unsigned) T, (unsigned) kvn), gs((unsigned) T, (unsigned) kvn, (unsigned) n_split);
     const char *k = static_cast<const char*>(ck), *v = static_cast<const char*>(cv);
-    k_pa_q<false><<<g, 256, 0, s>>>(q, qx, qs, kvn, scale * 1.4426950408889634f);
-    if (kv_fmt == 1) k_pa_rdna2<true, false, true><<<gs, CH, 0, s>>>(qx, qs, k, v, part_o, d_pos, n_kv, sw_win, kv_cap, kv0, n_split, part_m, part_l);
-    else k_pa_rdna2<false, false, true><<<gs, CH, 0, s>>>(qx, qs, k, v, part_o, d_pos, n_kv, sw_win, kv_cap, kv0, n_split, part_m, part_l);
+    k_pa_q<<<g, 256, 0, s>>>(q, qx, qs, kvn, scale * 1.4426950408889634f);
+    if (kv_fmt == 1) k_pa_rdna2<true, true><<<gs, CH, 0, s>>>(qx, qs, k, v, part_o, d_pos, n_kv, sw_win, kv_cap, kv0, n_split, part_m, part_l);
+    else k_pa_rdna2<false, true><<<gs, CH, 0, s>>>(qx, qs, k, v, part_o, d_pos, n_kv, sw_win, kv_cap, kv0, n_split, part_m, part_l);
     k_pa_join<<<dim3((unsigned) T, (unsigned) (kvn * G)), 256, 0, s>>>(part_o, part_m, part_l, out, n_split);
     return hipGetLastError() == hipSuccess;
 }

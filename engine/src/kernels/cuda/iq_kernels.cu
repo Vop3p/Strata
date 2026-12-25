@@ -8980,6 +8980,55 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     check("native_expert_i8/down");
 }
 
+// [n_out][n_in] rows of `type` that native_i8_dense_down multiplies: a format of the down form, whole blocks a row, whole 128-row tiles
+bool native_i8_dense_supported(int type, int64_t n_in, int64_t n_out) noexcept {
+    return (type == 8 || i8_d_type(type)) && n_in > 0 && n_out > 0 && n_in % 128 == 0 && n_in % i8_block_vals(type) == 0 && n_out % 128 == 0;
+}
+
+// STRATA_MTP_PREFILL_WIDE (core/mtp.cpp): the DOWN form of the int8 tile kernels alone, as a dense product.  One group of `n_rows` entries; the
+// weights are plain GGUF rows [n_out][n_in] of `d_type` behind grp_ptr[0]; `x_img` is native_expert_i8_quantize's image of the [n_rows][n_in] activations;
+// out[ent_dst[r]] (row stride n_out) is written, not added.  grp_start = {0, n_rows}, n_groups = {1}, tile_off = 2 ints of device scratch.  tm: 2..4 or 8.
+void native_i8_dense_down(int d_type, int64_t n_in, int64_t n_out, int tm, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                          const int32_t* ent_dst, int64_t n_rows, const void* x_img, int32_t* tile_off, float* out, void* stream) {
+    if (!native_i8_dense_supported(d_type, n_in, n_out) || n_rows <= 0) {
+        std::fprintf(stderr, "native_i8_dense_down: type %d at %lld x %lld is not covered\n", d_type, (long long) n_in, (long long) n_out);
+        std::exit(1);
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    NativeExpertLayout L;
+    L.gu_type = d_type; L.d_type = d_type; L.n_embd = n_out; L.n_ff = n_in; L.down_off = 0; L.up_off = 0;
+    L.d_row = (size_t) (n_in / i8_block_vals(d_type)) * (size_t) i8_block_bytes(d_type); L.gu_row = L.d_row;
+    L.bytes = L.d_row * (size_t) n_out;
+    tm = tm >= 8 ? 8 : tm <= 2 ? 2 : tm == 3 ? 3 : 4;
+    if (tm == 8 && (d_type == 10 || d_type == 11)) tm = 4;   // (Q2_K / Q3_K have no tile 8)
+    const int bm = tm == 8 ? 128 : 16 * tm;
+    i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
+    I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_dst, ent_dst, (const block_q8_1*) x_img, (block_q8_1*) x_img, out, L,
+             n_rows / bm + 1, 0, i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), false};
+    // E1319: every format the down form decodes, so a dense model's prompt can multiply its GGUF rows as they are
+    switch (d_type) {
+        case 6: i8_launch<6, false>(tm, a, s); break;
+        case 7: i8_launch<7, false>(tm, a, s); break;
+#ifdef STRATA_Q4_OPT
+        case 10: i8_launch<10, false>(tm, a, s); break;
+        case 11: i8_launch<11, false>(tm, a, s); break;
+#endif
+        case 12: i8_launch<12, false>(tm, a, s); break;
+        case 13: i8_launch<13, false>(tm, a, s); break;
+        case 14: i8_launch<14, false>(tm, a, s); break;
+        case 16: i8_launch<16, false>(tm, a, s); break;
+        case 17: i8_launch<17, false>(tm, a, s); break;
+        case 18: i8_launch<18, false>(tm, a, s); break;
+        case 20: i8_launch<20, false>(tm, a, s); break;
+        case 21: i8_launch<21, false>(tm, a, s); break;
+        case 22: i8_launch<22, false>(tm, a, s); break;
+        case 23: i8_launch<23, false>(tm, a, s); break;
+        case 42: i8_launch<42, false>(tm, a, s); break;
+        default: i8_launch<8, false>(tm, a, s); break;
+    }
+    check("native_i8_dense_down");
+}
+
 void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }
 int native_expert_expdec() { return expdec_mode(); }
 void native_expert_set_expdec_params(const NativeExpertExpdecParams& p) {

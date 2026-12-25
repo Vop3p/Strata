@@ -7640,9 +7640,24 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: STRATA_HC_I8ONLY=1: %s; unset it\n", why);
             return 1;
         }
+        // E1315: the int8 read's start-up check, before the BF16 rows are left out: a card that does not pass it loads them as
+        // without the switch (more VRAM for weights, fewer expert slots) instead of ending the engine at Verifier::init
         hc_i8 = true;
-        strata::core::WeightTable::hc_q8_names(g.n_layers, hc_i8_names);
-        skip.insert(hc_i8_names.begin(), hc_i8_names.end());
+        std::vector<int> i8_devs{primary_device};
+        if (multi_gpu) i8_devs.insert(i8_devs.end(), split_devs.begin(), split_devs.end());
+        for (const int d : i8_devs) {
+            const strata::core::OnDevice on(d);
+            strata::kernels::fused_gr_persist_init();
+            if (strata::kernels::fused_gr_persist_q8_on()) continue;
+            hc_i8 = false;
+            std::fprintf(stderr, "strata generate: STRATA_HC_I8ONLY=1 is off here: the int8 persistent read did not pass its check on "
+                                 "CUDA%d (see the line above); the BF16 hyper-connection weights are loaded on every card\n", d);
+            break;
+        }
+        if (hc_i8) {
+            strata::core::WeightTable::hc_q8_names(g.n_layers, hc_i8_names);
+            skip.insert(hc_i8_names.begin(), hc_i8_names.end());
+        }
     }
     // the int8 copies of one card's layers [lb, le), on the current device, from the pack's BF16 (read on the host)
     auto make_hc_i8 = [&](strata::core::WeightTable& t, int64_t lb, int64_t le, int dev) -> bool {

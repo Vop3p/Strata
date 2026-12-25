@@ -12474,7 +12474,8 @@ struct DevState {
     unsigned* bar = nullptr;
     int max_t = 0;      // 0: off on this card
     bool tried = false;
-    bool q8_ok = false; // E693: the int8 kernel passed the start-up check on this card
+    bool q8_ok = false; // E693: the int8 kernel passed the start-up check on this card (at least for one token)
+    int q8_max_t = 0;   // E946: the most tokens the int8 kernel passed the check with, from 1 on; wider reads go in slices
 };
 DevState g_dev[64];
 // E693 STRATA_HC_PERSIST_Q8: one read's int8 copies, keyed by its bf16 w_down (the verifier's weights on this card)
@@ -12685,7 +12686,7 @@ void fused_gr_persist_init() {
     cudaMemcpy(dwu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dwi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
     double worst = 0.0, worst_q8 = 0.0;
-    int bad_t = 0, timeouts = 0;
+    int bad_t = 0, timeouts = 0, q8_fail = 0;   // q8_fail: what check() said at the first int8 token count that did not pass
     // 0: the read agrees with the default read; 1: a barrier timed out (not resident); 2: wrong or a device error
     auto check = [&](int T, bool q8) -> int {
         FusedGrArgs a[kFusedGrMaxT];
@@ -12745,7 +12746,11 @@ void fused_gr_persist_init() {
     if (ok && max_t > 0 && hcp::q8_env()) {
         size_t qb = 0;
         q8_ok = hcp::q8_make(dev, dwd, dwu, dwi, qb);
-        for (int T = 1; T <= max_t && q8_ok; ++T) q8_ok = check(T, true) == 0;
+        // E946: a card with fewer WGPs may hold every block of the narrow int8 instances and not of the widest one (Flash-Next: 80
+        // blocks of 8 waves are up to 3 a WGP under 40 WGPs, i.e. <= 168 VGPRs, and T = 8 takes 176).  Keep what passed.
+        for (int T = 1; T <= max_t && q8_ok && q8_fail == 0; ++T)
+            if ((q8_fail = check(T, true)) == 0) st.q8_max_t = T;
+        q8_ok = q8_ok && st.q8_max_t > 0;
         hcp::q8_drop(dev, dwd);
         cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
         cudaDeviceSynchronize();
@@ -12767,6 +12772,16 @@ void fused_gr_persist_init() {
     }
     st.max_t = max_t;
     st.q8_ok = q8_ok;
+    if (hcp::q8_env() && st.q8_max_t < max_t) {
+        char next[96];
+        if (q8_ok) std::snprintf(next, sizeof next, "reads of more tokens run in slices of at most %d", st.q8_max_t);
+        else std::snprintf(next, sizeof next, "the int8 read stays off");
+        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST_Q8=%d: the int8 read %s at %d tokens; %s\n", dev, hcp::q8_mode(),
+                     q8_fail == 1 ? "timed out in the check (its blocks are not resident at once: too many VGPRs for this card's WGPs)"
+                     : q8_fail == 2 ? "differed from the default read by more than 2e-2, or gave a non-finite value or a device error,"
+                                    : "could not make its int8 copies",
+                     st.q8_max_t + 1, next);
+    }
     if (hcp::q8_env())
         std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST_Q8=%d: %s (int8 weights%s, max relative difference %.3g "
                              "against the bf16 default read)\n", dev, hcp::q8_mode(),
@@ -12785,7 +12800,8 @@ bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     const hcp::DevState& st = hcp::g_dev[dev];
-    if (n_tok > st.max_t) return false;
+    // STRATA_HC_I8ONLY has no BF16 for the default read: there a read of any width goes in slices the int8 kernel holds
+    if (n_tok > st.max_t && (a[0].q8_key == nullptr || !st.q8_ok)) return false;
     if (a[0].q8_down != nullptr || a[0].q8_up != nullptr) return false;    // STRATA_HC_Q8: the default read
     if (a[0].s_down != nullptr || a[0].s_up != nullptr) return false;      // #5560 STRATA_HC_REQ8: int8 rows + scales, the default read (it knows them)
     // [claude] E760 STRATA_HCP_Q81=1: the read writes every token's q8_1 image itself (UPC == 32), all tokens or none;
@@ -12803,11 +12819,14 @@ bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
             std::abort();
         }
         q8 = &it->second;
-    } else if (st.q8_ok) {
+    } else if (st.q8_ok && n_tok <= st.q8_max_t) {   // (wider: the BF16 persistent read)
         auto it = hcp::g_q8[dev].find(a[0].w_down);
         if (it != hcp::g_q8[dev].end() && it->second.wu == a[0].w_up && it->second.wi == a[0].w_inject) q8 = &it->second;
     }
-    hcp::launch(a, n_tok, st, (cudaStream_t) stream, hcp::kTicksRun, q8);
+    // each token has its own inputs and outputs and only the weights are shared, so slices give the same rows
+    const int step = q8 != nullptr ? st.q8_max_t : n_tok;
+    for (int off = 0; off < n_tok; off += step)
+        hcp::launch(a + off, std::min(step, n_tok - off), st, (cudaStream_t) stream, hcp::kTicksRun, q8);
     return true;
 }
 uint64_t fused_gr_persist_q8_hash(const void* key) {

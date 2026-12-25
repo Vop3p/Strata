@@ -1,4 +1,5 @@
 // src/kernels/dense_i8_bench.cpp - E1319: a dense model's prompt product on its GGUF rows as they are (native_i8_dense_down).
+// DENSE_BENCH_TM = the tile (2: 32 columns, 3: 48, 4: 64, 8: 128, the default); each time is four products back to back, over four.
 //   dense_i8_bench DIR [T...]     DIR/index.txt: "name type K N rows_ref"; DIR/name.raw = the [N] GGUF rows of K weights, DIR/name.ref =
 //                                 rows_ref dequantized rows (float), evenly spaced over N
 // Per tensor and T: the time of the activation quantization and of the product (median of 7, four copies of the weights in turn so that a
@@ -52,6 +53,9 @@ int main(int argc, char** argv) {
     std::ifstream idx(dir + "/index.txt");
     std::string line;
     int bad = 0;
+    const char* te = std::getenv("DENSE_BENCH_TM");
+    const int tile = te ? std::atoi(te) : 8;
+    std::printf("tile %d\n", tile);
     while (std::getline(idx, line)) {
         std::istringstream is(line);
         std::string name;
@@ -91,12 +95,12 @@ int main(int argc, char** argv) {
                 k::native_expert_i8_quantize(dx, T, K, img, nullptr);
                 ck(cudaDeviceSynchronize(), "quantize");
                 const auto t1 = std::chrono::steady_clock::now();
-                k::native_i8_dense_down(type, K, N, 8, gp + r % NC, gs, ng, ed, T, img, to, y, nullptr);
+                for (int c = 0; c < NC; ++c) k::native_i8_dense_down(type, K, N, tile, gp + c, gs, ng, ed, T, img, to, y, nullptr);
                 ck(cudaDeviceSynchronize(), "product");
                 const auto t2 = std::chrono::steady_clock::now();
                 if (r == 0) continue;
                 tq.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
-                tm.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count());
+                tm.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count() / NC);
             }
             std::sort(tq.begin(), tq.end()); std::sort(tm.begin(), tm.end());
             std::vector<float> hy((size_t) T * N);

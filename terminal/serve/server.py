@@ -1673,7 +1673,8 @@ class StrataEngine:
         """[claude] E731/E733: a VRAM resize waits for the control lines as a counted waiter (a solo decode moves to a slot
         at its next token) and as the shortest one in wait_lens (a long prompt read gives way at its next piece, #656
         BYIELD).  The entry is ordered by nothing (new False) and read by no co-read (no prompt).  -> the token for exit."""
-        entry = [0, time.monotonic(), False, None, None]
+        # the fields of _take_control's entries; parked True: the resize needs the control lines, not a slot, so a read gives way with all slots busy too
+        entry = [0, time.monotonic(), False, None, None, True]
         with self.slot_cv:
             self.waiting += 1
             self.vram_waiters = getattr(self, "vram_waiters", 0) + 1

@@ -464,6 +464,28 @@ class OnDemandByDefault(unittest.TestCase):
         self.assertEqual(apply_vision_defaults(c)["args"], self.BASE["args"])   # already asked for: untouched
 
 
+class VramWaitEntry(unittest.TestCase):
+    """A VRAM resize in the wait list (vram_wait_enter) must read like any other waiter: with one field short, a request whose long
+    prompt was being read when the picture reader gave its VRAM back got a 400 "not enough values to unpack"."""
+
+    def engine(self, busy):
+        import threading
+        from serve import server as S
+        e = S.StrataEngine.__new__(S.StrataEngine)
+        e.slot_cv, e.slot_busy, e.wait_lens, e.waiting = threading.Condition(), list(busy), [], 0
+        return e
+
+    def test_a_long_read_gives_way_to_a_resize(self):
+        for busy in ([False, False], [True, False], [True, True]):
+            e = self.engine(busy)
+            self.assertFalse(e._shorter_waiting(20000))
+            token = e.vram_wait_enter()
+            self.assertTrue(e._shorter_waiting(20000), busy)
+            e.vram_wait_exit(token)
+            self.assertFalse(e._shorter_waiting(20000))
+            self.assertEqual((e.waiting, e.wait_lens), (0, []))
+
+
 if __name__ == "__main__":
     unittest.main()
 

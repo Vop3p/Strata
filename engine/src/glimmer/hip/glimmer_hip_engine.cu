@@ -434,6 +434,7 @@ struct DeviceWorkspace {
     __half* x_f16 = nullptr;
     bool q8_1_valid = false;
     ActBufFormat x_f16_fmt = ActBufFormat::Invalid;
+    std::unordered_map<const void*, int> i8_steps;   // the target's matrices (n_in <= n_ff, what i8_img holds); the draft's stay on their own path
     uint32_t* i8_img = nullptr;   // STRATA_GLIMMER_I8_PREFILL=2: a step's activations as the tile kernels read them
     // int8 prefill (glimmer_i8_prefill_on): the one-group launch arrays, written once per matrix / width and then only read
     unsigned long long* i8_ptrs = nullptr;                    // [kI8Ptrs] one weight address per matrix
@@ -1332,7 +1333,8 @@ struct GlimmerEngine::Impl {
         } else if (const char* e = std::getenv("GLIMMER_PREFILL_CHUNK"); e && *e) {
             kMaxChunk = std::clamp(std::atoi(e), 64, 8192);
         } else {
-            const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16) ? 256 : 64;
+            const char* two = std::getenv("STRATA_GLIMMER_DP");   // two cards share a prompt in chunks: small ones cost more passes than they save
+            const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16) ? 256 : (two && std::atoi(two) != 0 && parallel_slots == 1) ? 1024 : 64;
             kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 4096);
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
@@ -1570,7 +1572,8 @@ struct GlimmerEngine::Impl {
         const int max_write_t = std::max(kMaxChunk, kMaxDraft);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
         const bool ample_swa_headroom = (opts.prefill_chunk == 0 && !has_cpu_ffn && kMaxChunk >= 512 && target_sw_win >= 256);
-        const int swa_slack = (ample_swa_headroom && parallel_slots == 1) ? std::max(max_write_t, 2048) : max_write_t;
+        const int swa_slack = std::max((ample_swa_headroom && parallel_slots == 1) ? std::max(max_write_t, 2048) : max_write_t,
+                                       dp ? 2 * kMaxChunk : 0);   // STRATA_GLIMMER_DP: the other card still reads the chunk before
         compute_compact_ring_caps(max_ctx, target_sw_win, swa_slack,
                                   target_swa_alloc_cap, target_swa_ring_cap);
         if (model.df_cfg.enabled) {
@@ -2477,6 +2480,7 @@ struct GlimmerEngine::Impl {
     // a decode step on the Q8_1 activations the step has made: 4 <= T <= 16
     void project_i8_verify(DeviceWorkspace& w, const GpuMatrix& mat, float* y_f32, int T) {
         const int slot = i8_slot_of(w, mat, T), blocks = T * mat.n_in / 32;
+        if (T > kMaxDraft || mat.n_in > std::max(model.cfg.n_ff, model.cfg.n_embd)) throw std::runtime_error("int8 step: the activations do not fit");
         hip_tp::k_q81_to_i8<<<(blocks * 9 + 255) / 256, 256, 0, w.stream>>>(static_cast<const uint32_t*>(static_cast<const void*>(w.q8_1)), w.i8_img, blocks);
         strata::kernels::native_i8_dense_down(mat.qtype, mat.n_in, mat.n_out, 2, w.i8_ptrs + slot, w.i8_grp + 2 * static_cast<size_t>(T), w.i8_one, w.i8_ent,
                                               T, w.i8_img, w.i8_one + 1, y_f32, w.stream);
@@ -2489,8 +2493,11 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             const auto add = [&](const GpuMatrix& m) {
                 if (m.d_ptr == nullptr || !glimmer_i8_prefill_covers(m.qtype, m.n_in, m.n_out)) return;
-                (void)i8_slot_of(w, m, 16);
-                if (tp && glimmer_i8_prefill_covers(m.qtype, m.n_in, m.n_out / 2)) (void)i8_slot_of(w, tp_half(m, d), 16);
+                w.i8_steps[m.d_ptr] = i8_slot_of(w, m, 16);
+                if (tp && glimmer_i8_prefill_covers(m.qtype, m.n_in, m.n_out / 2)) {
+                    const GpuMatrix h = tp_half(m, d);
+                    w.i8_steps[h.d_ptr] = i8_slot_of(w, h, 16);
+                }
             };
             const GlimmerModelData& m = d == 0 || !dp ? model : *dp_model;
             for (const auto& l : m.layers)
@@ -2586,7 +2593,7 @@ struct GlimmerEngine::Impl {
             }
 #ifdef STRATA_GLIMMER_I8_KERNELS
             if (T <= 16 && !is_batched_decode && !w.has_wmma && mat.nvfp4_scale == 1.0f && glimmer_i8_verify_on() && w.i8_img != nullptr &&
-                w.i8_slot.count(mat.d_ptr) != 0 && glimmer_i8_prefill_covers(qt, K, N)) {
+                w.i8_steps.count(mat.d_ptr) != 0 && glimmer_i8_prefill_covers(qt, K, N)) {
                 project_i8_verify(w, mat, y_f32, T);
                 return;
             }

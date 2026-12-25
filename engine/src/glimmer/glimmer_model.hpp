@@ -149,6 +149,7 @@ struct GlimmerLoadOptions {
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
     bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
+    int only_device = -1;           // >= 0: every layer on this device (the prompt helper's copy, STRATA_GLIMMER_DP)
 };
 
 struct CudaError : std::runtime_error {
@@ -780,14 +781,14 @@ public:
             std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
                          split_layer, cfg.n_layers, bw0, bw1);
         }
-        const int tail_dev = (num_gpus == 1) ? 0 : 1;
+        const int tail_dev = opts.only_device >= 0 ? opts.only_device : (num_gpus == 1) ? 0 : 1;
 
         layers.resize(static_cast<size_t>(cfg.n_layers));
         const int q_dim = cfg.n_head * cfg.head_dim;
         const int kv_dim = cfg.n_kv * cfg.head_dim;
         const size_t max_pack_elems = static_cast<size_t>(cfg.n_ff) * static_cast<size_t>(cfg.n_embd);
         for (int l = 0; l < cfg.n_layers; ++l) {
-            const int dev = (l < split_layer) ? 0 : 1;
+            const int dev = opts.only_device >= 0 ? opts.only_device : (l < split_layer) ? 0 : 1;
             auto& lw = layers[l];
             lw.device = dev;
             const std::string p = "blk." + std::to_string(l) + ".";

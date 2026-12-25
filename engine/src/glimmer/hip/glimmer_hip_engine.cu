@@ -26,6 +26,9 @@
 #include "../glimmer_suffix.hpp"
 #include "../glimmer_vision.hpp"
 #include "../nc_image_ids.hpp"
+#ifdef STRATA_GLIMMER_I8_KERNELS
+#include "strata/kernels/iq_kernels.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -37,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -352,8 +356,28 @@ __global__ void __launch_bounds__(256) k_fp8_amax_reduce(
     }
 }
 
-enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt };
+enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt, I8Img };
 enum class LogitMode { None, LastRaw, AllRaw, LastGreedyArgmax, AllGreedyArgmax };
+
+// STRATA_GLIMMER_I8_PREFILL=1 (off by default, cards without WMMA): a prompt pass wider than 16 tokens multiplies the GGUF rows as they are
+// with the int8 dot-product tile kernels (native_i8_dense_down) instead of unpacking them to FP16.  Those formats then stay as in the file:
+// repack_iq_weights_on_gpu() leaves them, and decode reads them with the kernels of their own format.
+inline bool glimmer_i8_prefill_on() noexcept {
+#ifdef STRATA_GLIMMER_I8_KERNELS
+    static const bool on = [] { const char* e = std::getenv("STRATA_GLIMMER_I8_PREFILL"); return e && std::atoi(e) != 0; }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline bool glimmer_i8_prefill_covers(int qtype, int n_in, int n_out) noexcept {
+#ifdef STRATA_GLIMMER_I8_KERNELS
+    return glimmer_i8_prefill_on() && strata::kernels::native_i8_dense_supported(qtype, n_in, n_out);
+#else
+    (void)qtype; (void)n_in; (void)n_out;
+    return false;
+#endif
+}
 
 struct DeviceWorkspace {
     static constexpr size_t kTileDeqPanelBytes = 16ull * 1024ull * 1024ull; // baseline 16 MiB x 2 = 32 MiB
@@ -402,6 +426,14 @@ struct DeviceWorkspace {
     __half* x_f16 = nullptr;
     bool q8_1_valid = false;
     ActBufFormat x_f16_fmt = ActBufFormat::Invalid;
+    // int8 prefill (glimmer_i8_prefill_on): the one-group launch arrays, written once per matrix / width and then only read
+    unsigned long long* i8_ptrs = nullptr;                    // [kI8Ptrs] one weight address per matrix
+    int32_t* i8_grp = nullptr;                                // [2 * (kI8MaxT + 1)] {0, T} per width
+    int32_t* i8_ent = nullptr;                                // [kI8MaxT] 0, 1, 2, ...
+    int32_t* i8_one = nullptr;                                // {1}, then the 2 ints of tile scratch
+    std::unordered_map<const void*, int> i8_slot;
+    static constexpr int kI8Ptrs = 2048;
+    static constexpr int kI8MaxT = 8192;
     bool nvfp4_act_has_dyn_scale = false;
 
     // Hybrid CPU+GPU FFN overlapped execution resources (allocated only if any layer on this device is split)
@@ -1882,6 +1914,7 @@ struct GlimmerEngine::Impl {
             if (!m.d_ptr || !m.owns_mem || m.n_in <= 0 || m.n_out <= 0 || (m.n_in & 255) != 0) return;
             const int dst_qt = glimmer_repack_target_qtype(m.qtype);
             if (dst_qt == 0) return;
+            if (!ws[m.device].has_wmma && glimmer_i8_prefill_covers(m.qtype, m.n_in, m.n_out)) return;   // read as in the file
             const size_t rb = glimmer_repack_row_bytes(dst_qt, m.n_in);
             if (rb == 0) return;
             const size_t nb = rb * static_cast<size_t>(m.n_out);
@@ -2134,6 +2167,41 @@ struct GlimmerEngine::Impl {
         }
     }
 
+#ifdef STRATA_GLIMMER_I8_KERNELS
+    void project_i8_prefill(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32, int T) {
+        if (!w.i8_ptrs) {
+            w.i8_ptrs = w.alloc<unsigned long long>(DeviceWorkspace::kI8Ptrs);
+            w.i8_grp = w.alloc<int32_t>(2u * (DeviceWorkspace::kI8MaxT + 1u));
+            w.i8_ent = w.alloc<int32_t>(DeviceWorkspace::kI8MaxT);
+            w.i8_one = w.alloc<int32_t>(4u);
+            std::vector<int32_t> g(2u * (DeviceWorkspace::kI8MaxT + 1u)), e(DeviceWorkspace::kI8MaxT);
+            for (int t = 0; t <= DeviceWorkspace::kI8MaxT; ++t) g[2u * static_cast<size_t>(t) + 1u] = t;
+            for (int t = 0; t < DeviceWorkspace::kI8MaxT; ++t) e[static_cast<size_t>(t)] = t;
+            const int32_t one[4] = {1, 0, 0, 0};
+            GLIMMER_CUDA_CHECK(cudaMemcpy(w.i8_grp, g.data(), g.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(w.i8_ent, e.data(), e.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(w.i8_one, one, sizeof(one), cudaMemcpyHostToDevice));
+            std::fprintf(stderr, "strata-glimmer: STRATA_GLIMMER_I8_PREFILL: card %d reads prompts with int8 products on the GGUF rows "
+                                 "(first: type %d, %d x %d, %d tokens)\n", w.dev, mat.qtype, mat.n_in, mat.n_out, T);
+        }
+        auto it = w.i8_slot.find(mat.d_ptr);
+        if (it == w.i8_slot.end()) {
+            const int slot = static_cast<int>(w.i8_slot.size());
+            if (slot >= DeviceWorkspace::kI8Ptrs) throw std::runtime_error("int8 prefill: too many matrices");
+            const unsigned long long a = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mat.d_ptr));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(w.i8_ptrs + slot, &a, sizeof(a), cudaMemcpyHostToDevice));
+            it = w.i8_slot.emplace(mat.d_ptr, slot).first;
+        }
+        if (w.x_f16_fmt != ActBufFormat::I8Img) {   // (36 bytes per 32 values: fits the shared activation scratch)
+            strata::kernels::native_expert_i8_quantize(x_f32, T, mat.n_in, w.q8_1, w.stream);
+            w.x_f16_fmt = ActBufFormat::I8Img;
+            w.q8_1_valid = false;
+        }
+        strata::kernels::native_i8_dense_down(mat.qtype, mat.n_in, mat.n_out, 8, w.i8_ptrs + it->second, w.i8_grp + 2 * static_cast<size_t>(T),
+                                              w.i8_one, w.i8_ent, T, w.q8_1, w.i8_one + 1, y_f32, w.stream);
+    }
+#endif
+
     void project_inner(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
                        int T, bool reuse_q8_1 = false, bool is_batched_decode = false) {
         if (!reuse_q8_1) {
@@ -2252,6 +2320,19 @@ struct GlimmerEngine::Impl {
             }
             return;
         }
+
+#ifdef STRATA_GLIMMER_I8_KERNELS
+        // 4b-i8. STRATA_GLIMMER_I8_PREFILL: int8 dot products on the GGUF rows, nothing unpacked.
+        if (nvfp4_s == 1.0f && T <= DeviceWorkspace::kI8MaxT && glimmer_i8_prefill_covers(qt, K, N)) {
+            project_i8_prefill(w, mat, x_f32, y_f32, T);
+            return;
+        }
+        if (glimmer_i8_prefill_on()) {
+            static std::map<int, int> seen;   // (one thread drives the engine)
+            if (seen[qt]++ == 0)
+                std::fprintf(stderr, "strata-glimmer: STRATA_GLIMMER_I8_PREFILL: type %d (%d x %d) stays on the FP16 path\n", qt, K, N);
+        }
+#endif
 
         // 4b. RDNA2 (gfx103x) FP16 tiled prefill (zero rocBLAS!).
         if (w.x_f16_fmt != ActBufFormat::Fp16) {

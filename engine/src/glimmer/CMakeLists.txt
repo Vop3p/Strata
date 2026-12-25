@@ -435,6 +435,8 @@ endif()
 if(UNIX AND NOT APPLE)
   list(APPEND _glimmer_libs ${CMAKE_DL_LIBS})
 endif()
+# STRATA_GLIMMER_I8_PREFILL (E1320): the int8 tile kernels come from an engine build's libstrata_kernels.a
+set(STRATA_GLIMMER_KERNELS_LIB "" CACHE FILEPATH "libstrata_kernels.a of an engine build (HIP): compiles the int8 prefill in")
 
 add_executable(strata-glimmer
   glimmer_main.cpp
@@ -484,6 +486,10 @@ endif()
 # MSVC opt-in stays OFF by default so baseline TUs are never tainted with AVX2.
 if(STRATA_GLIMMER_AVX2 AND MSVC)
   set_source_files_properties(glimmer_vision.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+endif()
+if(STRATA_ENABLE_HIP AND STRATA_GLIMMER_KERNELS_LIB)
+  target_compile_definitions(strata-glimmer PRIVATE STRATA_GLIMMER_I8_KERNELS=1)
+  target_link_libraries(strata-glimmer PRIVATE ${STRATA_GLIMMER_KERNELS_LIB})
 endif()
 target_link_libraries(strata-glimmer PRIVATE ${_glimmer_libs})
 if(WIN32)

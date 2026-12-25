@@ -12,6 +12,7 @@
 #include "glimmer_hip_compat.hpp"
 #include "glimmer_hip_flash_attn.cuh"
 #include "glimmer_hip_kernels.cuh"
+#include "glimmer_hip_prompt_attn_rdna2.cuh"
 #include "glimmer_hip_quant.cuh"
 #include "glimmer_hip_wmma.cuh"
 #include "nc_elastic_hip.hpp"
@@ -498,6 +499,7 @@ struct DeviceWorkspace {
     size_t kv_part_o_floats = 0;
     float* kv_part_m = nullptr;
     float* kv_part_l = nullptr;
+    void* pa_scratch = nullptr;          // STRATA_GLIMMER_PA_RDNA2: q of one chunk, rounded
 
     // Draft KV ring buffers
     std::vector<__half*> df_cache_k;
@@ -1713,6 +1715,13 @@ struct GlimmerEngine::Impl {
                 w.kv_part_m = w.alloc<float>(n_ml);
                 w.kv_part_l = w.alloc<float>(n_ml);
             }
+            // STRATA_GLIMMER_PA_RDNA2=1 (off by default, gfx103x, FP16 or int8 K/V): prompt chunks run the one-wave dot2 attention
+            if (const char* e = std::getenv("STRATA_GLIMMER_PA_RDNA2"); e && std::atoi(e) != 0 && hip_pa::device_ok() &&
+                cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                w.pa_scratch = w.alloc<char>(hip_pa::scratch_bytes(kMaxChunk, cfg.n_kv));
+                std::fprintf(stderr, "strata-glimmer: STRATA_GLIMMER_PA_RDNA2: card %d reads prompts with the RDNA2 dot2 attention "
+                             "(global K/V %s, window K/V %s)\n", d, kv_mode_name(global_kv_mode), kv_mode_name(swa_kv_mode));
+            }
 
             // Logits, argmax, topk16, and DFlash-2 scratch
             const bool is_tail  = (d == model.num_gpus - 1);
@@ -2904,6 +2913,12 @@ struct GlimmerEngine::Impl {
                 static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                 sw_win, kv_cap, attn_scale, w.stream)) {
+            return;
+        }
+
+        if (w.pa_scratch != nullptr && T > 16 && T <= kMaxChunk && gqa16_std && (lkv == KvMode::Fp16 || lkv == KvMode::Q8_0) &&
+            hip_pa::launch(static_cast<int>(lfmt), false, w.q, ck_ptr, cv_ptr, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                           sw_win, kv_cap, attn_scale, w.pa_scratch, w.stream)) {
             return;
         }
 

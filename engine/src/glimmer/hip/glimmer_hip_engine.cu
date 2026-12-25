@@ -14,6 +14,7 @@
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_prompt_attn_rdna2.cuh"
 #include "glimmer_hip_quant.cuh"
+#include "glimmer_hip_tp.cuh"
 #include "glimmer_hip_wmma.cuh"
 #include "nc_elastic_hip.hpp"
 
@@ -717,6 +718,16 @@ struct GlimmerEngine::Impl {
     int dp_tap_T = 0, dp_tap_pos = 0;                         // card 1's draft taps still to be read by card 0
     int n_ws() const noexcept { return dp ? 2 : model.num_gpus; }
 
+    // STRATA_GLIMMER_TP=1 (off by default, with STRATA_GLIMMER_DP): a one-token step without draft taps runs on both cards.  Every matrix but
+    // K/V is computed by output rows, half on each card (the bytes of a row do not depend on the split), the query heads likewise; the
+    // parts are put together four times a layer.  Both cards compute all of K and V and write their whole caches.
+    bool tp = false;
+    int tp_card = -1;                                         // >= 0: run_solo_attention computes this KV head's queries only
+    PinnedBuf<hip_tp::Shared> tp_host;
+    hip_tp::Shared* tp_dev[2] = {nullptr, nullptr};
+    uint32_t tp_seq = 0;
+    CudaEventGuard tp_logits_ready;
+
     // the length of the next chunk of `left` prompt tokens, and its card: two chunks of the same length when at most two are left
     int prompt_chunk(int left, int cap, int& card) const noexcept {
         card = 0;
@@ -804,6 +815,22 @@ struct GlimmerEngine::Impl {
         dp_end();
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
         dp_have[0] = pos;
+    }
+    // both cards get every row before `pos`: card 0 first, then card 1 from card 0
+    void tp_sync_rows(int pos) {
+        dp_flush(pos);
+        if (dp_have[1] >= pos) return;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+        dp_card = 1;
+        dp_pass = true;
+        dp_range(1, pos);
+        for (int l = 0; l < model.cfg.n_layers; ++l) dp_pull(l);
+        dp_end();
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[1].stream));
+        dp_have[1] = pos;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
     }
     void dp_solo_write(int pos0, int T) {   // a pass of card 0 alone
         if (!dp) return;
@@ -1727,6 +1754,7 @@ struct GlimmerEngine::Impl {
             const bool is_tail  = (d == model.num_gpus - 1);
             const bool is_draft = (model.df_cfg.enabled && d == model.draft_device);
             const int max_arg_rows = std::max(kMaxSoloVerify, max_logit_rows);
+            if (dp && d == 1) w.logits = w.alloc<float>(static_cast<size_t>(cfg.vocab_size));   // STRATA_GLIMMER_TP: its half of a row
             if (is_tail || is_draft) {
                 w.logits = w.alloc<float>(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size));
                 const size_t topk_elems = std::max<size_t>(
@@ -2015,6 +2043,24 @@ struct GlimmerEngine::Impl {
         // 10b. Priority-ordered lossless VRAM-headroom IQ* -> fast zero-LUT block repacking (< 0.2s on GPU, 0 quality loss).
         target_gguf_path = opts.target_gguf;
         repack_iq_weights_on_gpu();
+        if (const char* e = std::getenv("STRATA_GLIMMER_TP"); e && std::atoi(e) != 0) {
+            const char* why = tp_refuses();
+            if (why == nullptr && !tp_match_repack()) why = "card 1 has no room for the repacked matrices of card 0";
+            if (why == nullptr) {
+                tp_host.alloc(1, cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent);
+                std::memset(static_cast<void*>(tp_host.get()), 0, sizeof(hip_tp::Shared));
+                for (int d = 0; d < 2; ++d) {
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                    GLIMMER_CUDA_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&tp_dev[d]), tp_host.get(), 0));
+                }
+                tp_logits_ready.create(1, cudaEventDisableTiming);
+                tp = true;
+                std::fprintf(stderr, "strata-glimmer: STRATA_GLIMMER_TP: one-token steps run on both cards, half the output rows and query heads each\n");
+            } else {
+                std::fprintf(stderr, "strata-glimmer: STRATA_GLIMMER_TP is off: %s\n", why);
+            }
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        }
 
         // 11. Populate EngineRuntimeInfo diagnostic summary.
         rt_info.arch_class = glimmer_arch_name(plan.arch);
@@ -2082,6 +2128,32 @@ struct GlimmerEngine::Impl {
             case 21: return 20; // IQ3_S
             default: return 0;
         }
+    }
+
+    // STRATA_GLIMMER_TP: card 1's matrices in the form card 0 has them in (a row's sum depends on the kernel of its form)
+    bool tp_match_repack() {
+        GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+        const auto match = [&](const GpuMatrix& a, GpuMatrix& b) {
+            if (a.qtype == b.qtype) return true;
+            if (glimmer_repack_target_qtype(b.qtype) != a.qtype) return false;
+            void* p = nullptr;
+            if (cudaMalloc(&p, a.bytes) != cudaSuccess || p == nullptr) { (void)cudaGetLastError(); return false; }
+            if (!glimmer_repack_iq_gpu(b.qtype, b.d_ptr, a.qtype, p, b.n_in, b.n_out, ws[1].stream)) { (void)cudaGetLastError(); cudaFree(p); return false; }
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[1].stream));
+            void* old = b.d_ptr;
+            dp_model->replace_gpu_alloc(1, old, p, b.bytes, a.bytes);
+            b.d_ptr = p;
+            b.qtype = a.qtype;
+            b.bytes = a.bytes;
+            return true;
+        };
+        bool ok = match(model.output_weight, dp_model->output_weight);
+        for (size_t l = 0; l < model.layers.size(); ++l) {
+            auto &a = model.layers[l], &b = dp_model->layers[l];
+            ok = ok && match(a.wq, b.wq) && match(a.wgate, b.wgate) && match(a.wo, b.wo) && match(a.wffn_gate, b.wffn_gate) &&
+                 match(a.wffn_up, b.wffn_up) && match(a.wffn_down, b.wffn_down);
+        }
+        return ok;
     }
 
     void repack_iq_weights_on_gpu() {
@@ -2905,7 +2977,8 @@ struct GlimmerEngine::Impl {
         const int splits = (T == 1)
                                ? ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t1, 8) : kv_splits_t1)
                                : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 8) : kv_splits_t16);
-        const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
+        const int kv0 = tp_card >= 0 ? tp_card : 0, kvn = tp_card >= 0 ? 1 : cfg.n_kv;   // STRATA_GLIMMER_TP: this card's KV head
+        const dim3 g1(static_cast<unsigned>(kvn), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
 
         // 2a. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA FlashAttention-2 (Prefill T > 16, 13.6 KiB LDS).
         if (T > 16 && gqa16_std && w.has_wmma &&
@@ -2932,15 +3005,15 @@ struct GlimmerEngine::Impl {
                     if (use_fast_exp2) {
                         kernels::k_gqa_attention_q8_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits, 0, kv0);
                     } else {
                         kernels::k_gqa_attention_q8_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits, 0, kv0);
                     }
-                    kernels::launch_gqa_split_reduce(
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
+                    kernels::k_gqa_split_reduce<<<dim3(static_cast<unsigned>(kvn * (cfg.n_head / cfg.n_kv)), static_cast<unsigned>(T)), 128, 0, w.stream>>>(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out, cfg.n_head, cfg.head_dim, splits, splits,
+                        nullptr, nullptr, nullptr, kv0 * (cfg.n_head / cfg.n_kv));
                 } else {
                     kernels::k_gqa_attention_q8_w<<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 256, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
@@ -3060,15 +3133,15 @@ struct GlimmerEngine::Impl {
                     if (use_fast_exp2) {
                         kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits, 0, kv0);
                     } else {
                         kernels::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits, 0, kv0);
                     }
-                    kernels::launch_gqa_split_reduce(
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
+                    kernels::k_gqa_split_reduce<<<dim3(static_cast<unsigned>(kvn * (cfg.n_head / cfg.n_kv)), static_cast<unsigned>(T)), 128, 0, w.stream>>>(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out, cfg.n_head, cfg.head_dim, splits, splits,
+                        nullptr, nullptr, nullptr, kv0 * (cfg.n_head / cfg.n_kv));
                 } else {
                     kernels::k_gqa_attention_fp16_w<<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 256, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
@@ -3445,8 +3518,164 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
     }
 
+    // why STRATA_GLIMMER_TP cannot run, or null
+    const char* tp_refuses() const {
+        const auto& cfg = model.cfg;
+        const auto ok = [&](const GpuMatrix& m) {
+            return m.d_ptr != nullptr && !is_float_qtype(m.qtype) && m.nvfp4_scale == 1.0f && !m.nvfp4_prepacked && !m.packed && m.n_out % 64 == 0 &&
+                   m.n_in % 32 == 0 && m.bytes % static_cast<size_t>(m.n_out) == 0;
+        };
+        if (!dp) return "it needs STRATA_GLIMMER_DP";
+        if (use_bitplane_head) return "the bit-plane output head";
+        if (cfg.vocab_size % 64 != 0) return "the vocabulary's size";
+        if (cfg.n_head != 32 || cfg.n_kv != 2 || cfg.head_dim != 128 || !use_kv_split || ws[0].kv_part_o == nullptr) return "another attention shape";
+        for (const KvMode m : {swa_kv_mode, global_kv_mode}) if (m != KvMode::Fp16 && m != KvMode::Q8_0) return "it needs FP16 or q8_0 K/V";
+        for (const GlimmerModelData* m : {static_cast<const GlimmerModelData*>(&model), static_cast<const GlimmerModelData*>(dp_model.get())}) {
+            if (!ok(m->output_weight)) return "the output matrix's format";
+            for (const auto& l : m->layers) {
+                if (l.wkv.d_ptr == nullptr || l.wkv.n_out != 2 * cfg.n_kv * cfg.head_dim) return "K and V are not stacked";
+                for (const GpuMatrix* x : {&l.wq, &l.wkv, &l.wgate, &l.wo, &l.wffn_gate, &l.wffn_up, &l.wffn_down}) if (!ok(*x)) return "a matrix format";
+            }
+        }
+        return nullptr;
+    }
+    static GpuMatrix tp_half(const GpuMatrix& m, int card) {   // the card's half of the output rows
+        GpuMatrix h = m;
+        h.n_out = m.n_out / 2;
+        h.bytes = m.bytes / 2;
+        h.d_ptr = static_cast<char*>(m.d_ptr) + static_cast<size_t>(card) * h.bytes;
+        h.owns_mem = false;
+        return h;
+    }
+    void tp_exchange(const void* const src[2], void* const dst[2], const size_t n_out[2]) {   // bytes card c sends; it receives the other's
+        ++tp_seq;
+        for (int c = 0; c < 2; ++c) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(c));
+            hip_tp::k_tp_exchange<<<1, 256, 0, ws[c].stream>>>(static_cast<const uint4*>(src[c]), static_cast<uint4*>(dst[c]), tp_dev[c], c,
+                                                               static_cast<int>(n_out[c] / 16), static_cast<int>(n_out[1 - c] / 16), tp_seq);
+        }
+    }
+    void tp_join(void* a, void* b, size_t half) {   // buffer a on card 0 and b on card 1: each holds its half of `half` bytes, both get the whole
+        const void* src[2] = {a, static_cast<char*>(b) + half};
+        void* dst[2] = {static_cast<char*>(a) + half, b};
+        const size_t n[2] = {half, half};
+        tp_exchange(src, dst, n);
+    }
+    // one token on both cards; the logits / argmax end on card 0 as after forward_target
+    void forward_target_tp(int32_t token, int pos0, LogitMode logit_mode) {
+        const auto& cfg = model.cfg;
+        const int H = cfg.n_embd, q_dim = cfg.n_head * cfg.head_dim, ff = cfg.n_ff, V = cfg.vocab_size;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+        const GlimmerModelData* wm[2] = {&model, dp_model.get()};
+        const auto q8 = [](DeviceWorkspace& w) { w.q8_1_valid = true; w.x_f16_fmt = ActBufFormat::Invalid; };
+        const auto each = [&](auto&& f) { for (int c = 0; c < 2; ++c) { GLIMMER_CUDA_CHECK(cudaSetDevice(c)); f(c, ws[c]); } };
+        tp_sync_rows(pos0);
+
+        // the embedding row as in the one-card step (card 0 gathers it when it can), whole on both cards
+        if (can_gpu_embed()) {
+            wait_h_tok();
+            h_tok_ids.get()[0] = token;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].d_tok_ids, h_tok_ids.get(), sizeof(int32_t), cudaMemcpyHostToDevice, ws[0].stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ws[0].ev_tok_h2d.get(), ws[0].stream));
+            h_tok_busy = true;
+            kernels::launch_gather_embed_f32(d_emb_table, model.tok_embd.qtype, ws[0].d_tok_ids, ws[0].res, 1, H, V, ws[0].stream,
+                                             /*rms_norm=*/true, cfg.rms_eps);
+        } else {
+            wait_h_emb();
+            model.dequant_embeddings_to_f32(&token, 1, h_emb.get());
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].res, h_emb.get(), static_cast<size_t>(H) * sizeof(float), cudaMemcpyHostToDevice, ws[0].stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ws[0].ev_emb_h2d.get(), ws[0].stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = 0;
+        }
+        {
+            const void* src[2] = {ws[0].res, nullptr};
+            void* dst[2] = {nullptr, ws[1].res};
+            const size_t n[2] = {static_cast<size_t>(H) * sizeof(float), 0};
+            tp_exchange(src, dst, n);
+        }
+        note_target_kv_write(pos0, 1);
+        each([&](int c, DeviceWorkspace& w) {
+            kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, pos0);
+            kernels::launch_rmsnorm_q8_1(w.res, wm[c]->layers[0].attn_norm.d_ptr, w.x_norm, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), 1, H,
+                                         cfg.rms_eps, w.stream);
+            q8(w);
+        });
+        const size_t q8_wo = static_cast<size_t>(q_dim) / 64 * 36, q8_ff = static_cast<size_t>(ff) / 64 * 36, row = static_cast<size_t>(H) / 2 * sizeof(float);
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const bool use_rope = cfg.sw_pattern[l] != 0;
+            const KvMode lkv = use_rope ? swa_kv_mode : global_kv_mode;
+            const bool last = l == cfg.n_layers - 1;
+            each([&](int c, DeviceWorkspace& w) {
+                const auto& lw = wm[c]->layers[l];
+                const GpuMatrix wq = tp_half(lw.wq, c), wg = tp_half(lw.wgate, c);
+                const int at = c * q_dim / 2;
+                if (!glimmer_gemv_qkvg_q8_1(wq.qtype, wq.d_ptr, wq.n_out, w.q + at, lw.wkv.qtype, lw.wkv.d_ptr, lw.wkv.n_out, w.k, wg.qtype,
+                                            wg.d_ptr, wg.n_out, w.attn_gate + at, w.q8_1, wq.n_in, 1, w.stream))
+                    throw std::runtime_error("STRATA_GLIMMER_TP: q / k / v / gate failed on layer " + std::to_string(l));
+                tp_card = c;
+                run_solo_attention(w, l, lw, 1, use_rope, use_rope ? target_sw_win : 0, use_rope ? target_swa_ring_cap : 0, lkv,
+                                   use_rope ? swa_kv_fmt : global_kv_fmt, /*kv_stacked=*/true, attn_scale);
+                tp_card = -1;
+                kernels::launch_attn_gate_quant_q8_1(w.attn_out + at, w.attn_gate + at, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1) + at / 32,
+                                                     q_dim / 2, w.stream);
+                q8(w);
+            });
+            tp_join(ws[0].q8_1, ws[1].q8_1, q8_wo);
+            each([&](int c, DeviceWorkspace& w) { project(w, tp_half(wm[c]->layers[l].wo, c), w.attn_out, w.branch + c * H / 2, 1, true); });
+            tp_join(ws[0].branch, ws[1].branch, row);
+            each([&](int c, DeviceWorkspace& w) {
+                const auto& lw = wm[c]->layers[l];
+                kernels::launch_residual_rmsnorm_q8_1(w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
+                                                      reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), 1, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                q8(w);
+                const GpuMatrix g = tp_half(lw.wffn_gate, c), u = tp_half(lw.wffn_up, c);
+                if (!glimmer_gemv_ffn_swiglu_to_q8_1(g.qtype, g.d_ptr, u.qtype, u.d_ptr, w.q8_1, w.ffn_act + c * ff / 2,
+                                                     static_cast<char*>(static_cast<void*>(w.ffn_q8_1)) + static_cast<size_t>(c) * q8_ff, H, ff / 2, 1, w.stream))
+                    throw std::runtime_error("STRATA_GLIMMER_TP: gate / up failed on layer " + std::to_string(l));
+            });
+            tp_join(ws[0].ffn_q8_1, ws[1].ffn_q8_1, q8_ff);
+            each([&](int c, DeviceWorkspace& w) {
+                const GpuMatrix dn = tp_half(wm[c]->layers[l].wffn_down, c);
+                if (!glimmer_gemv_q8_1(dn.qtype, dn.d_ptr, w.ffn_q8_1, w.branch + c * H / 2, ff, H / 2, 1, w.stream))
+                    throw std::runtime_error("STRATA_GLIMMER_TP: down failed on layer " + std::to_string(l));
+            });
+            tp_join(ws[0].branch, ws[1].branch, row);
+            each([&](int c, DeviceWorkspace& w) {
+                const auto& lw = wm[c]->layers[l];
+                const float* next = last ? wm[c]->output_norm.d_ptr : wm[c]->layers[l + 1].attn_norm.d_ptr;
+                kernels::launch_residual_rmsnorm_q8_1(w.res, w.branch, lw.post_ffw_norm.d_ptr, next, w.x_norm, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                                                      1, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                q8(w);
+            });
+        }
+        // the output row: a half on each card, card 1's copied behind card 0's
+        each([&](int c, DeviceWorkspace& w) { project(w, tp_half(wm[c]->output_weight, c), w.x_norm, w.logits + c * V / 2, 1, true); });
+        GLIMMER_CUDA_CHECK(cudaEventRecord(tp_logits_ready.get(), ws[1].stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        auto& w = ws[0];
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, tp_logits_ready.get(), 0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.logits + V / 2, ws[1].logits + V / 2, static_cast<size_t>(V / 2) * sizeof(float), cudaMemcpyDeviceToDevice, w.stream));
+        if (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax)
+            kernels::launch_logits_epilogue_argmax(w.logits, w.topk_part, w.argmax_ids, 1, V, cfg.logit_scale, cfg.logit_softcap, w.stream);
+        else
+            kernels::k_softcap_scale<<<(V + 255) / 256, 256, 0, w.stream>>>(w.logits, V, cfg.logit_scale, cfg.logit_softcap);
+        for (int c = 0; c < 2; ++c) {
+            dp_have[c] = static_cast<int64_t>(pos0) + 1;
+            std::fill(dp_ev_set[c].begin(), dp_ev_set[c].end(), static_cast<uint8_t>(0));
+        }
+        if (reinterpret_cast<volatile uint32_t&>(tp_host.get()->err.v) != 0)   // an earlier step's (this one has only been launched)
+            throw std::runtime_error("STRATA_GLIMMER_TP: a card waited for the other in vain at exchange " + std::to_string(tp_host.get()->err.v));
+    }
+
     void forward_target(const int32_t* token_ids, int T, int pos0,
                         LogitMode logit_mode, bool capture_taps, bool dp_chunk = false, int card = 0) {
+        if (tp && T == 1 && !dp_chunk && !capture_taps && logit_mode != LogitMode::None && !prof_ops_active) {
+            forward_target_tp(token_ids[0], pos0, logit_mode);
+            return;
+        }
         if (dp && dp_chunk) {
             forward_target_dp(token_ids, T, pos0, logit_mode, capture_taps, card);
             return;

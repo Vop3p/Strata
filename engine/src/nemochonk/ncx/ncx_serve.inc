@@ -169,6 +169,41 @@ static size_t ncx_dsa_kv_layer_bytes(const Engine& e, int len) {
     return (size_t)len * (2 * kv_rb + (size_t)IDX_HD * 2);
 }
 
+static size_t ncx_dsa_layers(const Engine& e) {
+    return (size_t)std::count_if(e.L.begin(), e.L.end(), [](const Layer& l) { return l.mixer == 2; });
+}
+
+// the attention K/V of one stage's DSA layers, rows [0, len): every layer is kc, vc, ikc of saved_len rows
+static void ncx_park_save_dsa_stage(Engine& e, uint8_t* b, int len) {
+    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const size_t kc_b = (size_t)len * kv_rb, ikc_b = (size_t)len * IDX_HD * 2;
+    for (const auto& l : e.L) {
+        if (l.mixer != 2) continue;
+        CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, kc_b, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + 2 * kc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
+        b += 2 * kc_b + ikc_b;
+    }
+    CK(cudaStreamSynchronize(e.st));
+}
+
+static size_t ncx_park_restore_dsa_stage(Engine& e, const uint8_t* b, int saved_len, int pc) {
+    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const size_t saved_kc_b = (size_t)saved_len * kv_rb, saved_ikc_b = (size_t)saved_len * IDX_HD * 2;
+    const size_t copy_kc_b = (size_t)pc * kv_rb, copy_ikc_b = (size_t)pc * IDX_HD * 2;
+    size_t h2d = 0;
+    for (auto& l : e.L) {
+        if (l.mixer != 2) continue;
+        CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(l.dsa.ikc, b + 2 * saved_kc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
+        h2d += 2 * copy_kc_b + copy_ikc_b;
+        b += 2 * saved_kc_b + saved_ikc_b;
+    }
+    CK(cudaStreamSynchronize(e.st));
+    return h2d;
+}
+
 static size_t ncx_mtp_ring_bytes(const Engine& e) {
     if (!e.mtp.loaded || !e.mtp.kc_i8 || e.mtp.W_mtp <= 0) return 0;
     return (size_t)e.mtp.W_mtp * ((size_t)ATT_HD * 2 + 8);
@@ -176,9 +211,8 @@ static size_t ncx_mtp_ring_bytes(const Engine& e) {
 
 static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
                                   const std::vector<NcxCkpt>& cks) {
-    size_t n_dsa = 0;
-    for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
-    size_t bytes = n_dsa * ncx_dsa_kv_layer_bytes(e, len) + (size_t)len * sizeof(int);
+    size_t bytes = ncx_dsa_layers(e) * ncx_dsa_kv_layer_bytes(e, len) + (size_t)len * sizeof(int);
+    if (e.nxt) bytes += ncx_dsa_layers(*e.nxt) * ncx_dsa_kv_layer_bytes(*e.nxt, len);  // layer split: the next stage's attention layers
     bool has_end = false;
     bool need_mtp = false;
     for (const auto& c : cks) {
@@ -218,23 +252,11 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
         ncx_ckpt_save(e, end_c);
         p.ckpts.push_back(std::move(end_c));
     }
-    size_t n_dsa = 0;
-    for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
-    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
-    const size_t kc_b = (size_t)len * kv_rb;
-    const size_t vc_b = kc_b;
-    const size_t ikc_b = (size_t)len * IDX_HD * 2;
-    const size_t lb = kc_b + vc_b + ikc_b;
-    p.dsa_kv.resize(n_dsa * lb);
-    size_t off = 0;
-    for (const auto& l : e.L) {
-        if (l.mixer != 2) continue;
-        uint8_t* b = p.dsa_kv.data() + off;
-        CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
-        off += lb;
-    }
+    e.split_drain();  // layer split: the next stage has finished the last chunk / the end checkpoint
+    const size_t front_b = ncx_dsa_layers(e) * ncx_dsa_kv_layer_bytes(e, len);
+    p.dsa_kv.resize(front_b + (e.nxt ? ncx_dsa_layers(*e.nxt) * ncx_dsa_kv_layer_bytes(*e.nxt, len) : 0));
+    ncx_park_save_dsa_stage(e, p.dsa_kv.data(), len);
+    if (e.nxt) e.nxt_w->run([&] { ncx_park_save_dsa_stage(*e.nxt, p.dsa_kv.data() + front_b, len); });
     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
     bool any_mtp = false;
     if (mtp_valid) {
@@ -272,24 +294,10 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
         }
     }
     e.kv_ensure(pc);
-    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
-    const size_t saved_kc_b = (size_t)p.saved_len * kv_rb;
-    const size_t saved_vc_b = saved_kc_b;
-    const size_t saved_ikc_b = (size_t)p.saved_len * IDX_HD * 2;
-    const size_t saved_lb = saved_kc_b + saved_vc_b + saved_ikc_b;
-    const size_t copy_kc_b = (size_t)pc * kv_rb;
-    const size_t copy_vc_b = copy_kc_b;
-    const size_t copy_ikc_b = (size_t)pc * IDX_HD * 2;
-    size_t h2d_bytes = 0;
-    size_t off = 0;
-    for (auto& l : e.L) {
-        if (l.mixer != 2) continue;
-        const uint8_t* b = p.dsa_kv.data() + off;
-        CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
-        h2d_bytes += copy_kc_b + copy_vc_b + copy_ikc_b;
-        off += saved_lb;
+    size_t h2d_bytes = ncx_park_restore_dsa_stage(e, p.dsa_kv.data(), p.saved_len, pc);
+    if (e.nxt) {  // layer split: the next stage's attention layers follow the front stage's in the snapshot
+        const size_t front_b = ncx_dsa_layers(e) * ncx_dsa_kv_layer_bytes(e, p.saved_len);
+        e.nxt_w->run([&] { e.nxt->kv_ensure(pc); h2d_bytes += ncx_park_restore_dsa_stage(*e.nxt, p.dsa_kv.data() + front_b, p.saved_len, pc); });
     }
     if (e.mtp.loaded && ck.mtp_ok && p.mtp_w == e.mtp.W_mtp && !p.mtp_ring.empty()) {
         const size_t kb = (size_t)p.mtp_w * ATT_HD;

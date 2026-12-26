@@ -6170,8 +6170,7 @@ int main(int argc, char** argv) {
         else if (a == "--split-vram-gib") split_vram_gib = std::atof(nx().c_str());
     }
     if (split_k > 0) {
-        const char* no = cmd != "serve" ? "another command than serve" : peer_dev_arg != -1 ? "--peer-device" : !vision_pack.empty() ? "--vision"
-                       : conv_cache_mib_arg > 0 ? "--conversation-cache-mib" : nullptr;
+        const char* no = cmd != "serve" ? "another command than serve" : peer_dev_arg != -1 ? "--peer-device" : nullptr;
         if (no) { std::fprintf(stderr, "--layer-split does not support %s\n", no); return 2; }
     }
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
@@ -6367,7 +6366,6 @@ int main(int argc, char** argv) {
         g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
         if (g_serve_spec) gdp_hist_setup(e);
         if (g_serve_spec && e.nxt) e.nxt_w->run([&] { gdp_hist_setup(*e.nxt); });
-        if (e.nxt) conv_cache_mib_arg = 0;  // layer split: the conversation cache would save the front stage only
         if (conv_cache_mib_arg < 0) {
             // P09: auto RAM conversation cache (matching core/conversation_memory.hpp:140-148: 40% of free RAM up to 8 GiB, smaller on UMA, off below 1 GiB).
             ncx_trim_working_set();

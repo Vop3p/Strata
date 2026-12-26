@@ -398,6 +398,16 @@ inline bool glimmer_i8_steps_cover(int qtype, int n_in, int n_out) noexcept {
     return false;
 #endif
 }
+// STRATA_GLIMMER_I8_BATCH=1 (off by default, with _I8_PREFILL=2): a step of 4 to 16 running requests reads the weights once too
+inline bool glimmer_i8_batch_on() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_GLIMMER_I8_BATCH");
+        const bool v = e != nullptr && std::atoi(e) != 0 && glimmer_i8_verify_on();
+        if (v) std::fprintf(stderr, "strata-glimmer: STRATA_GLIMMER_I8_BATCH: steps of 4 to 16 requests read the weights once\n");
+        return v;
+    }();
+    return on;
+}
 
 struct DeviceWorkspace {
     static constexpr size_t kTileDeqPanelBytes = 16ull * 1024ull * 1024ull; // baseline 16 MiB x 2 = 32 MiB
@@ -2919,7 +2929,7 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 #ifdef STRATA_GLIMMER_I8_KERNELS
-            if (T <= 16 && !is_batched_decode && !w.has_wmma && mat.nvfp4_scale == 1.0f && glimmer_i8_steps_cover(qt, K, N)) {
+            if (T <= 16 && (!is_batched_decode || glimmer_i8_batch_on()) && !w.has_wmma && mat.nvfp4_scale == 1.0f && glimmer_i8_steps_cover(qt, K, N)) {
                 strata::kernels::native_i8_rows(qt, K, N, T, mat.d_ptr, w.q8_1, y_f32, 0, w.stream);
                 return;
             }

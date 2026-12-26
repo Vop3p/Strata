@@ -4708,6 +4708,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     } else {
         CK(cudaEventSynchronize(ev_ids));
     }
+    {   // timing probe only (wrong tokens): NCX_DBG_SKIP bit 32 = a pool decode step keeps the id round trip but launches no routed expert
+        // (no table / pair copies, no CPU experts, no promotion); the combine in phase 2 then reads whatever is in the row scratch
+        static const int dbg_skip_pool = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
+        if ((dbg_skip_pool & 32) && decode_like) {
+            pp.res_list.clear(); pp.grp.clear(); pp.cjobs.clear(); pp.tmp_scratch.clear();
+            return;
+        }
+    }
     const double ht_b = prof ? now_s() : 0;
     const int base_g = l.moe_slot * NEXP;
     // pairs per expert

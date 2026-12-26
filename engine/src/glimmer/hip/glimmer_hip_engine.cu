@@ -32,6 +32,9 @@
 #include "strata/kernels/iq_kernels.hpp"
 #endif
 
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -42,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1060,6 +1064,350 @@ struct GlimmerEngine::Impl {
         draft_kv_valid_from = 0;
         kv_valid_end = 0;
         kv_corrupted = true;
+        snaps.clear();
+    }
+
+    // ---- Conversation cache (--conversation-cache-mib; after the CUDA one of #11421) ----
+    // The card holds one conversation.  One that has to leave it waits in host RAM with all its next turn needs: the rows of the
+    // full-attention layers, and the rings of the window layers and of the drafter as they were.  Beside it, window snapshots: the last
+    // sliding_window rows of the window layers at the end of a prompt, so that a conversation can go back further than the ring reaches.
+    // With STRATA_GLIMMER_DP card 0 has every row; rows are saved from it and put back on it, and card 1 pulls what it misses from there.
+    struct HostRows {                              // huge pages where the system has them: a fresh 100 MiB block costs less to fill
+        uint8_t* p = nullptr;
+        HostRows() = default;
+        HostRows(HostRows&& o) noexcept : p(std::exchange(o.p, nullptr)) {}
+        HostRows& operator=(HostRows&& o) noexcept { std::swap(p, o.p); return *this; }
+        ~HostRows() { release(); }
+        bool alloc(size_t n) {
+            release();
+#ifdef _WIN32
+            p = new (std::nothrow) uint8_t[n];
+#else
+            constexpr size_t kHuge = 2u << 20;
+            const size_t whole = (n + kHuge - 1) / kHuge * kHuge;
+            p = static_cast<uint8_t*>(std::aligned_alloc(kHuge, whole));
+            if (p) (void)madvise(p, whole, MADV_HUGEPAGE);
+#endif
+            return p != nullptr;
+        }
+        void release() {
+#ifdef _WIN32
+            delete[] p;
+#else
+            std::free(p);
+#endif
+            p = nullptr;
+        }
+        uint8_t* get() const { return p; }
+    };
+    struct WindowSnapshot {
+        int64_t pos = 0;                           // rows [pos - window, pos)
+        int64_t df_from = 0;                       // the drafter's rows from here on (pos: none)
+        HostRows rows;
+        size_t bytes = 0;
+    };
+    using SnapshotList = std::vector<std::shared_ptr<const WindowSnapshot>>;   // by position
+    struct ParkedConversation {
+        std::vector<int32_t> ids;                  // prompt + reply: what the rows stand for
+        int64_t swa_oldest = 0;
+        int64_t df_oldest = 0;
+        int64_t df_valid_from = 0;
+        SnapshotList snaps;
+        HostRows rows;
+        size_t bytes = 0;
+    };
+    std::list<ParkedConversation> parked;          // the one used last first
+    SnapshotList snaps;                            // of the conversation on the card
+    size_t parked_bytes = 0;
+    size_t parked_evictions = 0;
+    int64_t snap_at = 0;                           // the next prompt shares this many tokens with one read before: snapshot there
+    PinnedBuf<uint8_t> park_stage;
+    static constexpr size_t kParkStage = 32u << 20;
+    static constexpr int kParkMinTokens = 1024;    // fewer are read again faster than they are worth keeping
+    static constexpr int kSnapStep = 1024;         // tokens between two snapshots of a conversation
+    static constexpr size_t kSnapMax = 16;
+
+    bool can_park() const noexcept {
+        return options.conversation_cache_mib > 0 && model.num_gpus == 1 && !paged_batch_active && !elastic;
+    }
+    size_t parking_budget() const noexcept { return static_cast<size_t>(options.conversation_cache_mib) << 20; }
+
+    // Moves card-0 blocks to or from one host block, through a pinned buffer of our own (the runtime would pin the pages for each copy).
+    struct RowMover {
+        Impl& m;
+        uint8_t* host;
+        bool save;
+        size_t used = 0;
+        RowMover(Impl& impl, uint8_t* h, bool to_host) : m(impl), host(h), save(to_host) {
+            if (m.park_stage.get() == nullptr) m.park_stage.alloc(kParkStage);
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(m.ws[0].stream));
+        }
+        void operator()(void* block, size_t n) {
+            auto* b = static_cast<uint8_t*>(block);
+            while (n > 0) {
+                const size_t k = std::min(n, kParkStage - used);
+                uint8_t* st = m.park_stage.get() + used;
+                if (save) {
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(st, b, k, cudaMemcpyDeviceToHost, m.ws[0].stream));
+                } else {
+                    std::memcpy(st, host + used, k);
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(b, st, k, cudaMemcpyHostToDevice, m.ws[0].stream));
+                }
+                used += k;
+                b += k;
+                n -= k;
+                if (used == kParkStage) flush();
+            }
+        }
+        void flush() {
+            if (used == 0) return;
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(m.ws[0].stream));
+            if (save) std::memcpy(host, m.park_stage.get(), used);
+            host += used;
+            used = 0;
+        }
+    };
+
+    // f(k, v, bytes of a row, rows of the ring) for every layer whose K/V is a ring (`ring`) or whole (`!ring`)
+    template <typename F>
+    void each_kv_layer(bool ring, F&& f) {
+        auto& w = ws[0];
+        const auto& cfg = model.cfg;
+        const KvMode kv = ring ? swa_kv_mode : global_kv_mode;
+        const size_t rb = kv_row_bytes_for_mode(kv, cfg.n_kv, cfg.head_dim);
+        for (size_t l = 0; l < static_cast<size_t>(cfg.n_layers); ++l) {
+            if ((cfg.sw_pattern[l] != 0) != ring) continue;
+            if (kv == KvMode::Fp16) f(reinterpret_cast<uint8_t*>(w.cache_k[l]), reinterpret_cast<uint8_t*>(w.cache_v[l]), rb);
+            else f(reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]), rb);
+        }
+    }
+    template <typename F>
+    void each_draft_layer(F&& f) {
+        if (!model.df_cfg.enabled) return;
+        const auto& dc = model.df_cfg;
+        const size_t rb = static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim) * sizeof(__half);
+        for (size_t l = 0; l < static_cast<size_t>(dc.n_layers); ++l)
+            f(reinterpret_cast<uint8_t*>(ws[0].df_cache_k[l]), reinterpret_cast<uint8_t*>(ws[0].df_cache_v[l]), rb);
+    }
+    // f(pointer, bytes) for rows [a, b) of one K or V block that is a ring of `cap` rows (0: not a ring)
+    template <typename F>
+    static void ring_rows(uint8_t* base, size_t rb, int64_t cap, int64_t a, int64_t b, F&& f) {
+        while (a < b) {
+            const int64_t slot = cap > 0 ? a % cap : a;
+            const int64_t n = cap > 0 ? std::min(b - a, cap - slot) : b - a;
+            f(base + static_cast<size_t>(slot) * rb, static_cast<size_t>(n) * rb);
+            a += n;
+        }
+    }
+    // every block of a conversation of `len` tokens: whole layers, the rings' live rows, the drafter's live rows
+    template <typename F>
+    void each_kv_block(int64_t len, int64_t swa_oldest, int64_t df_oldest, F&& f) {
+        each_kv_layer(false, [&](uint8_t* k, uint8_t* v, size_t rb) {
+            f(k, static_cast<size_t>(len) * rb);
+            f(v, static_cast<size_t>(len) * rb);
+        });
+        each_kv_layer(true, [&](uint8_t* k, uint8_t* v, size_t rb) {
+            ring_rows(k, rb, target_swa_ring_cap, std::min(swa_oldest, len), len, f);
+            ring_rows(v, rb, target_swa_ring_cap, std::min(swa_oldest, len), len, f);
+        });
+        each_draft_layer([&](uint8_t* k, uint8_t* v, size_t rb) {
+            ring_rows(k, rb, draft_kv_ring_cap, std::min(df_oldest, len), len, f);
+            ring_rows(v, rb, draft_kv_ring_cap, std::min(df_oldest, len), len, f);
+        });
+    }
+    template <typename F>
+    void each_snapshot_block(int64_t pos, int64_t df_from, F&& f) {
+        const int64_t from = std::max<int64_t>(0, pos - target_sw_win);
+        each_kv_layer(true, [&](uint8_t* k, uint8_t* v, size_t rb) {
+            ring_rows(k, rb, target_swa_ring_cap, from, pos, f);
+            ring_rows(v, rb, target_swa_ring_cap, from, pos, f);
+        });
+        each_draft_layer([&](uint8_t* k, uint8_t* v, size_t rb) {
+            ring_rows(k, rb, draft_kv_ring_cap, df_from, pos, f);
+            ring_rows(v, rb, draft_kv_ring_cap, df_from, pos, f);
+        });
+    }
+
+    // The conversations used longest ago make room for `need` more bytes. nullptr: there is room. Else why not, in the words the
+    // server's Monitor counts (ConvCacheLog in serve/server.py).
+    const char* make_room(size_t need, size_t restoring) {
+        const uint64_t floor = static_cast<uint64_t>(options.conversation_cache_min_free_mib) << 20;
+        const size_t budget = parking_budget();
+        if (restoring > budget || need > budget - restoring) return "exceeds available budget";
+        while (parked_bytes > budget - restoring - need || probe_host_ram_budget().usable_budget_bytes < need + floor) {
+            if (parked.empty()) return "physical RAM admission";
+            parked_bytes -= parked.back().bytes;
+            parked.pop_back();
+            ++parked_evictions;
+        }
+        return nullptr;
+    }
+
+    // The conversation on the card has the rows [0, pos): keep its window there. Every row must be written (or queued) already.
+    void take_snapshot(int64_t pos) {
+        if (!can_park() || target_swa_ring_cap <= 0 || pos < kParkMinTokens) return;
+        while (!snaps.empty() && snaps.back()->pos > pos) snaps.pop_back();
+        if (!snaps.empty() && pos - snaps.back()->pos < kSnapStep) return;
+        const double t0 = now_sec();
+        auto s = std::make_shared<WindowSnapshot>();
+        s->pos = pos;
+        s->df_from = model.df_cfg.enabled ? std::clamp<int64_t>(std::max({draft_kv_oldest, draft_kv_valid_from, pos - draft_sw_win}), 0, pos) : pos;
+        each_snapshot_block(pos, s->df_from, [&](void*, size_t n) { s->bytes += n; });
+        if (make_room(s->bytes, 0) != nullptr) return;
+        if (!s->rows.alloc(s->bytes)) return;
+        dp_flush(static_cast<int>(pos));
+        RowMover mv(*this, s->rows.get(), true);
+        each_snapshot_block(pos, s->df_from, mv);
+        mv.flush();
+        if (snaps.size() >= kSnapMax) {   // the one whose neighbours are closest to each other goes; the first stays
+            size_t drop = 1;
+            for (size_t i = 1; i + 1 < snaps.size(); ++i)
+                if (snaps[i + 1]->pos - snaps[i - 1]->pos < snaps[drop + 1]->pos - snaps[drop - 1]->pos) drop = i;
+            snaps.erase(snaps.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+        snaps.push_back(std::move(s));
+        std::fprintf(stderr, "[glimmer] window snapshot at %lld (%.0f MiB) in %.1f ms; %zu kept\n", static_cast<long long>(pos),
+                     snaps.back()->bytes / 1048576.0, (now_sec() - t0) * 1000.0, snaps.size());
+    }
+
+    // the longest start of `prompt` a conversation can go on from: with its ring, or at one of its snapshots
+    struct Reuse {
+        int common = 0;                            // tokens in common
+        int ring = 0;                              // usable as the ring is
+        std::shared_ptr<const WindowSnapshot> snap;
+        int usable() const { return snap ? static_cast<int>(snap->pos) : ring; }
+    };
+    Reuse reuse_of(const std::vector<int32_t>& ids, int64_t swa_oldest, const SnapshotList& sl, const std::vector<int32_t>& prompt,
+                   bool allow, const std::function<int(int)>& clamp_fn) const {
+        Reuse r;
+        r.common = match_target_prefix_ids(ids, prompt, allow, clamp_fn, target_sw_win, 0, 0);
+        r.ring = match_target_prefix_ids(ids, prompt, allow, clamp_fn, target_sw_win, target_swa_ring_cap, swa_oldest);
+        if (r.ring > 0) return r;
+        for (const auto& s : sl)                   // a clamp that moves the position would split a picture
+            if (s->pos <= r.common && (!clamp_fn || clamp_fn(static_cast<int>(s->pos)) == s->pos)) r.snap = s;
+        return r;
+    }
+
+    // The conversation on the card is about to be overwritten: keep a copy.
+    void park_live(size_t restoring = 0) {
+        if (!can_park() || kv_corrupted || static_cast<int>(cached_prompt.size()) < kParkMinTokens) return;
+        if (!parked.empty() && parked.front().ids == cached_prompt) return;    // a picture request asks twice: match, then prefill
+        const double t0 = now_sec();
+        const int64_t len = static_cast<int64_t>(cached_prompt.size());
+        size_t row_bytes = 0, snap_bytes = 0;
+        each_kv_block(len, target_swa_oldest, draft_kv_oldest, [&](void*, size_t n) { row_bytes += n; });
+        for (const auto& s : snaps) snap_bytes += s->bytes;
+        const size_t need = row_bytes + snap_bytes + cached_prompt.size() * sizeof(int32_t) + sizeof(ParkedConversation);
+        const char* why = make_room(need, restoring);
+        ParkedConversation p;
+        if (!why) {
+            if (!p.rows.alloc(row_bytes)) why = "allocation failed";
+        }
+        if (why) {
+            std::fprintf(stderr, "[glimmer] conversation cache: skip parking (%lld tokens, %.0f MiB: %s)\n",
+                         static_cast<long long>(len), need / 1048576.0, why);
+            return;
+        }
+        dp_flush(static_cast<int>(len));
+        RowMover mv(*this, p.rows.get(), true);
+        each_kv_block(len, target_swa_oldest, draft_kv_oldest, mv);
+        mv.flush();
+        p.ids = cached_prompt;
+        p.swa_oldest = target_swa_oldest;
+        p.df_oldest = draft_kv_oldest;
+        p.df_valid_from = draft_kv_valid_from;
+        p.snaps = snaps;
+        p.bytes = need;
+        parked_bytes += need;
+        parked.push_front(std::move(p));
+        std::fprintf(stderr, "[glimmer] conversation cache: parked %lld tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu\n",
+                     static_cast<long long>(len), (now_sec() - t0) * 1000.0, parked.size(), parked_bytes, parked_evictions);
+    }
+
+    void restore(const ParkedConversation& p) {
+        const double t0 = now_sec();
+        const int64_t len = static_cast<int64_t>(p.ids.size());
+        RowMover mv(*this, p.rows.get(), false);
+        each_kv_block(len, p.swa_oldest, p.df_oldest, mv);
+        mv.flush();
+        cached_prompt = p.ids;
+        target_swa_oldest = p.swa_oldest;
+        draft_kv_oldest = p.df_oldest;
+        draft_kv_valid_from = p.df_valid_from;
+        snaps = p.snaps;
+        kv_valid_end = static_cast<int>(len);
+        kv_corrupted = false;
+        dp_have[0] = len;
+        dp_low[0] = p.swa_oldest;
+        dp_have[1] = 0;
+        dp_low[1] = 0;
+        std::fprintf(stderr, "[glimmer] conversation cache: restored %lld tokens in %.1f ms; parked=%zu bytes=%zu\n",
+                     static_cast<long long>(len), (now_sec() - t0) * 1000.0, parked.size(), parked_bytes);
+    }
+
+    // The conversation on the card goes back to a snapshot: its later rows are given up.
+    void restore_window(const WindowSnapshot& s) {
+        const double t0 = now_sec();
+        dp_flush(static_cast<int>(s.pos));         // (the whole layers' rows, if card 1 alone had some)
+        RowMover mv(*this, s.rows.get(), false);
+        each_snapshot_block(s.pos, s.df_from, mv);
+        mv.flush();
+        const size_t from = cached_prompt.size();
+        cached_prompt.resize(static_cast<size_t>(s.pos));
+        target_swa_oldest = std::max<int64_t>(0, s.pos - target_sw_win);
+        draft_kv_oldest = draft_kv_valid_from = s.df_from;
+        kv_valid_end = static_cast<int>(s.pos);
+        dp_have[0] = s.pos;
+        dp_low[0] = target_swa_oldest;
+        dp_have[1] = std::min(dp_have[1], s.pos);
+        dp_low[1] = std::numeric_limits<int64_t>::max();   // its window is of another time: pull it again
+        std::fprintf(stderr, "[glimmer] window snapshot: back from %zu to %lld tokens in %.1f ms\n", from, static_cast<long long>(s.pos),
+                     (now_sec() - t0) * 1000.0);
+    }
+
+    // Before a prompt is matched against the live conversation: the one it continues comes back to the card, the one that has to go
+    // is kept, and a conversation that has to go back further than its ring gets the window of a snapshot.
+    void switch_conversation(const std::vector<int32_t>& prompt, bool reuse_prefix, const std::function<int(int)>& clamp_fn) {
+        snap_at = 0;
+        if (!can_park()) return;
+        // Giving up a short tail is an edited or shortened last turn; more than that is another conversation with the same start.
+        const auto goes_on = [](int common, const std::vector<int32_t>& ids) {
+            const size_t tail = ids.size() - static_cast<size_t>(common);
+            return tail <= 4096u && tail <= static_cast<size_t>(common);
+        };
+        Reuse live;
+        if (!kv_corrupted) live = reuse_of(cached_prompt, target_swa_oldest, snaps, prompt, reuse_prefix, clamp_fn);
+        int held = live.usable() + kParkMinTokens - 1;   // all of them share the chat template's start: only a clear gain is worth the copy
+        int common = live.common;
+        auto best = parked.end();
+        Reuse best_reuse;
+        for (auto it = parked.begin(); it != parked.end(); ++it) {
+            const Reuse r = reuse_of(it->ids, it->swa_oldest, it->snaps, prompt, reuse_prefix, clamp_fn);
+            common = std::max(common, r.common);
+            if (r.usable() > held) {
+                held = r.usable();
+                best = it;
+                best_reuse = r;
+            }
+        }
+        if (best == parked.end()) {
+            if (!goes_on(live.common, cached_prompt)) park_live();
+        } else {
+            ParkedConversation next = std::move(*best);    // out of the list first: parking may drop the oldest ones
+            parked_bytes -= next.bytes;
+            parked.erase(best);
+            if (!goes_on(live.common, cached_prompt)) park_live(next.bytes);    // next still owns its host copy until restore finishes
+            restore(next);
+            live = best_reuse;
+            if (!goes_on(live.common, next.ids) && parked_bytes + next.bytes <= parking_budget()) {   // only its start is shared: keep it too
+                parked_bytes += next.bytes;
+                parked.push_front(std::move(next));
+            }
+        }
+        if (live.snap) restore_window(*live.snap);
+        while (!snaps.empty() && snaps.back()->pos > live.common) snaps.pop_back();
+        if (common - live.usable() >= 4 * kSnapStep) snap_at = common;
     }
 
     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
@@ -1578,8 +1926,10 @@ struct GlimmerEngine::Impl {
         const int max_write_t = std::max(kMaxChunk, kMaxDraft);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
         const bool ample_swa_headroom = (opts.prefill_chunk == 0 && !has_cpu_ffn && kMaxChunk >= 512 && target_sw_win >= 256);
-        const int swa_slack = std::max((ample_swa_headroom && parallel_slots == 1) ? std::max(max_write_t, 2048) : max_write_t,
+        int swa_slack = std::max((ample_swa_headroom && parallel_slots == 1) ? std::max(max_write_t, 2048) : max_write_t,
                                        dp ? 2 * kMaxChunk : 0);   // STRATA_GLIMMER_DP: the other card still reads the chunk before
+        if (const char* e = std::getenv("STRATA_GLIMMER_SWA_RING"); e && parallel_slots == 1)   // more rows: a conversation can go back further
+            swa_slack = std::max(swa_slack, std::min(std::atoi(e), 65536) - target_sw_win);
         compute_compact_ring_caps(max_ctx, target_sw_win, swa_slack,
                                   target_swa_alloc_cap, target_swa_ring_cap);
         if (model.df_cfg.enabled) {
@@ -2104,6 +2454,7 @@ struct GlimmerEngine::Impl {
         rt_info.suffix_enabled = use_suffix;
         rt_info.fp8_prefill_active = use_fp8_prefill;
         rt_info.paged_batch_active = paged_batch_active;
+        rt_info.conversation_cache_mib = can_park() ? options.conversation_cache_mib : 0;
         rt_info.host_ffn_bytes = host_ffn_bytes;
         for (int d = 0; d < model.num_gpus; ++d) {
             rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
@@ -5310,6 +5661,7 @@ void GlimmerEngine::invalidate_cache() {
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
                                        const std::function<int(int)>& clamp_fn) const {
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) return 0;
+    impl_->switch_conversation(expanded_ids, reuse_prefix, clamp_fn);
     int matched = match_target_prefix_ids(
         impl_->cached_prompt, expanded_ids,
         !impl_->kv_corrupted && reuse_prefix, clamp_fn,
@@ -5401,6 +5753,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
     }
+    if (pos0 == 0) impl_->park_live();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -5464,6 +5817,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
     }
+    if (pos0 == 0) impl_->park_live();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -5718,6 +6072,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
         cached = match_cached_prefix(prompt_ids, true);
+    } else if (pos0_override < 0) {
+        impl_->park_live();
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
@@ -5764,12 +6120,20 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     const int first_off = (pos0_override >= 0 ? 0 : cached);
     impl_->dp_half = false;
     impl_->dp_tap_T = 0;   // (left by a cancelled prompt)
+    // a start shared with an earlier prompt is read up to its end first, for a window snapshot there
+    const int cut = (pos0_override < 0 && impl_->snap_at > first_off && impl_->snap_at < n_prompt) ? static_cast<int>(impl_->snap_at) : 0;
+    impl_->snap_at = 0;
     for (int off = first_off, chunk = 0, card = 0; off < n_prompt; off += chunk) {
-        chunk = impl_->prompt_chunk(n_prompt - off, chunk_cap, card);
-        const bool two = impl_->dp && chunk < n_prompt - first_off;
-        impl_->dp_half = card == 1 && n_prompt - off <= 2 * chunk_cap;
+        if (cut > 0 && off == cut) {
+            impl_->dp_flush(cut);
+            impl_->take_snapshot(cut);
+        }
+        const int seg0 = (cut > 0 && off >= cut) ? cut : first_off, seg1 = (off < cut) ? cut : n_prompt;
+        chunk = impl_->prompt_chunk(seg1 - off, chunk_cap, card);
+        const bool two = impl_->dp && chunk < seg1 - seg0;
+        impl_->dp_half = card == 1 && seg1 - off <= 2 * chunk_cap;
         const bool is_last = (off + chunk == n_prompt);
-        const bool need_taps = use_dflash && (pos + chunk > tap_start_pos);
+        const bool need_taps = use_dflash && (pos + chunk > tap_start_pos || (off < cut && pos + chunk > cut - impl_->draft_sw_win));
         if (use_dflash && !need_taps) {
             impl_->draft_kv_valid_from = std::max(
                 impl_->draft_kv_valid_from, static_cast<int64_t>(pos) + chunk);
@@ -5908,6 +6272,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         inv_guard.disarm();
         return generated;
     }
+    impl_->take_snapshot(pos);   // the first token is out; decoding has not written over the window yet
 
     const double t_dec_start = now_sec();
     if (impl_->prof_ops && impl_->model.num_gpus == 1) {

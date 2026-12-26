@@ -594,6 +594,17 @@ struct Engine {
     ncx::ExpDesc* d_tab = nullptr;  // [512] per-group table in POOL mode
     ncx::ExpDesc* h_tab_ring = nullptr;  // sp-moe: pinned staging rings of the decode-step table / pair list (see pool_group)
     int* h_pairs_ring = nullptr;
+    // NCX_COPY_MERGE=1 (opt-in): a decode step of a pool layer makes 2 small copies instead of 4. The table and the pair list are staged in ONE pinned
+    // ring slot and sent with one H2D (the pair list lands behind the 512 table entries of d_tab); the router ids and the latent come back with one D2H
+    // (they are neighbours in the scratch arena). Same bytes at the same device addresses for the kernels, so the tokens are bit-identical.
+    bool copy_merge = std::getenv("NCX_COPY_MERGE") != nullptr && std::atoi(std::getenv("NCX_COPY_MERGE")) != 0;
+    static constexpr size_t TP_SLOT = 512 * sizeof(ncx::ExpDesc) + 128 * sizeof(int);
+    static constexpr size_t IL_CAP = 65536;
+    uint8_t* h_tp_ring = nullptr;   // [16][TP_SLOT] pinned
+    uint8_t* h_il = nullptr;        // [IL_CAP] pinned
+    const int32_t* h_ids_rd = nullptr;   // where the host reads the ids / the latent of the current layer
+    const uint16_t* h_lat_rd = nullptr;
+    bool copy_merge_said = false;
     int ring_i = 0;
     // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
     // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
@@ -2240,11 +2251,16 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (Tmax > 8 && !acfg.wmma_gemm) d_wscratch = dalloc<bf16>(wscratch_elems);
     ncx::hip_iq_init_act_buf();
 #endif
-    d_tab = dalloc<ncx::ExpDesc>(NEXP);
+    d_tab = dalloc<ncx::ExpDesc>(NEXP + (copy_merge ? (int)(128 * sizeof(int) / sizeof(ncx::ExpDesc)) : 0));
     CK(cudaMallocHost(&h_cpidx_pin, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
     CK(cudaMallocHost(&h_ids, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
     CK(cudaMallocHost(&h_tab_ring, (size_t)16 * NEXP * sizeof(ncx::ExpDesc)));
     CK(cudaMallocHost(&h_pairs_ring, (size_t)16 * 128 * sizeof(int)));
+    if (copy_merge) {
+        CK(cudaMallocHost(&h_tp_ring, (size_t)16 * TP_SLOT));
+        CK(cudaMallocHost(&h_il, IL_CAP));
+    }
+    h_ids_rd = h_ids;
     used_scratch = 0;
     {
         size_t fb = 0, tb = 0;
@@ -4551,10 +4567,16 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     ncx::ExpDesc* tab = nullptr;
     int* pairs = nullptr;
     int npairs = 0;
+    const bool mg = ring && copy_merge && h_tp_ring != nullptr && NEXP == 512;
     if (ring) {
         ring_i = (ring_i + 1) & 15;
-        tab = h_tab_ring + (size_t)ring_i * NEXP;
-        pairs = h_pairs_ring + (size_t)ring_i * 128;
+        if (mg) {
+            tab = reinterpret_cast<ncx::ExpDesc*>(h_tp_ring + (size_t)ring_i * TP_SLOT);
+            pairs = reinterpret_cast<int*>(tab + NEXP);
+        } else {
+            tab = h_tab_ring + (size_t)ring_i * NEXP;
+            pairs = h_pairs_ring + (size_t)ring_i * 128;
+        }
     } else {
         tab_v.assign((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         pairs_v.reserve((size_t)T * TOPK);
@@ -4569,8 +4591,14 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
         for (int p : by_e[(size_t)e]) { if (ring) pairs[npairs++] = p; else pairs_v.push_back(p); }
     }
     if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
-    CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+    int* d_pairs_use = d_pairs;
+    if (mg) {
+        CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc) + (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+        d_pairs_use = reinterpret_cast<int*>(d_tab + NEXP);
+    } else {
+        CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+    }
 #if defined(STRATA_USE_HIP)
     if (pack.is_gguf) {
         const auto& dm = h_tab_meta[(size_t)base_g];
@@ -4578,7 +4606,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     }
 #endif
     ncx::set_expert_rows(T);
-    ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
+    ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs_use, npairs, TOPK, CLAMP, d_e8p, xs, st);
 }
 
 void Engine::run_moe_pool(Layer& l, int T, int phase) {
@@ -4624,8 +4652,24 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             tab_flush(l.moe_slot);
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
-        CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        {
+            const ptrdiff_t il_off = reinterpret_cast<const char*>(d_latent) - reinterpret_cast<const char*>(d_topk_ids);
+            const size_t il_bytes = (size_t)(il_off > 0 ? il_off : 0) + (size_t)T * LAT * 2;
+            if (copy_merge && use_cpu && h_il != nullptr && il_off >= (ptrdiff_t)((size_t)P * 4) && il_bytes <= IL_CAP) {
+                CK(cudaMemcpyAsync(h_il, d_topk_ids, il_bytes, cudaMemcpyDeviceToHost, st));
+                h_ids_rd = reinterpret_cast<const int32_t*>(h_il);
+                h_lat_rd = reinterpret_cast<const uint16_t*>(h_il + il_off);
+                if (!copy_merge_said) {
+                    copy_merge_said = true;
+                    std::fprintf(stderr, "[ncx] copy merge: on (table + pairs in one H2D, ids + latent in one D2H of %zu bytes)\n", il_bytes);
+                }
+            } else {
+                CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
+                if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+                h_ids_rd = h_ids;
+                h_lat_rd = h_lat.data();
+            }
+        }
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
 #if defined(STRATA_USE_HIP)
@@ -4660,7 +4704,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     for (int e : pp.touched) by_e[(size_t)e].clear();
     pp.touched.clear();
     for (int p = 0; p < P; ++p) {
-        const int e = h_ids[p];
+        const int e = h_ids_rd[p];
         if (peer && peer_own1[(size_t)(base_g + e)]) continue;
         auto& v = by_e[(size_t)e];
         if (v.empty()) pp.touched.push_back(e);
@@ -4775,7 +4819,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     cjobs.clear();
     cpair.clear();
     if (!cpu_list.empty()) {
-        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat_rd[(size_t)i]);
         for (int e : cpu_list) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];

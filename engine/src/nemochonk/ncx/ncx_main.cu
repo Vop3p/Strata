@@ -956,6 +956,8 @@ struct Engine {
     size_t pn = 0;
     std::vector<std::pair<std::string, double>> pacc;
     bool err_trace = std::getenv("NCX_ERR_TRACE") != nullptr;
+    double spt_front = 0, spt_wait = 0, spt_back = 0, spt_last = 0;  // NCX_SPLIT_TIME=1: host seconds of a split prefill, per stage (front busy, front waiting for the next stage, next stage busy)
+    int spt_n = 0;
     double hp_sync = 0, hp_logic = 0;  // host seconds in the per-layer pool sync (GPU work + D2H wait) and in the pool bookkeeping/copy issue (NCX_PROF)
     void pmark(const char* tag) {
         if (err_trace) {
@@ -5776,6 +5778,10 @@ bool Engine::split_handoff(int T) {
     hand_b ^= 1;
     CK(cudaMemcpyAsync(h, d_streams, nb, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
+    static const bool spt_on = std::getenv("NCX_SPLIT_TIME") != nullptr;
+    const bool spt = spt_on && T > 8;
+    const double spt_t1 = spt ? now_s() : 0.0;
+    if (spt && spt_last > 0.0) spt_front += spt_t1 - spt_last;
     split_drain();  // at most one chunk is under way: the next stage has finished the previous one, so the other buffer is free again
     fin_rows = fin_under_way;
     if (fin_rows) CK(cudaMemcpyAsync(d_fin, h_fin[hand_b], (size_t)fin_rows * H * 2, cudaMemcpyHostToDevice, st));
@@ -5785,8 +5791,15 @@ bool Engine::split_handoff(int T) {
         nxt->split_run_stage(T, h, back, fin);
         nxt->record_hist = false;
     });
+    if (spt) { spt_wait += now_s() - spt_t1; ++spt_n; spt_last = now_s(); }
     if (!back) { pos += T; return true; }
     split_drain();
+    if (spt) {
+        std::fprintf(stderr, "[ncx] split time: %d chunks (last %d tokens), front busy %.0f ms, front waited for the next stage %.0f ms, next stage busy %.0f ms (first chunk's front time not counted)\n", spt_n, T,
+                     1e3 * spt_front, 1e3 * spt_wait, 1e3 * nxt->spt_back);
+        spt_front = spt_wait = nxt->spt_back = spt_last = 0.0;
+        spt_n = 0;
+    }
     CK(cudaMemcpyAsync(d_streams, h, nb, cudaMemcpyHostToDevice, st));
     return false;
 }
@@ -5794,6 +5807,7 @@ bool Engine::split_handoff(int T) {
 // Layer split, next stage, on its thread: the streams in, this stage's blocks, the streams out.
 void Engine::split_run_stage(int T, float* h, bool back, uint16_t* fin) {
     const size_t nb = (size_t)T * R * H * 4;
+    const double spt_t0 = T > 8 ? now_s() : 0.0;
     CK(cudaMemcpyAsync(d_streams, h, nb, cudaMemcpyHostToDevice, st));
     forward(nullptr, T);
     if (back) CK(cudaMemcpyAsync(h, d_streams, nb, cudaMemcpyDeviceToHost, st));
@@ -5802,6 +5816,7 @@ void Engine::split_run_stage(int T, float* h, bool back, uint16_t* fin) {
         CK(cudaMemcpyAsync(fin, d_final_h, (size_t)T * H * 2, cudaMemcpyDeviceToHost, st));
     }
     CK(cudaStreamSynchronize(st));
+    if (T > 8) spt_back += now_s() - spt_t0;
 }
 
 // Layer split, after a verify window: the next stage keeps the first `rows` rows too (its next job sees the committed state).

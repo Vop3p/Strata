@@ -1669,6 +1669,11 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 #include "ncx_dsa_prefill.cuh"
 #include "ncx_topk_par.cuh"
 
+// E1362: defined in nc_kernels.cu (this file does not include nc_kernels.cuh)
+namespace strata::nemochonk {
+bool nc_wide_read_rmsnorm_xq(const float* streams, const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                             int T, int H, int R, float eps, cudaStream_t stream, bool prebaked, int8_t* xq, float* xsc);
+}
 namespace ncx {
 
 bool reserve_gdp_halo(int T) { return gdppp::reserve_gdp_halo(T); }
@@ -2402,6 +2407,19 @@ void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const i
 #if defined(STRATA_USE_HIP)
 void hip_iq_init_act_buf() {
     hipiq::init_act_buf();
+}
+// E1362: wide read + RMSNorm + the int8 quantization of the result in one launch; the next IQ GEMV of (out, T, H) on this thread skips its own
+// quantization launch. false = not applicable (nothing launched, the caller runs nc_wide_read_rmsnorm).
+bool launch_wide_read_rmsnorm_xq(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                                 int T, int H, int R, float eps, cudaStream_t st, bool prebaked) {
+    static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
+    static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
+    if (!preq_on || !hip_iq_on || T < 1 || T > 8 || H > 3072 || !hipiq::g_act_buf.xq || !hipiq::g_act_buf.xsc) return false;
+    if (!strata::nemochonk::nc_wide_read_rmsnorm_xq(streams, read_param, norm_w, out, T, H, R, eps, st, prebaked, hipiq::g_act_buf.xq, hipiq::g_act_buf.xsc)) return false;
+    hipiq::g_preq_mark.x = out;
+    hipiq::g_preq_mark.M = T;
+    hipiq::g_preq_mark.K = H;
+    return true;
 }
 void hip_iq_dump_w2_zstat() {
     if (!hipiq::g_act_buf.w2_zstat) return;

@@ -249,6 +249,8 @@ void set_iq_dedup(bool on);
 #if defined(STRATA_USE_HIP)
 void set_gguf_iq_layer_codes(int c1, int c2);
 void hip_iq_init_act_buf();
+bool launch_wide_read_rmsnorm_xq(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                                 int T, int H, int R, float eps, cudaStream_t st, bool prebaked);  // E1362, see ncx_kernels.cu
 void hip_iq_dump_w2_zstat();
 int hip_r4_code_for_iq(int code);
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);

@@ -387,6 +387,16 @@ struct HipActBuf {
 };
 static thread_local HipActBuf g_act_buf;
 
+// E1362: the kernel that produced x has already written its quantization into g_act_buf.xq / xsc (ncx::launch_wide_read_rmsnorm_xq), so the
+// next quantization of exactly that (x, M, K) is skipped. Every launch that would overwrite the buffer takes the mark first, so it never goes stale.
+struct HipPreqMark { const void* x = nullptr; int M = 0, K = 0; };
+static thread_local HipPreqMark g_preq_mark;
+inline bool preq_take(const void* x, int M, int K, bool act) {
+    const bool hit = !act && x != nullptr && g_preq_mark.x == x && g_preq_mark.M == M && g_preq_mark.K == K;
+    g_preq_mark.x = nullptr;
+    return hit;
+}
+
 inline void init_act_buf() {
     (void)g_act_buf.ensure();
     if (std::getenv("NCX_W2_ZERO_STAT") && std::atoi(std::getenv("NCX_W2_ZERO_STAT")) != 0 && !g_act_buf.w2_zstat) {
@@ -707,7 +717,8 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
     const dim3 grid(static_cast<unsigned>((N + 8 * RW - 1) / (8 * RW)));
     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
     if (preq_on && K <= 12288 && M <= 8 && g_act_buf.xq && g_act_buf.xsc) {
-        if (!x_prequant) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, g_act_buf.xq, g_act_buf.xsc);
+        const bool x_marked = preq_take(x, M, K, ACT);
+        if (!x_prequant && !x_marked) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, g_act_buf.xq, g_act_buf.xsc);
         if (K <= 3072) {
             if (M == 1) k_gemv_iq_hip_fast3k<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
             else if (M == 2) k_gemv_iq_hip_fast3k<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
@@ -817,7 +828,8 @@ inline void launch_gdp_in_iq6_hip(
     const int ld_y = ns[0] + ns[1] + ns[2] + ns[3] + n_decay + n_beta;
     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
     const bool preq = preq_on && K <= 3072 && M <= 8 && g_act_buf.xq && g_act_buf.xsc;
-    if (preq) k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, g_act_buf.xq, g_act_buf.xsc);
+    const bool x_marked = preq && preq_take(x, M, K, false);
+    if (preq && !x_marked) k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, g_act_buf.xq, g_act_buf.xsc);
     const int offs[4] = {0, ns[0], ns[0] + ns[1], ns[0] + ns[1] + ns[2]};
     const bool aligned16 = ((ns[0] | ns[1] | ns[2] | ns[3]) & 15) == 0;
     if (preq && aligned16) {

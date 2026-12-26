@@ -605,6 +605,18 @@ struct Engine {
     const int32_t* h_ids_rd = nullptr;   // where the host reads the ids / the latent of the current layer
     const uint16_t* h_lat_rd = nullptr;
     bool copy_merge_said = false;
+    // NCX_RQ_FUSE=1 (opt-in, HIP): the wide read + RMSNorm in front of an IQ GEMV also quantizes its output (one launch instead of two, same bytes)
+    bool rq_fuse = std::getenv("NCX_RQ_FUSE") != nullptr && std::atoi(std::getenv("NCX_RQ_FUSE")) != 0;
+    bool rq_fuse_said = false;
+    void wide_read_norm(const float* rp, const bf16* nw, bf16* out, int T, bool next_is_iq) {
+#if defined(STRATA_USE_HIP)
+        if (rq_fuse && next_is_iq && T <= 8 && ncx::launch_wide_read_rmsnorm_xq(d_streams, rp, nw, out, T, H, R, EPS, st, pack.is_gguf)) {
+            if (!rq_fuse_said) { rq_fuse_said = true; std::fprintf(stderr, "[ncx] read + norm + quant fused: on (T=%d)\n", T); }
+            return;
+        }
+#endif
+        nc_wide_read_rmsnorm(d_streams, rp, nw, out, T, H, R, EPS, st, pack.is_gguf, nullptr);
+    }
     int ring_i = 0;
     // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
     // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
@@ -5344,7 +5356,10 @@ void Engine::forward(const int* ids, int T) {
     bool ffn_in_ready = false;
     auto mixer_body = [&](Layer& l, bool fuse_ffn_read) {
         if ((dbgp & 4) && l.mixer == 1) return;
-        if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr);
+        if (!normed_ready) {
+            const bool mix_iq = (l.mixer == 1) ? (l.gdp.split_in ? l.gdp.w_in_parts[0].is_iq() : l.gdp.w_in.is_iq()) : l.dsa.wq.is_iq();
+            wide_read_norm(l.a_read, l.attn_norm, d_normed, T, mix_iq);
+        }
         if (l.mixer == 1) run_gdp(l, T, true);
         else run_dsa(l.dsa, pos, T, true);
         if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams
@@ -5372,7 +5387,7 @@ void Engine::forward(const int* ids, int T) {
     static const bool down_par_on = std::getenv("NCX_DOWN_PAR") ? std::atoi(std::getenv("NCX_DOWN_PAR")) != 0 : NCX_MEGA_DEFAULT;
     auto shared_early = [&](Layer& l) {
         if (!sh_early_on || fuse_decode_ok(T) || (dbgp & 8)) return;
-        if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+        if (!ffn_in_ready) wide_read_norm(l.f_read, l.ffn_norm, d_ffn_in, T, l.sh_w1.is_iq() && l.sh_w1.K == H);
         qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
         qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
         sh_early_done = true;
@@ -5584,7 +5599,7 @@ void Engine::forward(const int* ids, int T) {
         else if (l.mixer) mixer_body(l, fuse_mix_ffn);
         hts(2);
         if (l.ffn == 1) {
-            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+            if (!ffn_in_ready) wide_read_norm(l.f_read, l.ffn_norm, d_ffn_in, T, l.d_w1.is_iq() && l.d_w1.K == H);
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
             const bool fuse_dact = (T <= 8 && !l.d_w2.bf && !sub_cb);
             if (!fuse_dact) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
@@ -5600,7 +5615,7 @@ void Engine::forward(const int* ids, int T) {
             else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
             hts(3);
         } else if (l.ffn == 2) {
-            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+            if (!ffn_in_ready) wide_read_norm(l.f_read, l.ffn_norm, d_ffn_in, T, l.sh_w1.is_iq() && l.sh_w1.K == H && !(dbgp & 8));
             if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)

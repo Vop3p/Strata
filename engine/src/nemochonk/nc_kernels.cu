@@ -309,6 +309,116 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     }
 }
 
+// E1362 (opt-in, NCX_RQ_FUSE=1): k_wide_read_rmsnorm_v4 plus the int8 activation quantization that the IQ GEMV of the next step starts with
+// (hipiq::k_quant_x_hip<false>), in one launch. The read + norm code is the v4 kernel unchanged, and the quantized values are computed from the bf16
+// output bits with the expressions of the separate kernel, so x, xq and the scales are the same bytes as from the two launches.
+__global__ void k_wide_read_rmsnorm_v4_xq(const float* __restrict__ streams,
+                                       const float* __restrict__ read_param,
+                                       const __nv_bfloat16* __restrict__ norm_w,
+                                       __nv_bfloat16* __restrict__ out,
+                                       int H, float eps, bool prebaked,
+                                       int8_t* __restrict__ xq, float* __restrict__ xsc) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255
+    const int H4 = H >> 2;       // 768 for Nano, 1408 for Flash
+    __shared__ float s_warp[8];
+
+    const float f0 = prebaked ? read_param[0] : d_sigmoid(read_param[0]);
+    const float f1 = prebaked ? read_param[1] : d_sigmoid(read_param[1]);
+    const float f2 = prebaked ? read_param[2] : d_sigmoid(read_param[2]);
+    // sp-micro: the norm weight does not depend on an earlier kernel, so it is requested before the PDL wait (it used to be a third
+    // dependent global round trip after the block reduction)
+    const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+    uint2 wreg[6];
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        const int i = tid + k * 256;
+        wreg[k] = (i < H4) ? nw4[i] : make_uint2(0u, 0u);
+    }
+    ncpdl::trigger();
+    ncpdl::wait();  // PDL: the streams are written by earlier kernels
+
+    const float4* st0 = reinterpret_cast<const float4*>(streams + (int64_t)t * 3 * H);
+    const float4* st1 = st0 + H4;
+    const float4* st2 = st1 + H4;
+
+    float4 xr[6];
+    float sumsq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            float4 a = st0[i];
+            float4 b = st1[i];
+            float4 c = st2[i];
+            float4 m;
+            m.x = d_bf16_round(fmaf(a.x, f0, fmaf(b.x, f1, c.x * f2)));
+            m.y = d_bf16_round(fmaf(a.y, f0, fmaf(b.y, f1, c.y * f2)));
+            m.z = d_bf16_round(fmaf(a.z, f0, fmaf(b.z, f1, c.z * f2)));
+            m.w = d_bf16_round(fmaf(a.w, f0, fmaf(b.w, f1, c.w * f2)));
+            xr[k] = m;
+            sumsq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sumsq))));
+        }
+    }
+
+    sumsq = warp_reduce_sum(sumsq);
+    int lane = tid & 31;
+    int wid  = tid >> 5;
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float total = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) total = warp_reduce_sum(total);
+    if (tid == 0) s_warp[0] = rsqrtf(total / (float)H + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+
+    uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
+    int* xq4 = reinterpret_cast<int*>(xq + (int64_t)t * H);
+    float* xs32 = xsc + (int64_t)t * (H >> 5);
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            uint2 wbits = wreg[k];
+            float2 w01 = nc_bf162_to_f32x2_dev(wbits.x);
+            float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
+            float4 m = xr[k];
+            uint2 ob;
+            ob.x = nc_f32x2_to_bf162_bits(m.x * inv_rms * w01.x, m.y * inv_rms * w01.y);
+            ob.y = nc_f32x2_to_bf162_bits(m.z * inv_rms * w23.x, m.w * inv_rms * w23.y);
+            out4[i] = ob;
+            {   // == hipiq::k_quant_x_hip<false> applied to the bf16 output: one scale per 32 values (the 8 neighbouring threads of this float4 column),
+                // max |x| of the group, q = rn(x * (127 / max)) clamped to +-127. The launcher only takes H with H/4 % 256 == 0, so a column is all-or-nothing.
+                const float2 y01 = nc_bf162_to_f32x2_dev(ob.x);
+                const float2 y23 = nc_bf162_to_f32x2_dev(ob.y);
+                float mx = fmaxf(fmaxf(fabsf(y01.x), fabsf(y01.y)), fmaxf(fabsf(y23.x), fabsf(y23.y)));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+                const float sc = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 0.0f;
+                const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+                int q0 = __float2int_rn(y01.x * inv);
+                int q1 = __float2int_rn(y01.y * inv);
+                int q2 = __float2int_rn(y23.x * inv);
+                int q3 = __float2int_rn(y23.y * inv);
+                q0 = max(-127, min(127, q0));
+                q1 = max(-127, min(127, q1));
+                q2 = max(-127, min(127, q2));
+                q3 = max(-127, min(127, q3));
+                xq4[i] = (int)((uint32_t)(q0 & 0xFF) | ((uint32_t)(q1 & 0xFF) << 8) | ((uint32_t)(q2 & 0xFF) << 16) | ((uint32_t)(q3 & 0xFF) << 24));
+                if ((tid & 7) == 0) xs32[i >> 3] = sc;
+            }
+        }
+    }
+}
+
+bool nc_wide_read_rmsnorm_xq(const float* streams, const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                             int T, int H, int R, float eps, cudaStream_t stream, bool prebaked, int8_t* xq, float* xsc) {
+    if (!(R == 3 && H <= 6144 && (H & 1023) == 0 && T >= 1 && xq != nullptr && xsc != nullptr)) return false;
+    ncpdl::launch(k_wide_read_rmsnorm_v4_xq, dim3(T), dim3(256), 0, stream, streams, d_read_param, norm_w, out, H, eps, prebaked, xq, xsc);
+    return true;
+}
+
 __global__ void k_wide_read_rmsnorm(const float* __restrict__ streams,
                                     const float* __restrict__ read_param,
                                     const __nv_bfloat16* __restrict__ norm_w,

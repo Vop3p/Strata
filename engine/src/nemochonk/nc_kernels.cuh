@@ -44,6 +44,9 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream,
                           bool prebaked = false, uint8_t* out_act_q8 = nullptr);
+// E1362: the same read + RMSNorm plus the per-32 int8 quantization of the output (xq [T,H], xsc [T,H/32]); false = not applicable, nothing launched
+bool nc_wide_read_rmsnorm_xq(const float* streams, const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                             int T, int H, int R, float eps, cudaStream_t stream, bool prebaked, int8_t* xq, float* xsc);
 
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,

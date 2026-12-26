@@ -385,7 +385,7 @@ struct HipActBuf {
         return true;
     }
 };
-static HipActBuf g_act_buf;
+static thread_local HipActBuf g_act_buf;
 
 inline void init_act_buf() {
     (void)g_act_buf.ensure();
@@ -1769,8 +1769,8 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
 // ============================================================================
 // 6. Host Dispatchers (per-layer compile-time code dispatch -> 0 runtime switch in kernels!)
 // ============================================================================
-static int g_iq_layer_c1 = 0;
-static int g_iq_layer_c2 = 0;
+static thread_local int g_iq_layer_c1 = 0;
+static thread_local int g_iq_layer_c2 = 0;
 
 inline void set_layer_codes(int c1, int c2) {
     g_iq_layer_c1 = c1;
@@ -1926,7 +1926,7 @@ struct IqGrpBuf {
     int cap1 = 0;
     int cap2 = 0;
 };
-static IqGrpBuf g_iq_grp;
+static thread_local IqGrpBuf g_iq_grp;
 
 inline bool try_launch_expert_pairs_iq_hip(
     const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,

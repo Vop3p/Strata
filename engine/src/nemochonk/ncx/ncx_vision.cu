@@ -237,15 +237,43 @@ struct GpuVision {
     size_t wscr_elems = 0;
     void* act = nullptr;  // activations (grown on demand)
     size_t act_bytes = 0;
+    // borrowed memory (--vision-mode borrow): every buffer is carved from [ext, ext + ext_cap), which the caller owns
+    uint8_t* ext = nullptr;
+    size_t ext_cap = 0, ext_used = 0;
+    void* ext_take(size_t bytes) {
+        const size_t o = (ext_used + 255) / 256 * 256;
+        if (o + bytes > ext_cap) return nullptr;
+        ext_used = o + bytes;
+        return ext + o;
+    }
+    // bytes of activations encode_t() takes for an h x w image (the same list as its take() calls; encode_t checks the two agree)
+    static size_t act_total(int h, int w, size_t E) {
+        const size_t n = (size_t)(h / 14) * (size_t)(w / 14), nt = (size_t)(h / 28) * (size_t)(w / 28), nn = n * n, D = 2048, FF = 6144;
+        int hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
+        while (16 % hc) --hc;
+        size_t off = 0;
+        auto take = [&](size_t b) { off += (b + 255) / 256 * 256; };
+        take((size_t)3 * h * w * 4); take(n * 588 * E);
+        for (int i = 0; i < 6; ++i) take(n * D * E);
+        take(n * FF * E); take(n * FF * E);
+        take(nn * hc * 4); take(nn * hc * E); take(nt * 4 * D * E); take(nt * D * E); take(nt * 3072 * E); take(nt * 3072 * E); take(nt * 3072 * 2);
+        return off;
+    }
 
     ~GpuVision() {
         cudaSetDevice(dev);
         for (void* p : allocs) cudaFree(p);
-        if (act) cudaFree(act);
+        if (act && !ext) cudaFree(act);
         if (cb) cublasDestroy(cb);
         if (st) cudaStreamDestroy(st);
     }
     bool dalloc(void** p, size_t bytes, std::string& err) {
+        if (ext) {
+            *p = ext_take(bytes);
+            if (!*p) { err = "vision: the borrowed memory is too small for the weights"; return false; }
+            weight_bytes += bytes;
+            return true;
+        }
         VCK(cudaMalloc(p, bytes));
         allocs.push_back(*p);
         weight_bytes += bytes;
@@ -376,7 +404,14 @@ struct GpuVision {
                      o_s = take(nn * hc * 4), o_p = take(nn * hc * E), o_unf = take((size_t)nt * 4 * D * E),
                      o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E), o_yo = take((size_t)nt * 3072 * E),
                      o_ob = take((size_t)nt * 3072 * 2);
-        if (off > act_bytes) {
+        if (off != act_total(h, w, E)) { err = "vision: act_total() does not match encode_t()"; return false; }
+        if (ext) {
+            if (!act || off > act_bytes) {
+                act = ext_take(off);
+                if (!act) { err = "vision: the borrowed memory is too small for this picture"; return false; }
+                act_bytes = off;
+            }
+        } else if (off > act_bytes) {
             if (act) cudaFree(act);
             act = nullptr;
             act_bytes = 0;
@@ -464,6 +499,7 @@ struct NcxVisionImpl {
     bool gpu = false;
     std::unique_ptr<GpuVision> g;
     std::unique_ptr<ncxv::CpuVision> c;
+    std::unique_ptr<ncx::Pack> pk;  // borrow mode: the pack stays mapped, the weights are uploaded for each picture
 };
 
 NcxVision::NcxVision() {}
@@ -472,12 +508,14 @@ NcxVision::~NcxVision() {}
 bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
     err.clear();
     impl.reset(new NcxVisionImpl());
-    ncx::Pack pk;
+    impl->pk.reset(new ncx::Pack());
+    ncx::Pack& pk = *impl->pk;
     if (!pk.open(vision_pack, err)) return false;
     if (!pk.find("vision_encoder.patch_conv.weight")) {
         err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
         return false;
     }
+    if (borrow) return true;  // nothing is loaded until a picture arrives (encode_in)
     impl->gpu = use_gpu;
     if (use_gpu) {
         impl->g.reset(new GpuVision());
@@ -497,11 +535,34 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
             return false;
         }
     }
+    impl->pk.reset();
     return true;
+}
+
+size_t NcxVision::borrow_need(int h, int w) const {
+    if (!impl || !impl->pk) return 0;
+    // the weights as the pack stores them + the decoded-weight scratch (largest matrix 2048 x 8192 fp32 = 64 MiB) + alignment
+    return (size_t)impl->pk->size + (96ull << 20) + GpuVision::act_total(h, w, fp32_activations ? 4 : 2) + (1ull << 20);
+}
+
+bool NcxVision::encode_in(int dev, uint8_t* base, size_t cap, const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w,
+                          std::string& err, double* load_ms) {
+    err.clear();
+    if (!impl || !impl->pk) { err = "vision encoder not in borrow mode"; return false; }
+    if (h <= 0 || w <= 0 || h % 28 || w % 28) { err = "image size must be a positive multiple of 28"; return false; }
+    grid_h = h / 28, grid_w = w / 28;
+    GpuVision g;
+    g.dev = dev; g.fp32 = fp32_activations; g.tf32 = allow_tf32;
+    g.ext = base; g.ext_cap = cap;
+    const double t0 = now_ms();
+    if (!g.load(*impl->pk, err)) return false;
+    if (load_ms) *load_ms = now_ms() - t0;
+    return g.encode(chw, h, w, out, last_ms, err);
 }
 
 bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w, std::string& err) {
     err.clear();
+    if (impl && impl->pk) { err = "vision encoder is in borrow mode (encode_in)"; return false; }
     if (!impl) {
         err = "vision encoder not loaded";
         return false;
@@ -520,7 +581,7 @@ size_t NcxVision::vram_bytes() const {
 }
 size_t NcxVision::ram_bytes() const {
     if (!impl) return 0;
-    return impl->gpu ? 0 : impl->c->ram_bytes();
+    return (impl->gpu || !impl->c) ? 0 : impl->c->ram_bytes();
 }
 bool NcxVision::on_gpu() const { return impl && impl->gpu; }
 

@@ -59,6 +59,30 @@ static bool ncx_imgs_match_live(const std::vector<NcxImgSig>& c_imgs, const std:
     return true;
 }
 
+// --vision-mode borrow: one picture through the encoder in expert slots lent by the last stage (the whole model on one card: that card)
+static bool ncx_vision_encode_borrowed(Engine& e, NcxVision& vis, const float* chw, int h, int w, std::vector<uint16_t>& out, int& gh, int& gw, std::string& err) {
+    Engine& host = e.nxt ? *e.nxt : e;
+    e.split_drain();
+    bool ok = false;
+    auto job = [&] {
+        const double t0 = now_s();
+        const size_t need = vis.borrow_need(h, w);
+        uint8_t* base = host.lend_begin(need);
+        if (!base) { err = "no expert slots to lend to the picture encoder (" + std::to_string(need >> 20) + " MiB)"; return; }
+        const double t1 = now_s();
+        double load_ms = 0;
+        ok = vis.encode_in(host.dev, base, need, chw, h, w, out, gh, gw, err, &load_ms);
+        const double t2 = now_s();
+        const size_t lent = host.lend_ev.size();
+        host.lend_end();
+        std::fprintf(stderr, "[ncx] vision borrow: %dx%d on GPU %d, %zu MiB lent (%zu experts out) in %.0f ms, weights up %.0f ms, encode %.0f ms, total %.0f ms\n",
+                     w, h, host.dev, need >> 20, lent, 1e3 * (t1 - t0), load_ms, vis.last_ms[3], 1e3 * (now_s() - t0));
+        (void)t2;
+    };
+    if (e.nxt) e.nxt_w->run(job); else job();
+    return ok;
+}
+
 struct NcxCkpt {
     std::vector<int> toks;      // tokens covered by the state (size == pos)
     std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
@@ -801,7 +825,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 std::string verr;
                 std::vector<uint16_t> emb;
                 try {
-                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !(vis->borrowed() ? ncx_vision_encode_borrowed(e, *vis, chw.data(), ih, iw, emb, gh, gw, verr) : vis->encode(chw.data(), ih, iw, emb, gh, gw, verr))) {
                         std::printf("ERR image_failed %s\n", verr.c_str());
                         bad = true;
                         break;

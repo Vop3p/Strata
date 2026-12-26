@@ -42,6 +42,13 @@ struct NcxVision {
     // GPU + fp32_activations: TF32 tensor-core GEMMs (1.8x faster than exact fp32, a little noisier, see above).
     bool allow_tf32 = false;
 
+    // --vision-mode borrow: load() only maps the pack. For each picture the caller lends cap bytes of device memory on `dev` (borrow_need()
+    // says how many: weights + scratch + this picture's activations), encode_in() uploads the weights into it, encodes and leaves nothing behind.
+    bool borrow = false;
+    bool borrowed() const { return borrow; }
+    size_t borrow_need(int h, int w) const;
+    bool encode_in(int dev, uint8_t* base, size_t cap, const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h,
+                   int& grid_w, std::string& err, double* load_ms = nullptr);
     bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.
     // out_bf16: n_tokens*3072 bf16 bit patterns; grid_h = h/28, grid_w = w/28 (merged grid).

@@ -673,6 +673,10 @@ struct Engine {
     std::vector<void*> pp_saved;
     struct PPEvict { int slot; int g; uint64_t last; };
     std::vector<PPEvict> pp_ev;
+    // --vision-mode borrow: the tail hot slots are lent to the picture encoder for one picture and refilled afterwards
+    std::vector<PPEvict> lend_ev;
+    uint8_t* lend_begin(size_t need);
+    void lend_end();
     uint8_t* pp_arena = nullptr;
     double pp_t_begin = 0, pp_t_end = 0;
     size_t pp_arena_bytes = 0;
@@ -3835,6 +3839,50 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
 }
 
 // give the slots back: untouched lent slots are reused directly (zero PCIe copy!); clobbered ones are batch-restored
+uint8_t* Engine::lend_begin(size_t need) {
+    if (pp_on) pp_end();
+    if (tier.full || !tier.d_pool || tier.nhot_active < 16 || !lend_ev.empty()) return nullptr;
+    const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
+    int k = tier.nhot_active - 1;
+    while (k > 8 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
+    const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
+    if (hot_end - start < need) return nullptr;
+    CK(cudaStreamSynchronize(st));
+    if (stc) CK(cudaStreamSynchronize(stc));
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    for (int s = k; s < tier.nhot_active; ++s) {
+        const int g = tier.slot_g[(size_t)s];
+        if (g >= 0) { lend_ev.push_back({s, g, tier.last[(size_t)s]}); tier.res[(size_t)g] = -1; tier.slot_g[(size_t)s] = -1; }
+    }
+    if (lend_ev.empty()) lend_ev.push_back({-1, -1, 0});  // marks the loan when every lent slot was free
+    return (uint8_t*)tier.d_pool + start;
+}
+
+void Engine::lend_end() {
+    if (lend_ev.empty()) return;
+    const double t0 = now_s();
+    const size_t fb = tier.fetch_bytes;
+    std::vector<int> r_gs, r_slots;
+    for (const PPEvict& v : lend_ev) {
+        if (v.slot < 0) continue;
+        tier.res[(size_t)v.g] = v.slot;
+        tier.slot_g[(size_t)v.slot] = v.g;
+        tier.last[(size_t)v.slot] = v.last;
+        r_gs.push_back(v.g);
+        r_slots.push_back(v.slot);
+    }
+    std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    cudaStream_t cs = stc ? stc : st;
+    if (!r_gs.empty()) fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), cs);
+    const double gib = (double)(tier.fetch_bytes - fb) / 1073741824.0;
+    tier.fetch_bytes = fb;
+    CK(cudaStreamSynchronize(cs));
+    lend_ev.clear();
+    vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+    std::fprintf(stderr, "[ncx] vision borrow: %zu experts (%.2f GiB) back in their slots in %.0f ms\n", r_gs.size(), gib, 1e3 * (now_s() - t0));
+}
+
 void Engine::pp_end() {
     if (!pp_on) return;
     const double t0 = now_s();
@@ -6266,6 +6314,7 @@ int main(int argc, char** argv) {
         cudaMemGetInfo(&fb, &tb);
         const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
+        vision_enc.borrow = vision_mode == "borrow";  // the encoder lives in lent expert slots while a picture is read: no VRAM or RAM of its own
         if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
             // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
             std::string verr;
@@ -6279,10 +6328,12 @@ int main(int argc, char** argv) {
                 e.vision_loaded_gpu = true;
                 const size_t vused = std::max(vf0 > vf1 ? vf0 - vf1 : (size_t)0, vision_enc.vram_bytes());
                 e.vision_gib_plan = (double)vused / 1073741824.0;
-            } else {
+            } else if (!vision_enc.borrowed()) {
                 e.vision_loaded_cpu = true;
             }
-            if (cmd == "serve")
+            if (cmd == "serve" && vision_enc.borrowed())
+                std::fprintf(stderr, "[ncx] vision encoder: borrow mode, loaded for each picture into lent expert slots of the %s (%.1fs)\n", split_k > 0 ? "last stage's GPU" : "GPU", vision_load_s);
+            else if (cmd == "serve")
                 std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
         } else if (!vision_pack.empty() && vision_gpu) {
             e.vision_gib_plan = 1.9;

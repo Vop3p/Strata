@@ -1264,6 +1264,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fprintf(stderr, "[ncx] MTP_STATS used=%llu accepted=%llu drafted=%llu cycles=%llu emitted=%llu\n",
                          mtp_used, mtp_accepted, mtp_drafted, mtp_cycles, mtp_emitted);
         if (look_drafted || pred_drafted)
+            if (e.nxt && std::getenv("NCX_SPLIT_TIME")) {
+                double tf = 0, tb = 0;
+                for (int t = 1; t <= 8; ++t) {
+                    if (!e.spd_n[t]) continue;
+                    std::fprintf(stderr, "[ncx] split decode T=%d: %ld windows, front %.2f ms, waiting for the next stage %.2f ms (its own work %.2f ms) per window\n", t, e.spd_n[t],
+                                 1e3 * e.spd_front[t] / e.spd_n[t], 1e3 * e.spd_back[t] / e.spd_n[t], 1e3 * e.nxt->spd_stage[t] / e.spd_n[t]);
+                    tf += e.spd_front[t]; tb += e.spd_back[t];
+                    e.spd_front[t] = e.spd_back[t] = e.nxt->spd_stage[t] = 0.0; e.spd_n[t] = 0;
+                }
+                std::fprintf(stderr, "[ncx] split decode total: %.0f ms decode, of it front forward %.0f ms, next stage %.0f ms, everything else (drafter, logits, sampling, commit) %.0f ms; drafter cycles %llu, emitted %llu\n",
+                             tg_ms, 1e3 * tf, 1e3 * tb, tg_ms - 1e3 * (tf + tb), mtp_cycles, mtp_emitted);
+            }
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
                          gen_cnt, tg_ms);
         std::fflush(stdout);

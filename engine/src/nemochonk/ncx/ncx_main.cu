@@ -225,6 +225,7 @@ constexpr int DQ = GDP_HEADS * GDP_QK, DK = GDP_HEADS * GDP_HH * GDP_QK, DV = GD
 constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
 constexpr int GDP_FUSED = DQ + DK + DV + DG + DD + DB;  // 18528
 constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOPK = 2048, IDX_TILE = 32;
+static bool ncx_idx_r2() { static const bool on = std::getenv("NCX_IDX_R2") && std::atoi(std::getenv("NCX_IDX_R2")) != 0; return on; }  // E1374: opt-in, RDNA2 prompt indexer
 constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f, ROUTED_SCALE = 3.16f;
 
 static bool pp_dp4a_requested(bool arch_default = false) {
@@ -806,6 +807,7 @@ struct Engine {
                || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2;
     }
     int idx_tile() const {
+        if (ncx_idx_r2()) return 64;  // E1374: the one-wave scorer keeps 32 keys in registers for a run of 64 queries (score rows: 4 B x context each)
         if (max_ctx >= 524288) return 8;
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;
@@ -5329,6 +5331,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         for (int t0 = 0; t0 < T; t0 += dyn_tile) {
             const int tc = std::min(dyn_tile, T - t0);
             const bool did_fast_idx = det_topk && idx_fast &&
+                (ncx_idx_r2() && ncx::launch_dsa_indexer_scores_r2(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
+                                                                   p0 + t0, tc, IDX_HEADS, IDX_HD, st)) ? true : det_topk && idx_fast &&
                 ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
                                                     d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
             if (!did_fast_idx) {
@@ -5349,6 +5353,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
+    static const bool mqa_r2 = std::getenv("NCX_MQA_R2") && std::atoi(std::getenv("NCX_MQA_R2")) != 0;   // E1372: opt-in
+    if (mqa_r2 && kv_type == NcKvType::Q8_0 && T > 8 &&
+        ncx::launch_mqa_prefill_r2_q8(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st)) {
+    } else
     if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
@@ -6064,6 +6072,7 @@ int cmd_s5check(const std::string& model) {
 __global__ void k_vmm_fill(uint32_t* p, size_t n, uint32_t tag) {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) p[i] = tag ^ (uint32_t)(i * 2654435761u);
 }
+#include "ncx_mqatest.inc"
 static int ncx_vmmtest() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const size_t bytes = 2u << 20;
@@ -6139,6 +6148,8 @@ int main(int argc, char** argv) {
     if (cmd == "pptest") return cmd_pptest();  // sp-pp-trunk: INT8 MMA trunk prefill GEMM unit test (no model)
     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
 #if defined(STRATA_USE_HIP)
+    if (cmd == "idxtest") return ncx_idxtest(argc, argv);  // E1374: the prompt indexer scores, RDNA2 one-wave kernel against the portable one (no model)
+    if (cmd == "mqatest") return ncx_mqatest(argc, argv);  // E1372: Q8_0 prompt attention, RDNA2 one-wave kernel against the portable ones (no model)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
@@ -6371,6 +6382,11 @@ int main(int argc, char** argv) {
         n->ram_gib = ram_gib_arg;
         n->cpu_threads = cpu_experts_arg;
         n->want_hist = e.want_hist;
+        if (kv_arg_set) {  // --kv is the whole model's: the later stage stores its K/V in the same format (it used to stay BF16)
+            n->kv_type = kv_arg;
+            n->kv_pinned = true;
+            n->kv_source = "from --kv";
+        }
         e.nxt_w = std::make_unique<SplitWorker>(split_dev);
         bool ok = false;
         e.nxt_w->run([&] { ok = n->load(model, ctx, tmax); });

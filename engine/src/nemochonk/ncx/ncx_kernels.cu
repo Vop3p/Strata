@@ -1667,6 +1667,27 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 
 #include "ncx_gdp_prefill.cuh"
 #include "ncx_dsa_prefill.cuh"
+#include "ncx_hip_mqa_r2.cuh"  // RDNA2: one-wave dot2 prompt attention over a Q8_0 K/V cache (NCX_MQA_R2=1)
+namespace ncx {
+bool launch_dsa_indexer_scores_r2(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache, float* scores, int pos_start, int T,
+                                  int idx_heads, int idx_dim, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return mqar2::launch_idx_impl(q_idx, w_idx, idx_k_cache, scores, pos_start, T, idx_heads, idx_dim, st);
+#else
+    (void) q_idx; (void) w_idx; (void) idx_k_cache; (void) scores; (void) pos_start; (void) T; (void) idx_heads; (void) idx_dim; (void) st;
+    return false;
+#endif
+}
+bool launch_mqa_prefill_r2_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                              int pos_start, int T, int n_heads, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return mqar2::launch_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, st);
+#else
+    (void) q; (void) k_cache; (void) v_cache; (void) sparse_idx; (void) topk; (void) out; (void) pos_start; (void) T; (void) n_heads; (void) st;
+    return false;
+#endif
+}
+}  // namespace ncx
 #include "ncx_topk_par.cuh"
 
 // E1362: defined in nc_kernels.cu (this file does not include nc_kernels.cuh)

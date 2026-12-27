@@ -1740,7 +1740,7 @@ struct Engine {
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
         const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
 #if defined(STRATA_USE_HIP)
-        const bool elastic_plan = elastic_kv;
+        const bool elastic_plan = elastic_kv || kv_elastic;
 #else
         const bool elastic_plan = kv_elastic || want_elastic_kv_budget(budget, max_ctx);
 #endif
@@ -1922,6 +1922,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (kv_type != NcKvType::BF16 || kv_pinned) {
         std::fprintf(stderr, "[ncx] KV cache type: %s (%s)\n", nc_kv_type_name(kv_type), kv_source);
     }
+    // NCX_ELASTIC_POOL=1 (opt-in, HIP, also per stage of a layer split): the K/V is mapped as the context grows and takes tail slots of the
+    // expert pool when the card is full; reset() gives them back. Without it the K/V's whole range is taken (or held back) at start.
+    if (const char* ep = std::getenv("NCX_ELASTIC_POOL"); ep && std::atoi(ep) != 0) {
+        kv_elastic = kv_arena.init(dev, (size_t)ctx);
+        std::fprintf(stderr, "[ncx] NCX_ELASTIC_POOL: %s on GPU %d (K/V chunks %.0f MiB, ctx=%d)\n",
+                     kv_elastic ? "the K/V follows the context and borrows from the expert pool" : "HIP VMM is not usable here, fixed K/V", dev,
+                     kv_arena.granule() / 1048576.0, ctx);
+    }
 #endif
     if (!pack.open(path, err)) {
         std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
@@ -1972,7 +1980,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #else
             const bool allow_vmm_probe = (ek_val >= 2) || (ek_val == 1 && !arch.integrated);
 #endif
-            elastic_kv = !split_on() && allow_vmm_probe && ncx::ElasticBuf::supported(0);  // layer split: fixed KV, each stage sizes its expert pool once
+            elastic_kv = !kv_elastic && !split_on() && allow_vmm_probe && ncx::ElasticBuf::supported(0);  // layer split: fixed KV, each stage sizes its expert pool once
             std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
         }
 #endif
@@ -2945,7 +2953,12 @@ void Engine::setup_experts() {
     for (int attempt = 0; attempt < 8; ++attempt) {
         const int neq = (int)std::min<size_t>(total_experts, pool_bytes / tier.slot_bytes);
         if (neq < MIN_POOL_SLOTS) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots; minimum %d)\n", neq, MIN_POOL_SLOTS); std::exit(6); }
-        if (kv_elastic && pool_arena.init(0, pool_bytes)) {
+        #if defined(STRATA_USE_HIP)
+        const int pool_dev = dev;
+#else
+        const int pool_dev = 0;
+#endif
+        if (kv_elastic && pool_arena.init(pool_dev, pool_bytes)) {
             pool_elastic = true;
             tier.d_pool = pool_arena.base();
             pool_bytes = pool_arena.mapped_bytes();
@@ -3522,6 +3535,7 @@ void Engine::setup_experts() {
 
 void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     if (!pool_elastic || tier.nhot_active <= 0) return;
+    if (!lend_ev.empty()) return;  // the tail slots are on loan (picture encoder): they cannot be unmapped now
     CK(cudaStreamSynchronize(st));
     if (st2) CK(cudaStreamSynchronize(st2));
     if (st3) CK(cudaStreamSynchronize(st3));
@@ -3589,7 +3603,10 @@ bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
     const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
     if (need_kv > 0) {
-        const size_t margin = 128ull << 20;
+        // Free device memory kept after the K/V grows. hipMemGetInfo reports about 100 MiB more than the driver really has on this card, and
+        // once the VRAM is full amdgpu places new chunks in system memory (GTT): the mapped K/V then reads back wrong (2x RX 6900 XT, 128 MiB
+        // fails, 256 MiB and more pass). NCX_EKV_MARGIN_MIB overrides.
+        static const size_t margin = (std::getenv("NCX_EKV_MARGIN_MIB") ? (size_t)std::atoll(std::getenv("NCX_EKV_MARGIN_MIB")) : 384ull) << 20;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
         if (fb < need_kv + margin && r4_extra_active) {

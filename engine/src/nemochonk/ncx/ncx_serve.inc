@@ -259,6 +259,27 @@ static void ncx_park_save_dsa_stage(Engine& e, uint8_t* b, int len) {
         b += 2 * kc_b + ikc_b;
     }
     CK(cudaStreamSynchronize(e.st));
+    if (std::getenv("NCX_KV_SUM")) {  // debug: FNV-1a of every 4096 rows of each saved region, to compare two builds
+        const uint8_t* q = b - ncx_dsa_layers(e) * (2 * kc_b + ikc_b);
+        int li = 0;
+        for (const auto& l : e.L) {
+            if (l.mixer != 2) continue;
+            const size_t rb[3] = {kv_rb, kv_rb, (size_t)IDX_HD * 2};
+            const char* nm[3] = {"kc", "vc", "ikc"};
+            for (int r = 0; r < 3; ++r) {
+                std::fprintf(stderr, "[kvsum] len %d layer %d %s:", len, li, nm[r]);
+                for (int row = 0; row < len; row += 4096) {
+                    const size_t n = (size_t)std::min(4096, len - row) * rb[r];
+                    uint32_t h = 2166136261u;
+                    for (size_t i = 0; i < n; ++i) h = (h ^ q[(size_t)row * rb[r] + i]) * 16777619u;
+                    std::fprintf(stderr, " %08x", h);
+                }
+                std::fprintf(stderr, "\n");
+                q += (size_t)len * rb[r];
+            }
+            ++li;
+        }
+    }
 }
 
 static size_t ncx_park_restore_dsa_stage(Engine& e, const uint8_t* b, int saved_len, int pc) {
@@ -371,7 +392,7 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     size_t h2d_bytes = ncx_park_restore_dsa_stage(e, p.dsa_kv.data(), p.saved_len, pc);
     if (e.nxt) {  // layer split: the next stage's attention layers follow the front stage's in the snapshot
         const size_t front_b = ncx_dsa_layers(e) * ncx_dsa_kv_layer_bytes(e, p.saved_len);
-        e.nxt_w->run([&] { e.nxt->kv_ensure(pc); h2d_bytes += ncx_park_restore_dsa_stage(*e.nxt, p.dsa_kv.data() + front_b, p.saved_len, pc); });
+        e.nxt_w->run([&] { if (e.nxt->kv_elastic && !e.nxt->ensure_kv_for(pc)) { std::fprintf(stderr, "[ncx] elastic KV: out of memory restoring %d tokens on the next stage\n", pc); std::exit(5); } e.nxt->kv_ensure(pc); h2d_bytes += ncx_park_restore_dsa_stage(*e.nxt, p.dsa_kv.data() + front_b, p.saved_len, pc); });
     }
     if (e.mtp.loaded && ck.mtp_ok && p.mtp_w == e.mtp.W_mtp && !p.mtp_ring.empty()) {
         const size_t kb = (size_t)p.mtp_w * ATT_HD;

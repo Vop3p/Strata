@@ -1238,6 +1238,19 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (stop_req()) { stopped = true; break; }
         }
         e.pipe_next = false;
+        {  // NCX_PP_STATS=1: expert uploads since the previous report (this prompt's chunks, plus the last answer's promotions), per stage
+            static const bool pp_stats = std::getenv("NCX_PP_STATS") != nullptr;
+            if (pp_stats) {
+                static uint64_t last_m[2] = {0, 0}, last_b[2] = {0, 0}, last_s[2] = {0, 0};
+                int si = 0;
+                for (auto* x = &e; x && si < 2; x = x->nxt, ++si) {
+                    std::fprintf(stderr, "[ncx] pp stats: stage %d prompt %d tokens (%d new): %llu misses, %llu scratch uploads, %.2f GiB fetched; hot slots %d of %zu experts\n",
+                                 si, n, n - reused, (unsigned long long)(x->tier.misses - last_m[si]), (unsigned long long)(x->tier.scratch_fetch - last_s[si]),
+                                 (double)(x->tier.fetch_bytes - last_b[si]) / 1073741824.0, x->tier.nhot_active, x->pack.experts.size());
+                    last_m[si] = x->tier.misses; last_b[si] = x->tier.fetch_bytes; last_s[si] = x->tier.scratch_fetch;
+                }
+            }
+        }
         e.split_drain();  // stopped: the next stage finishes its chunk first
         e.fin_under_way = 0;
         e.img_active = false;

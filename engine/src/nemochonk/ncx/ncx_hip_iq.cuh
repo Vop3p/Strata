@@ -2372,12 +2372,23 @@ constexpr bool iq_has_half_scale_32() {
     return CODE == DC_IQ1_M || CODE == DC_IQ2_XS || CODE == DC_IQ2_S || CODE == DC_R4_IQ2_16 || CODE == DC_R4_IQ1_16;
 }
 
+// NCX_HIP_IQ_2D_COLWAVE=1 (off by default): in the 2D kernels a wave owns 8 token columns and skips the dot products
+// when all of them are padding; the per-output arithmetic is unchanged.
+inline int iq_2d_colwave() {
+    static const int v = []() {
+        const int on = std::getenv("NCX_HIP_IQ_2D_COLWAVE") ? std::atoi(std::getenv("NCX_HIP_IQ_2D_COLWAVE")) : 0;
+        if (on) std::fprintf(stderr, "[ncx] NCX_HIP_IQ_2D_COLWAVE=1: 2D expert kernels skip the dot products of all-padding waves\n");
+        return on;
+    }();
+    return v;
+}
+
 template <int CODE, bool COMPACT = false>
 __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_2d_sdot4_r2(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const int8_t* __restrict__ zq, const float* __restrict__ zsc, int K10, float clamp_scale,
-    int8_t* __restrict__ aq, float* __restrict__ asc) {
+    int8_t* __restrict__ aq, float* __restrict__ asc, int colwave = 0) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
     constexpr int SBB = sb_bytes_const(CODE);
     constexpr bool HALF_SC = iq_has_half_scale_32<CODE>();
@@ -2396,8 +2407,8 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_2d_sdot4_r2(
     alignas(16) __shared__ float hs[64][128];
 
     const int tid = threadIdx.x;
-    const int tm = tid & 15;   // 4 tokens: tm*4 .. tm*4+3
-    const int tn = tid >> 4;   // 4 rows:   tn*4 .. tn*4+3
+    const int tm = colwave ? (tid >> 4) : (tid & 15);   // 4 tokens: tm*4 .. tm*4+3
+    const int tn = colwave ? (tid & 15) : (tid >> 4);   // 4 rows:   tn*4 .. tn*4+3
     const int rm = tid >> 2;   // 0..63
     const int rl = tid & 3;    // 0..3 (8 elements per thread)
 
@@ -2460,6 +2471,182 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_2d_sdot4_r2(
             const int next_buf = buf ^ 1;
             if (k32 + 1 < 24) load_tile(k32 + 1, nxq, nasc, nw0, nw1, nws);
 
+            // colwave: a wave owns 8 token columns (not all 64), so a wave whose columns are all padding skips the dot products
+            if (!colwave || tm * 4 < cnt) {
+                float asc_r[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) asc_r[i] = s_asc[buf][tm * 4 + i];
+
+                if constexpr (HALF_SC) {
+                    #pragma unroll
+                    for (int hh = 0; hh < 2; ++hh) {
+                        int32_t iacc[4][4];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const int kk = hh * 4 + k;
+                            int a[4], b[4];
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) a[i] = sa[buf][kk][tm * 4 + i];
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) b[j] = sw[buf][kk][tn * 4 + j];
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                #pragma unroll
+                                for (int j = 0; j < 4; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
+                        }
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float ws = s_wsc[buf][hh][tn * 4 + j];
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) acc[i][j] = fmaf(asc_r[i] * ws, static_cast<float>(iacc[i][j]), acc[i][j]);
+                        }
+                    }
+                } else {
+                    int32_t iacc[4][4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        int a[4], b[4];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) a[i] = sa[buf][k][tm * 4 + i];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) b[j] = sw[buf][k][tn * 4 + j];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float ws = s_wsc[buf][0][tn * 4 + j];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) acc[i][j] = fmaf(asc_r[i] * ws, static_cast<float>(iacc[i][j]), acc[i][j]);
+                    }
+                }
+            }
+            if (k32 + 1 < 24) {
+                store_tile(next_buf, nxq, nasc, nw0, nw1, nws);
+                __syncthreads();
+                buf = next_buf;
+            }
+        }
+
+        // Write activated values into hs[64][128]
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m = tm * 4 + i;
+            if (m < cnt) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    hs[m][npass * 64 + tn * 4 + j] = act_relu2(acc[i][j], clamp_scale);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Fused quant128 epilogue: 8 warps quantize cnt rows of 128 activated floats -> aq + asc
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int q = warp; q < cnt; q += 8) {
+        const int p = COMPACT ? (s0 + q) : s_ord[q];
+        const float4 hv = *reinterpret_cast<const float4*>(&hs[q][lane * 4]);
+        float v[4] = {hv.x, hv.y, hv.z, hv.w};
+        float sc;
+        uint32_t wh, wl;
+        sm86q::quant128<false>(v, sc, wh, wl);
+        *reinterpret_cast<uint32_t*>(aq + static_cast<size_t>(p) * 4096u + static_cast<size_t>(chunk) * 128u + lane * 4) = wh;
+        if (lane == 0) asc[static_cast<size_t>(p) * 32u + static_cast<size_t>(chunk)] = sc;
+    }
+#endif
+}
+
+template <int CODE, bool COMPACT = false>
+__global__ void __launch_bounds__(256, 2) k_expert_iq_w2_2d_sdot4_r2(
+    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+    const int8_t* __restrict__ aq, const float* __restrict__ asc, float* __restrict__ y, int colwave = 0) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+    constexpr int ROWS = 768;
+    constexpr int SBB = sb_bytes_const(CODE);
+    constexpr bool HALF_SC = iq_has_half_scale_32<CODE>();
+    const int it = static_cast<int>(blockIdx.y);
+    if (it >= *ng) return;
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const ExpDesc d = tab[wl_e[it]];
+    if (d.base == nullptr) return;
+    const uint8_t* base = d.base + d.w2off;
+
+    __shared__ int s_p[64];
+    __shared__ int32_t sa[2][8][68];
+    __shared__ int32_t sw[2][8][68];
+    __shared__ float s_asc[2][64];
+    __shared__ float s_wsc[2][HALF_SC ? 2 : 1][64];
+
+    const int tid = threadIdx.x;
+    const int tm = colwave ? (tid >> 4) : (tid & 15);
+    const int tn = colwave ? (tid & 15) : (tid >> 4);
+    const int rm = tid >> 2;
+    const int rl = tid & 3;
+    const int r_tile = static_cast<int>(blockIdx.x) * 64;
+
+    if (tid < cnt) s_p[tid] = COMPACT ? (s0 + tid) : order[s0 + tid];
+    __syncthreads();
+
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+
+    auto load_tile = [&](int k32, int2& xq_out, float& asc_out, int& w0_out, int& w1_out, float& ws_out) {
+        const int sbi = k32 >> 3;
+        const int ib = k32 & 7;
+        if (rm < cnt) {
+            const int p_src = s_p[rm];
+            xq_out = *reinterpret_cast<const int2*>(aq + static_cast<size_t>(p_src) * 4096u + k32 * 32 + rl * 8);
+            if (rl == 0) asc_out = asc[static_cast<size_t>(p_src) * 32u + (k32 >> 2)];
+        } else {
+            xq_out = make_int2(0, 0);
+            if (rl == 0) asc_out = 0.0f;
+        }
+        const uint8_t* sb = base + (static_cast<size_t>(r_tile + rm) * 16u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+        float wm;
+        dec8_i8<CODE>(sb, ib * 4 + rl, w0_out, w1_out, ws_out, wm);
+    };
+    auto store_tile = [&](int buf, const int2& xq_in, float asc_in, int w0_in, int w1_in, float ws_in) {
+        sa[buf][rl * 2 + 0][rm] = xq_in.x;
+        sa[buf][rl * 2 + 1][rm] = xq_in.y;
+        if (rl == 0) s_asc[buf][rm] = asc_in;
+        sw[buf][rl * 2 + 0][rm] = w0_in;
+        sw[buf][rl * 2 + 1][rm] = w1_in;
+        if constexpr (HALF_SC) {
+            if (rl == 0) s_wsc[buf][0][rm] = ws_in;
+            if (rl == 2) s_wsc[buf][1][rm] = ws_in;
+        } else {
+            if (rl == 0) s_wsc[buf][0][rm] = ws_in;
+        }
+    };
+
+    int2 nxq; float nasc = 0.0f, nws = 0.0f; int nw0 = 0, nw1 = 0;
+    load_tile(0, nxq, nasc, nw0, nw1, nws);
+    store_tile(0, nxq, nasc, nw0, nw1, nws);
+    __syncthreads();
+
+    int buf = 0;
+    #pragma unroll 1
+    for (int k32 = 0; k32 < 128; ++k32) {
+        const int next_buf = buf ^ 1;
+        if (k32 + 1 < 128) load_tile(k32 + 1, nxq, nasc, nw0, nw1, nws);
+
+        // colwave: a wave owns 8 token columns (not all 64), so a wave whose columns are all padding skips the dot products
+        if (!colwave || tm * 4 < cnt) {
             float asc_r[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i) asc_r[i] = s_asc[buf][tm * 4 + i];
@@ -2516,176 +2703,6 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_2d_sdot4_r2(
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) acc[i][j] = fmaf(asc_r[i] * ws, static_cast<float>(iacc[i][j]), acc[i][j]);
                 }
-            }
-            if (k32 + 1 < 24) {
-                store_tile(next_buf, nxq, nasc, nw0, nw1, nws);
-                __syncthreads();
-                buf = next_buf;
-            }
-        }
-
-        // Write activated values into hs[64][128]
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int m = tm * 4 + i;
-            if (m < cnt) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    hs[m][npass * 64 + tn * 4 + j] = act_relu2(acc[i][j], clamp_scale);
-                }
-            }
-        }
-        __syncthreads();
-    }
-
-    // Fused quant128 epilogue: 8 warps quantize cnt rows of 128 activated floats -> aq + asc
-    const int warp = tid >> 5, lane = tid & 31;
-    for (int q = warp; q < cnt; q += 8) {
-        const int p = COMPACT ? (s0 + q) : s_ord[q];
-        const float4 hv = *reinterpret_cast<const float4*>(&hs[q][lane * 4]);
-        float v[4] = {hv.x, hv.y, hv.z, hv.w};
-        float sc;
-        uint32_t wh, wl;
-        sm86q::quant128<false>(v, sc, wh, wl);
-        *reinterpret_cast<uint32_t*>(aq + static_cast<size_t>(p) * 4096u + static_cast<size_t>(chunk) * 128u + lane * 4) = wh;
-        if (lane == 0) asc[static_cast<size_t>(p) * 32u + static_cast<size_t>(chunk)] = sc;
-    }
-#endif
-}
-
-template <int CODE, bool COMPACT = false>
-__global__ void __launch_bounds__(256, 2) k_expert_iq_w2_2d_sdot4_r2(
-    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
-    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
-    const int8_t* __restrict__ aq, const float* __restrict__ asc, float* __restrict__ y) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
-    constexpr int ROWS = 768;
-    constexpr int SBB = sb_bytes_const(CODE);
-    constexpr bool HALF_SC = iq_has_half_scale_32<CODE>();
-    const int it = static_cast<int>(blockIdx.y);
-    if (it >= *ng) return;
-    const int cnt = wl_c[it], s0 = wl_s[it];
-    const ExpDesc d = tab[wl_e[it]];
-    if (d.base == nullptr) return;
-    const uint8_t* base = d.base + d.w2off;
-
-    __shared__ int s_p[64];
-    __shared__ int32_t sa[2][8][68];
-    __shared__ int32_t sw[2][8][68];
-    __shared__ float s_asc[2][64];
-    __shared__ float s_wsc[2][HALF_SC ? 2 : 1][64];
-
-    const int tid = threadIdx.x;
-    const int tm = tid & 15;
-    const int tn = tid >> 4;
-    const int rm = tid >> 2;
-    const int rl = tid & 3;
-    const int r_tile = static_cast<int>(blockIdx.x) * 64;
-
-    if (tid < cnt) s_p[tid] = COMPACT ? (s0 + tid) : order[s0 + tid];
-    __syncthreads();
-
-    float acc[4][4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
-
-    auto load_tile = [&](int k32, int2& xq_out, float& asc_out, int& w0_out, int& w1_out, float& ws_out) {
-        const int sbi = k32 >> 3;
-        const int ib = k32 & 7;
-        if (rm < cnt) {
-            const int p_src = s_p[rm];
-            xq_out = *reinterpret_cast<const int2*>(aq + static_cast<size_t>(p_src) * 4096u + k32 * 32 + rl * 8);
-            if (rl == 0) asc_out = asc[static_cast<size_t>(p_src) * 32u + (k32 >> 2)];
-        } else {
-            xq_out = make_int2(0, 0);
-            if (rl == 0) asc_out = 0.0f;
-        }
-        const uint8_t* sb = base + (static_cast<size_t>(r_tile + rm) * 16u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
-        float wm;
-        dec8_i8<CODE>(sb, ib * 4 + rl, w0_out, w1_out, ws_out, wm);
-    };
-    auto store_tile = [&](int buf, const int2& xq_in, float asc_in, int w0_in, int w1_in, float ws_in) {
-        sa[buf][rl * 2 + 0][rm] = xq_in.x;
-        sa[buf][rl * 2 + 1][rm] = xq_in.y;
-        if (rl == 0) s_asc[buf][rm] = asc_in;
-        sw[buf][rl * 2 + 0][rm] = w0_in;
-        sw[buf][rl * 2 + 1][rm] = w1_in;
-        if constexpr (HALF_SC) {
-            if (rl == 0) s_wsc[buf][0][rm] = ws_in;
-            if (rl == 2) s_wsc[buf][1][rm] = ws_in;
-        } else {
-            if (rl == 0) s_wsc[buf][0][rm] = ws_in;
-        }
-    };
-
-    int2 nxq; float nasc = 0.0f, nws = 0.0f; int nw0 = 0, nw1 = 0;
-    load_tile(0, nxq, nasc, nw0, nw1, nws);
-    store_tile(0, nxq, nasc, nw0, nw1, nws);
-    __syncthreads();
-
-    int buf = 0;
-    #pragma unroll 1
-    for (int k32 = 0; k32 < 128; ++k32) {
-        const int next_buf = buf ^ 1;
-        if (k32 + 1 < 128) load_tile(k32 + 1, nxq, nasc, nw0, nw1, nws);
-
-        float asc_r[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) asc_r[i] = s_asc[buf][tm * 4 + i];
-
-        if constexpr (HALF_SC) {
-            #pragma unroll
-            for (int hh = 0; hh < 2; ++hh) {
-                int32_t iacc[4][4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const int kk = hh * 4 + k;
-                    int a[4], b[4];
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) a[i] = sa[buf][kk][tm * 4 + i];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) b[j] = sw[buf][kk][tn * 4 + j];
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float ws = s_wsc[buf][hh][tn * 4 + j];
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) acc[i][j] = fmaf(asc_r[i] * ws, static_cast<float>(iacc[i][j]), acc[i][j]);
-                }
-            }
-        } else {
-            int32_t iacc[4][4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                int a[4], b[4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) a[i] = sa[buf][k][tm * 4 + i];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) b[j] = sw[buf][k][tn * 4 + j];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
-            }
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float ws = s_wsc[buf][0][tn * 4 + j];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) acc[i][j] = fmaf(asc_r[i] * ws, static_cast<float>(iacc[i][j]), acc[i][j]);
             }
         }
         if (k32 + 1 < 128) {
@@ -2795,7 +2812,7 @@ inline void launch_w1_r2_bkt_2d(const ExpDesc* tab, const int* order, const int*
                                 int stride, const int* ng, int np, const int8_t* zq, const float* zsc, int K10, float clamp_scale,
                                 int8_t* aq, float* asc, cudaStream_t st) {
     const int g1 = np / 9 + 1;
-    if (np > 8) k_expert_iq_w1_2d_sdot4_r2<CODE, false><<<dim3(4096 / 128, g1), 256, 0, st>>>(tab, order, b_e + stride, b_s + stride, b_c + stride, ng + 1, zq, zsc, K10, clamp_scale, aq, asc);
+    if (np > 8) k_expert_iq_w1_2d_sdot4_r2<CODE, false><<<dim3(4096 / 128, g1), 256, 0, st>>>(tab, order, b_e + stride, b_s + stride, b_c + stride, ng + 1, zq, zsc, K10, clamp_scale, aq, asc, iq_2d_colwave());
 }
 
 template <int CODE>
@@ -2804,7 +2821,7 @@ inline void launch_w2_r2_bkt(const ExpDesc* tab, const int* order, const int* b_
     const int g0 = std::min(512, np);
     const int g1 = np / 9 + 1;
     k_expert_iq_w2_r2_hip<CODE><<<dim3(768 / 16, g0), 256, 0, st>>>(tab, order, b_e, b_s, b_c, ng + 0, aq, as, y);
-    if (np > 8) k_expert_iq_w2_2d_sdot4_r2<CODE, false><<<dim3(768 / 64, g1), 256, 0, st>>>(tab, order, b_e + stride, b_s + stride, b_c + stride, ng + 1, aq, as, y);
+    if (np > 8) k_expert_iq_w2_2d_sdot4_r2<CODE, false><<<dim3(768 / 64, g1), 256, 0, st>>>(tab, order, b_e + stride, b_s + stride, b_c + stride, ng + 1, aq, as, y, iq_2d_colwave());
 }
 
 struct IqGrpBuf {

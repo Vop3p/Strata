@@ -1057,7 +1057,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 #endif
         const bool allow_super_serve = serve_super_env && (pp_main_end - o) > tmax;
         // P07/P15: pass allow_super=true ONLY when server super-batching can actually run (never waste ~1.96 GiB of hot experts on unused buffers).
-        const int ppc = e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
+        int ppc = e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
+        {  // NCX_PP_SHORT=N with NCX_PP_LONG_MIN=M (default 24576): a prompt with fewer than M new tokens is read in chunks of at most N rows.
+           // A two-stage layer split pays one chunk of pipeline fill and drain, so short prompts want smaller chunks than the engine's Tmax.
+            static const int pp_short = std::getenv("NCX_PP_SHORT") ? std::atoi(std::getenv("NCX_PP_SHORT")) : 0;
+            static const int pp_long_min = std::getenv("NCX_PP_LONG_MIN") ? std::atoi(std::getenv("NCX_PP_LONG_MIN")) : 24576;
+            static bool said = false;
+            if (pp_short > 0 && !said) { said = true; std::fprintf(stderr, "[ncx] NCX_PP_SHORT=%d: prompts under %d new tokens read in chunks of at most %d rows (engine Tmax %d)\n", pp_short, pp_long_min, pp_short, e.Tmax); }
+            if (pp_short > 0 && !e.pp_on && pp_main_end - o < pp_long_min) ppc = std::min(ppc, pp_short);
+        }
         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
             if (!prefix_cache || pos_len < 16 || live.size() < (size_t)pos_len) return;
             std::vector<NcxImgSig> c_imgs;

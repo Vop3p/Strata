@@ -696,6 +696,7 @@ struct Engine {
         std::vector<int> slots;
     };
     bool pp_lm_on = false;
+    int fq_site = 1;  // NCX_FQ_MODE probe: which trunk site the next trunk_f16 call belongs to
     bool pp_super_had_prev = false;
     int pp_super_T = 0;              // super-batch token capacity (>= pp_T; S = ceil(pp_super_T / pp_T) chunks)
     size_t pp_borrow_start = 0;      // byte offset of borrowed tail in tier.d_pool
@@ -1344,9 +1345,21 @@ struct Engine {
 #else
         (void)ld_y; (void)y_off; (void)a16_ready;
 #endif
+        pp_shape_note("bf16 x bf16 -> bf16 (BBS)", M, N, K);
         nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
     }
+    // NCX_PP_STATS=1: name the first few (N, K) shapes of prompt-sized products that still take the plain bf16 rocBLAS path
+    static void pp_shape_note(const char* what, int M, int N, int K) {
+        static const bool on = std::getenv("NCX_PP_STATS") != nullptr;
+        if (!on || M <= 8) return;
+        static std::mutex mu;
+        static std::map<std::pair<long long, const char*>, unsigned long long> seen;
+        std::lock_guard<std::mutex> lk(mu);
+        auto& c = seen[{(long long)N * 1000000 + K, what}];
+        if (c++ == 0 && seen.size() <= 16) std::fprintf(stderr, "[ncx] pp stats: %s product N=%d K=%d (first seen with M=%d)\n", what, N, K, M);
+    }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
+        pp_shape_note("bf16 x bf16 -> f32 (BSS)", M, N, K);
         nc_bf16_linear_f32(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, false));
     }
 
@@ -1446,6 +1459,19 @@ struct Engine {
         __half* w16 = reinterpret_cast<__half*>(wscr);
         ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
         if (!a16_ready) ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        {  // NCX_FQ_MODE (probe, off by default): feed this GEMM the activations an int8 path would see. NCX_FQ_SITES bit 0 = GDP input
+           // projections, bit 1 = other bf16-out trunk linears, bit 2 = f32-out linears; NCX_FQ_BLOCK values share one scale (default 32).
+            static const int fq_mode = std::getenv("NCX_FQ_MODE") ? std::atoi(std::getenv("NCX_FQ_MODE")) : 0;
+            static const int fq_sites = std::getenv("NCX_FQ_SITES") ? std::atoi(std::getenv("NCX_FQ_SITES")) : 3;
+            static const int fq_blk = std::getenv("NCX_FQ_BLOCK") ? std::atoi(std::getenv("NCX_FQ_BLOCK")) : 32;
+            static const float fq_thr = std::getenv("NCX_FQ_THR") ? (float)std::atof(std::getenv("NCX_FQ_THR")) : 6.0f;
+            const int site = yf ? 2 : fq_site;
+            if (fq_mode > 0 && !a16_ready && ((fq_sites >> site) & 1) && fq_blk > 0 && (w.K % fq_blk) == 0) {
+                static unsigned said = 0;
+                if (!((said >> site) & 1)) { said |= 1u << site; std::fprintf(stderr, "[ncx] NCX_FQ_MODE=%d: site %d activations requantized (block %d, thr %.1f), first shape N=%d K=%d M=%d\n", fq_mode, site, fq_blk, fq_thr, w.N, w.K, M); }
+                ncx::launch_fakequant_h(a16, (size_t)M * w.K, fq_blk, fq_mode, fq_thr, st);
+            }
+        }
         cublasSetStream(cb, st);
         const float one = 1.0f, zero = 0.0f;
         const int nsl = (int)std::min<size_t>((size_t)w.N, (c16_cap / (size_t)M) & ~(size_t)7);
@@ -1502,7 +1528,9 @@ struct Engine {
         if (need > wscratch_elems) return false;
         if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, need));
         const int col[4] = {0, DQ, DQ + DK, DQ + DK + DV};
-        if (!trunk_f16(p[0], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[0], false)) return false;
+        fq_site = 0;
+        if (!trunk_f16(p[0], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[0], false)) { fq_site = 1; return false; }
+        fq_site = 1;
         for (int i = 1; i < 4; ++i)
             if (!trunk_f16(p[i], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[i], true)) return false;
         bf16_linear(d_normed, p[4].bf, dst, T, DD, H, GDP_FUSED, DQ + DK + DV + DG, true);
@@ -1549,6 +1577,7 @@ struct Engine {
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
             if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
             ncx::launch_dequant_qsub(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, d_wscratch, st);
+            pp_shape_note("qlin dequant -> bf16 (BBS)", M, w.N, w.K);
             nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
             return;
         }

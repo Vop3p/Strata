@@ -133,6 +133,9 @@ void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, cons
                            int N, int K, bool fwht, __half* out, cudaStream_t st);
 #endif
 void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st);
+#if defined(STRATA_USE_HIP)
+void launch_fakequant_h(__half* a, size_t n, int blk, int mode, float thr, cudaStream_t st);  // accuracy probe, see NCX_FQ_MODE
+#endif
 void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st);
 void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y, cudaStream_t st);
 #if defined(STRATA_USE_HIP)

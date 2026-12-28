@@ -2377,7 +2377,7 @@ constexpr bool iq_has_half_scale_32() {
 inline int iq_2d_colwave() {
     static const int v = []() {
         const int on = std::getenv("NCX_HIP_IQ_2D_COLWAVE") ? std::atoi(std::getenv("NCX_HIP_IQ_2D_COLWAVE")) : 0;
-        if (on) std::fprintf(stderr, "[ncx] NCX_HIP_IQ_2D_COLWAVE=1: 2D expert kernels skip the dot products of all-padding waves\n");
+        if (on) std::fprintf(stderr, "[ncx] NCX_HIP_IQ_2D_COLWAVE=%d: 2D expert kernels skip the dot products of all-padding waves%s\n", on, on == 2 ? " (TIMING PROBE: no dot products, output is wrong)" : on == 4 ? " (TIMING PROBE: kernels return at once, output is wrong)" : "");
         return on;
     }();
     return v;
@@ -2407,6 +2407,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_2d_sdot4_r2(
     alignas(16) __shared__ float hs[64][128];
 
     const int tid = threadIdx.x;
+    if (colwave == 4) return;   // timing probe: launch and grouping only
     const int tm = colwave ? (tid >> 4) : (tid & 15);   // 4 tokens: tm*4 .. tm*4+3
     const int tn = colwave ? (tid & 15) : (tid >> 4);   // 4 rows:   tn*4 .. tn*4+3
     const int rm = tid >> 2;   // 0..63
@@ -2472,7 +2473,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_2d_sdot4_r2(
             if (k32 + 1 < 24) load_tile(k32 + 1, nxq, nasc, nw0, nw1, nws);
 
             // colwave: a wave owns 8 token columns (not all 64), so a wave whose columns are all padding skips the dot products
-            if (!colwave || tm * 4 < cnt) {
+            if (colwave != 2 && (!colwave || tm * 4 < cnt)) {   // colwave 2: timing probe, no dot products at all
                 float asc_r[4];
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) asc_r[i] = s_asc[buf][tm * 4 + i];
@@ -2590,6 +2591,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_2d_sdot4_r2(
     __shared__ float s_wsc[2][HALF_SC ? 2 : 1][64];
 
     const int tid = threadIdx.x;
+    if (colwave == 4) return;   // timing probe: launch and grouping only
     const int tm = colwave ? (tid >> 4) : (tid & 15);
     const int tn = colwave ? (tid & 15) : (tid >> 4);
     const int rm = tid >> 2;
@@ -2646,7 +2648,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_2d_sdot4_r2(
         if (k32 + 1 < 128) load_tile(k32 + 1, nxq, nasc, nw0, nw1, nws);
 
         // colwave: a wave owns 8 token columns (not all 64), so a wave whose columns are all padding skips the dot products
-        if (!colwave || tm * 4 < cnt) {
+        if (colwave != 2 && (!colwave || tm * 4 < cnt)) {   // colwave 2: timing probe, no dot products at all
             float asc_r[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i) asc_r[i] = s_asc[buf][tm * 4 + i];
@@ -2838,6 +2840,39 @@ struct IqGrpBuf {
 };
 static thread_local IqGrpBuf g_iq_grp;
 
+// NCX_PP_STATS=1: how many weight decodes one grouped MoE pass costs (2D groups + small groups) against the number of
+// experts it touches. Synchronizes the stream to read the group list back: statistics only, never time a run with it.
+inline void iq_grp_stats(const int* b_e, const int* b_c, int stride, const int* d_ng, cudaStream_t st, int np, int cur_T) {
+    static std::mutex mu;
+    static unsigned long long calls = 0, s_np = 0, s_T = 0, s_n0 = 0, s_n1 = 0, s_act = 0, s_c1 = 0, s_h[6] = {0, 0, 0, 0, 0, 0}, s_d[4] = {0, 0, 0, 0};
+    cudaStreamSynchronize(st);
+    int ng[2] = {0, 0};
+    if (cudaMemcpy(ng, d_ng, sizeof(ng), cudaMemcpyDeviceToHost) != cudaSuccess) { (void)cudaGetLastError(); return; }
+    std::vector<int> e0(ng[0] + 1), c0(ng[0] + 1), e1(ng[1] + 1), c1(ng[1] + 1);
+    if (ng[0] > 0) { cudaMemcpy(e0.data(), b_e, sizeof(int) * ng[0], cudaMemcpyDeviceToHost); cudaMemcpy(c0.data(), b_c, sizeof(int) * ng[0], cudaMemcpyDeviceToHost); }
+    if (ng[1] > 0) { cudaMemcpy(e1.data(), b_e + stride, sizeof(int) * ng[1], cudaMemcpyDeviceToHost); cudaMemcpy(c1.data(), b_c + stride, sizeof(int) * ng[1], cudaMemcpyDeviceToHost); }
+    int tot[512] = {0};
+    unsigned long long big_tok = 0;
+    for (int i = 0; i < ng[0]; ++i) tot[e0[i] & 511] += c0[i];
+    for (int i = 0; i < ng[1]; ++i) { tot[e1[i] & 511] += c1[i]; big_tok += c1[i]; }
+    std::lock_guard<std::mutex> lk(mu);
+    ++calls; s_np += np; s_T += cur_T; s_n0 += ng[0]; s_n1 += ng[1]; s_c1 += big_tok;
+    for (int e = 0; e < 512; ++e) {
+        const int c = tot[e];
+        if (c <= 0) continue;
+        ++s_act;
+        ++s_h[c <= 16 ? 0 : c <= 64 ? 1 : c <= 128 ? 2 : c <= 256 ? 3 : c <= 512 ? 4 : 5];
+        // decodes one expert would cost if one decode served up to 64 / 128 / 256 / 512 tokens
+        s_d[0] += (c + 63) / 64; s_d[1] += (c + 127) / 128; s_d[2] += (c + 255) / 256; s_d[3] += (c + 511) / 512;
+    }
+    if (calls % 128 == 0)
+        std::fprintf(stderr, "[ncx] pp stats: MoE groups after %llu passes: avg T %.0f pairs %.0f | experts touched %.1f | decodes now %.1f (2D %.1f avg %.1f tok + small %.1f) | "
+                     "one decode per 64/128/256/512 tok would be %.1f/%.1f/%.1f/%.1f | experts by tokens <=16 %.1f, <=64 %.1f, <=128 %.1f, <=256 %.1f, <=512 %.1f, more %.1f\n",
+                     calls, (double)s_T / calls, (double)s_np / calls, (double)s_act / calls, (double)(s_n0 + s_n1) / calls, (double)s_n1 / calls, s_n1 ? (double)s_c1 / s_n1 : 0.0, (double)s_n0 / calls,
+                     (double)s_d[0] / calls, (double)s_d[1] / calls, (double)s_d[2] / calls, (double)s_d[3] / calls,
+                     (double)s_h[0] / calls, (double)s_h[1] / calls, (double)s_h[2] / calls, (double)s_h[3] / calls, (double)s_h[4] / calls, (double)s_h[5] / calls);
+}
+
 inline bool try_launch_expert_pairs_iq_hip(
     const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
     ExpertScratch& sc, cudaStream_t st, int mode, int cur_T) {
@@ -2929,6 +2964,8 @@ inline bool try_launch_expert_pairs_iq_hip(
                     }
                     k_group_pairs_r2_bkt2<false><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, nullptr, b_e, b_s, b_c, stride, gs.ng, small_2d,
                                                                     det_order ? gs.bm : nullptr, bm_w, K10);
+                    static const bool grp_stats = std::getenv("NCX_PP_STATS") != nullptr && std::getenv("NCX_PP_GROUPS") != nullptr;
+                    if (grp_stats) iq_grp_stats(b_e, b_c, stride, gs.ng, st, np, cur_T);
                     NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_r2_bkt_small, tab, gs.order, b_e, b_s, b_c, gs.ng, np, gs.zq, gs.zsc, K10, clamp_scale, sc.aq, sc.as, st);
                     NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_r2_bkt_2d, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, gs.zq, gs.zsc, K10, clamp_scale, sc.aq, sc.as, st);
                     if (g_probe) g_probe("x_w1");

@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <mutex>
 #include "ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
 
 
@@ -1247,6 +1248,31 @@ __global__ void k_bf16_to_h_hip(const __nv_bfloat16* __restrict__ x, __half* __r
 }
 void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st) {
     if (n) k_bf16_to_h_hip<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(x, out, n);
+}
+// Probe only (NCX_FQ_MODE): rewrite FP16 activations as what an int8 activation path would see, so the accuracy cost of an
+// int8 trunk can be measured on the existing FP16 GEMM. One thread owns one block of `blk` values of one token (scale = max|x| / 127).
+// mode 1: one int8 code per value. mode 2: two int8 codes (the second holds the residual at 1/254 of the first step).
+// mode 3: like 1, but a block whose largest value is more than `thr` times its mean |x| gets the residual code too.
+__global__ void k_fakequant_h_hip(__half* __restrict__ a, size_t nblk, int blk, int mode, float thr) {
+    const size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= nblk) return;
+    __half* p = a + b * (size_t)blk;
+    float mx = 0.f, sum = 0.f;
+    for (int i = 0; i < blk; ++i) { const float v = fabsf(__half2float(p[i])); mx = fmaxf(mx, v); sum += v; }
+    if (!(mx > 0.f)) return;
+    const float sc = mx / 127.f, inv = 127.f / mx;
+    const bool two = mode == 2 || (mode == 3 && mx * (float)blk > thr * sum);
+    for (int i = 0; i < blk; ++i) {
+        const float v = __half2float(p[i]);
+        const float q1 = rintf(v * inv);
+        float r = q1 * sc;
+        if (two) r += fminf(fmaxf(rintf((v - r) * inv * 254.f), -127.f), 127.f) * (sc / 254.f);
+        p[i] = __float2half_rn(r);
+    }
+}
+void launch_fakequant_h(__half* a, size_t n, int blk, int mode, float thr, cudaStream_t st) {
+    const size_t nblk = n / (size_t)blk;
+    if (nblk) k_fakequant_h_hip<<<(unsigned)((nblk + 255) / 256), 256, 0, st>>>(a, nblk, blk, mode, thr);
 }
 template <typename OutT>
 __global__ void k_slice_out_hip(const float* __restrict__ c, int M, int nn, int N, int n0, OutT* __restrict__ y) {

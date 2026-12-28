@@ -2713,17 +2713,29 @@ template <bool COMPACT>
 __global__ void k_group_pairs_r2_bkt2(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl, int np,
     int* __restrict__ order, int* __restrict__ p2c,
-    int* __restrict__ wl_e, int* __restrict__ wl_s, int* __restrict__ wl_c, int stride, int* __restrict__ ng2, int small) {
+    int* __restrict__ wl_e, int* __restrict__ wl_s, int* __restrict__ wl_c, int stride, int* __restrict__ ng2, int small,
+    unsigned* __restrict__ bm = nullptr, int bm_w = 0, int K10 = 1) {
+    // bm (512 x bm_w words, one bit per token and expert): when given, a pair's slot inside its expert's run is its
+    // rank by token index, so the split of a run into 64-token groups and a small tail no longer depends on which
+    // thread wins the atomicAdd below. Without it the order (and so which tokens take the small-group kernel, whose
+    // FP32 summation order differs from the 2D kernel's) changes from run to run.
     __shared__ int cnt[512], start[512], fill[512];
     const int tid = threadIdx.x;
     for (int e = tid; e < 512; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
     if constexpr (COMPACT) {
         for (int i = tid; i < np; i += blockDim.x) p2c[i] = -1;
     }
+    if (bm) {
+        for (int i = tid; i < 512 * bm_w; i += blockDim.x) bm[i] = 0u;
+    }
     __syncthreads();
     for (int i = tid; i < np; i += blockDim.x) {
-        const int e = ids[pl ? pl[i] : i];
-        if (tab[e].base != nullptr) atomicAdd(&cnt[e], 1);
+        const int p = pl ? pl[i] : i;
+        const int e = ids[p];
+        if (tab[e].base != nullptr) {
+            atomicAdd(&cnt[e], 1);
+            if (bm) { const int tok = p / K10; atomicOr(&bm[e * bm_w + (tok >> 5)], 1u << (tok & 31)); }
+        }
     }
     __syncthreads();
     if (tid == 0) {
@@ -2752,7 +2764,16 @@ __global__ void k_group_pairs_r2_bkt2(
         const int p = pl ? pl[i] : i;
         const int e = ids[p];
         if (tab[e].base != nullptr) {
-            const int dst = start[e] + atomicAdd(&fill[e], 1);
+            int dst;
+            if (bm) {
+                const int tok = p / K10;
+                const unsigned* row = bm + e * bm_w;
+                int rank = __popc(row[tok >> 5] & ((1u << (tok & 31)) - 1u));
+                for (int w = 0; w < (tok >> 5); ++w) rank += __popc(row[w]);
+                dst = start[e] + rank;
+            } else {
+                dst = start[e] + atomicAdd(&fill[e], 1);
+            }
             order[dst] = p;
             if constexpr (COMPACT) p2c[p] = dst;
         }
@@ -2795,6 +2816,8 @@ struct IqGrpBuf {
     int cap1 = 0;
     int cap2 = 0;
     int zcap = 0;
+    unsigned* bm = nullptr;  // 512 x bm_cap words: token bitmap per expert for the reproducible 2D group order
+    int bm_cap = 0;
 };
 static thread_local IqGrpBuf g_iq_grp;
 
@@ -2879,7 +2902,16 @@ inline bool try_launch_expert_pairs_iq_hip(
                     int* b_s = gs.wl + 3 * stride;
                     int* b_c = gs.wl + 6 * stride;
                     k_quant_zb_hip<<<cur_T, 96, 0, st>>>(sc.z, cur_T, gs.zq, gs.zsc);
-                    k_group_pairs_r2_bkt2<false><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, nullptr, b_e, b_s, b_c, stride, gs.ng, small_2d);
+                    // NCX_HIP_IQ_2D_ORDER=0 restores the first-come order inside an expert's run (not reproducible run to run).
+                    static const bool det_order = !std::getenv("NCX_HIP_IQ_2D_ORDER") || std::atoi(std::getenv("NCX_HIP_IQ_2D_ORDER")) != 0;
+                    const int bm_w = (cur_T + 31) / 32;
+                    if (det_order && bm_w > gs.bm_cap) {
+                        if (gs.bm) cudaFree(gs.bm);
+                        gs.bm_cap = std::max(bm_w, 64);
+                        if (cudaMalloc(&gs.bm, static_cast<size_t>(gs.bm_cap) * 512u * sizeof(unsigned)) != cudaSuccess) { (void)cudaGetLastError(); gs.bm = nullptr; gs.bm_cap = 0; }
+                    }
+                    k_group_pairs_r2_bkt2<false><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, nullptr, b_e, b_s, b_c, stride, gs.ng, small_2d,
+                                                                    det_order ? gs.bm : nullptr, bm_w, K10);
                     NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_r2_bkt_small, tab, gs.order, b_e, b_s, b_c, gs.ng, np, gs.zq, gs.zsc, K10, clamp_scale, sc.aq, sc.as, st);
                     NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_r2_bkt_2d, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, gs.zq, gs.zsc, K10, clamp_scale, sc.aq, sc.as, st);
                     if (g_probe) g_probe("x_w1");

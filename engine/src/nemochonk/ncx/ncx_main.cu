@@ -23,6 +23,10 @@
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
 #include "nc_pdl.cuh"
+#if defined(STRATA_USE_HIP)
+#include <rocblas/rocblas.h>
+#include "../../prefill/rocblas_tuning.hpp"  // the table format of tools/hip/tune_rocblas (rows: f16o N K ldy T solution)
+#endif
 
 #ifndef NCX_VERSION
 #define NCX_VERSION "0.2.35-ncx"
@@ -1326,9 +1330,11 @@ struct Engine {
                 if (nsl > 0) {
                     for (int n0 = 0; n0 < N; n0 += nsl) {
                         const int nn = std::min(nsl, N - n0);
+                        if (!rtab_gemm(nn, M, K, w16 + (size_t)n0 * K, a16, c16)) {
                         const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, a16, CUDA_R_16F, K, &zero,
                                                               c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                         if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 bf16_linear GEMM failed (%d)\n", (int)s); std::exit(2); }
+                        }
                         ncx::launch_slice_out_h_bf16(c16, M, nn, ld_y > 0 ? ld_y : N, y_off + n0, y, st);
                     }
                     return;
@@ -1350,6 +1356,83 @@ struct Engine {
     __half* d_a16 = nullptr;        // [Tmax, 12288] activation rows as FP16
     float* d_c32 = nullptr;         // GEMM tile of the output (FP32), sliced over N when M * N does not fit
     size_t c32_elems = 0;
+    static bool super_f16lin() {
+        static const bool on = [] {
+            const bool v = std::getenv("NCX_SUPER_F16LIN") && std::atoi(std::getenv("NCX_SUPER_F16LIN")) != 0;
+            if (v) std::fprintf(stderr, "[ncx] NCX_SUPER_F16LIN=1: the layer-major prefill's latent down / up projections take the FP16 product\n");
+            return v;
+        }();
+        return on;
+    }
+#if defined(STRATA_USE_HIP)
+    // NCX_ROCBLAS_TUNING=<table>: run the FP16 trunk products through the rocBLAS solution the table names for their shape, in place of
+    // rocBLAS's own pick (on gfx1030 that pick is up to 5x off the library's best below a full chunk; tools/hip/tune_rocblas makes the table,
+    // engine/src/prefill does the same for the Qwen engines). Off by default. One handle per engine: it follows the engine's stream and device.
+    struct RocTab {
+        rocblas_handle h = nullptr;
+        strata::prefill::rocblas_tuning::Table tab;
+        struct Pick { bool tuned = false; int sol = 0; };
+        std::map<std::tuple<int, int, int>, Pick> cache;  // (rows, N, K)
+        bool tried = false, on = false;
+        uint64_t tuned = 0, plain = 0, refused = 0;
+    } rtab;
+    bool rtab_init() {
+        rtab.tried = true;
+        const char* path = std::getenv("NCX_ROCBLAS_TUNING");
+        if (!path || !*path) return false;
+        if (rocblas_create_handle(&rtab.h) != rocblas_status_success) { std::fprintf(stderr, "[ncx] NCX_ROCBLAS_TUNING: no rocBLAS handle; the default kernels run\n"); return false; }
+        rocblas_set_stream(rtab.h, st);
+        char ver[128] = {0};
+        hipDeviceProp_t pr{};
+        if (rocblas_get_version_string(ver, sizeof ver) != rocblas_status_success || hipGetDeviceProperties(&pr, dev) != hipSuccess) return false;
+        std::string archn(pr.gcnArchName), tag(ver), err;
+        if (const auto c = archn.find(':'); c != std::string::npos) archn.resize(c);
+        while (!tag.empty() && tag.back() == '.') tag.pop_back();
+        if (!rtab.tab.load(path, archn, tag, err)) { std::fprintf(stderr, "[ncx] NCX_ROCBLAS_TUNING: %s (%s); the default kernels run\n", err.c_str(), path); return false; }
+        {   // rocBLAS opens its kernel library on the first product of a handle; a solution-index call before that is refused
+            uint16_t* tiny = nullptr;
+            if (hipMalloc(&tiny, 4 * 64 * 64 * 2) == hipSuccess) {
+                const float one = 1.0f, zero = 0.0f;
+                (void)hipMemsetAsync(tiny, 0, 4 * 64 * 64 * 2, st);
+                (void)rocblas_gemm_ex(rtab.h, rocblas_operation_transpose, rocblas_operation_none, 64, 64, 64, &one, tiny, rocblas_datatype_f16_r, 64, tiny + 64 * 64,
+                                      rocblas_datatype_f16_r, 64, &zero, tiny + 2 * 64 * 64, rocblas_datatype_f16_r, 64, tiny + 2 * 64 * 64, rocblas_datatype_f16_r, 64,
+                                      rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+                (void)hipStreamSynchronize(st);
+                (void)hipFree(tiny);
+            }
+        }
+        size_t nt = 0;
+        for (const auto& r : rtab.tab.rows()) nt += r.tuned ? 1 : 0;
+        std::fprintf(stderr, "[ncx] NCX_ROCBLAS_TUNING: FP16 trunk products follow the table (%zu rows, %zu with a solution, %s, rocBLAS %s, device %d)\n",
+                     rtab.tab.rows().size(), nt, archn.c_str(), tag.c_str(), dev);
+        rtab.on = true;
+        return true;
+    }
+    // C[nn x M] (FP16, ld nn) = W[nn x K]^T-form product, as the cublasGemmEx call it replaces. False = not launched: the caller runs the default kernel.
+    bool rtab_gemm(int nn, int M, int K, const __half* w16, const __half* a16, __half* c16) {
+        if (!rtab.tried) rtab_init();
+        if (!rtab.on) return false;
+        const auto key = std::make_tuple(M, nn, K);
+        auto it = rtab.cache.find(key);
+        if (it == rtab.cache.end()) {
+            RocTab::Pick pk;
+            if (const auto* row = rtab.tab.closest(nn, K, nn, M); row && row->tuned) { pk.tuned = true; pk.sol = row->solution; }
+            if (std::getenv("NCX_ROCBLAS_VERBOSE"))
+                std::fprintf(stderr, "[ncx] rocBLAS table: rows %d N %d K %d -> %s%d (device %d)\n", M, nn, K, pk.tuned ? "solution " : "default ", pk.tuned ? pk.sol : 0, dev);
+            it = rtab.cache.emplace(key, pk).first;
+        }
+        if (!it->second.tuned) { ++rtab.plain; return false; }
+        const float one = 1.0f, zero = 0.0f;
+        const rocblas_status s = rocblas_gemm_ex(rtab.h, rocblas_operation_transpose, rocblas_operation_none, nn, M, K, &one, w16, rocblas_datatype_f16_r, K, a16,
+                                                 rocblas_datatype_f16_r, K, &zero, c16, rocblas_datatype_f16_r, nn, c16, rocblas_datatype_f16_r, nn,
+                                                 rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index, it->second.sol, 0);
+        if (s == rocblas_status_success) { ++rtab.tuned; return true; }
+        ++rtab.refused;  // a kernel can refuse a row count it was not measured at: the default kernel from now on for this shape
+        std::fprintf(stderr, "[ncx] rocBLAS table: solution %d refused rows %d N %d K %d (status %d); the default kernel runs for this shape\n", it->second.sol, M, nn, K, (int)s);
+        it->second.tuned = false;
+        return false;
+    }
+#endif
     bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr, int ld_y = 0, int y_off = 0, bool a16_ready = false) {
 #if defined(STRATA_USE_HIP)
         static const bool hip_f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
@@ -1370,9 +1453,11 @@ struct Engine {
         const int out_ld = ld_y > 0 ? ld_y : w.N;
         for (int n0 = 0; n0 < w.N; n0 += nsl) {
             const int nn = std::min(nsl, w.N - n0);
+            if (!rtab_gemm(nn, M, w.K, w16 + (size_t)n0 * w.K, a16, c16)) {
             const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
                                                   c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+            }
             if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, out_ld, y_off + n0, yb, st);
             else ncx::launch_slice_out_h_f32(c16, M, nn, out_ld, y_off + n0, yf, st);
         }
@@ -4229,7 +4314,10 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
-            nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            // NCX_SUPER_F16LIN=1 (opt-in, RDNA2): the latent down / up projections of this path go through bf16_linear's FP16 rocBLAS product
+            // (as the GDP input projection already does) in place of the BF16 one, which runs at a fifth of its rate on gfx1030.
+            if (super_f16lin()) bf16_linear(d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H);
+            else nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                 if (l.mixer == 1) {
@@ -4294,7 +4382,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             d_streams = d_lm_streams + (size_t)off * R * H;
             ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
-            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
+            if (super_f16lin()) bf16_linear(d_znorm, l.up, d_routed_out, Tc, H, LAT);
+            else nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);

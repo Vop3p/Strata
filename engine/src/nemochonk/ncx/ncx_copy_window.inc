@@ -1,4 +1,5 @@
-// ncx_copy_window.inc - long verify windows for answers that repeat text of the request (--copy-window N). Included by ncx_spec2.inc, CUDA only.
+// ncx_copy_window.inc - long verify windows for answers that repeat text of the request (--copy-window N). Included by ncx_spec2.inc.
+// HIP and layer split (ncx-2gpu): every stage keeps its own snapshot and its own mixer inputs; the next stage saves, rewinds and re-runs on its own thread.
 //
 // A file with a few edits, a quote or JSON that is passed on: the next tokens are known long before they are written, but a verify window holds 7 drafts. Once
 // CW_START tokens have matched the source (the client's prediction or the history), a window takes up to N drafts through the prefill kernels in one forward.
@@ -32,31 +33,40 @@ __global__ void k_cw_top2(const float* __restrict__ lg, int vocab, CwTop2* __res
 }
 static_assert(VOCAB % (CW_SEG * 256) == 0, "k_cw_top2 covers whole pieces");
 
-static void cw_setup(Engine& e) {
-    if (g_copy_window < CW_MIN) { g_copy_window = 0; return; }
-    if (e.peer || e.peer_pool) { std::fprintf(stderr, "[ncx] --copy-window: one GPU only, off\n"); g_copy_window = 0; return; }
-    g_copy_window = std::min(g_copy_window, e.Tmax - 1);
+static bool cw_setup_one(Engine& e, bool front) {  // on the engine's own thread
     Engine::CopyWin& c = e.cw;
     size_t n = 0;
-    for (auto& l : e.L) n += l.mixer == 1;
+    for (auto& l : e.L) n += l.mixer == 1 && l.gdp.ssm != nullptr;
     const size_t in = (size_t)(g_copy_window + 1) * GDP_FUSED * 2, snap = n * ((size_t)(DQ + DK + DV) * 6 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4);
+    const size_t top = front ? sizeof(CwTop2) * 8 * CW_SEG : 0;
     uint8_t *d = nullptr, *h = nullptr;
-    if (cudaMalloc(&d, snap + in + sizeof(CwTop2) * 8 * CW_SEG) != cudaSuccess || cudaMallocHost(&h, in * n + sizeof(CwTop2) * 8 * CW_SEG) != cudaSuccess) {
+    if (cudaMalloc(&d, snap + in + top) != cudaSuccess || cudaMallocHost(&h, in * n + top) != cudaSuccess) {
         (void)cudaGetLastError();
         if (d) cudaFree(d);
-        std::fprintf(stderr, "[ncx] --copy-window: no memory for %d rows, off\n", g_copy_window + 1);
-        g_copy_window = 0;
-        return;
+        std::fprintf(stderr, "[ncx] --copy-window: no memory for %d rows on GPU %d, off\n", g_copy_window + 1, e.dev);
+        return false;
     }
     c.snap = d;
     c.stage = (bf16*)(d + snap);
-    c.d_top = d + snap + in;
-    for (auto& l : e.L) if (l.mixer == 1) { l.gdp.cw_in = (bf16*)h; h += in; }
-    c.h_top = h;
+    c.d_top = front ? d + snap + in : nullptr;
+    for (auto& l : e.L) if (l.mixer == 1 && l.gdp.ssm != nullptr) { l.gdp.cw_in = (bf16*)h; h += in; }
+    c.h_top = front ? h : nullptr;
     CK(cudaStreamCreate(&c.st));
     CK(cudaEventCreate(&c.staged));
     CK(cudaEventCreate(&c.sent));
-    std::fprintf(stderr, "[ncx] copy windows: up to %d drafts (%.0f MiB VRAM, %.0f MiB pinned RAM)\n", g_copy_window, (snap + in) / 1048576.0, in * n / 1048576.0);
+    size_t fr = 0, tot = 0;
+    (void)cudaMemGetInfo(&fr, &tot);
+    std::fprintf(stderr, "[ncx] copy windows: up to %d drafts on GPU %d (%zu GDP layers, %.0f MiB VRAM, %.0f MiB pinned RAM; %.0f MiB of VRAM left free)\n", g_copy_window, e.dev, n,
+                 (snap + in) / 1048576.0, in * n / 1048576.0, fr / 1048576.0);
+    return true;
+}
+static void cw_setup(Engine& e) {
+    if (g_copy_window < CW_MIN) { g_copy_window = 0; return; }
+    if (e.peer || e.peer_pool) { std::fprintf(stderr, "[ncx] --copy-window: not with --peer-device, off\n"); g_copy_window = 0; return; }
+    g_copy_window = std::min(g_copy_window, e.Tmax - 1);
+    bool ok = cw_setup_one(e, true);
+    if (ok && e.nxt) e.nxt_w->run([&] { ok = cw_setup_one(*e.nxt, false); });
+    if (!ok) g_copy_window = 0;
 }
 
 // the recurrent state of every GDP layer <-> its copy in VRAM
@@ -64,7 +74,7 @@ static void cw_state(Engine& e, bool save) {
     uint8_t* b = e.cw.snap;
     auto cp = [&](void* live, size_t n) { CK(cudaMemcpyAsync(save ? (void*)b : live, save ? live : (void*)b, n, cudaMemcpyDeviceToDevice, e.st)); b += n; };
     for (auto& l : e.L) {
-        if (l.mixer != 1) continue;
+        if (l.mixer != 1 || !l.gdp.cw_in) continue;
         cp(l.gdp.q_conv, (size_t)DQ * 6);
         cp(l.gdp.k_conv, (size_t)DK * 6);
         cp(l.gdp.v_conv, (size_t)DV * 6);
@@ -108,8 +118,25 @@ static int cw_pick(Spec2& S, int budget) {
     return (int)dr.size() >= CW_MIN / 2 ? S.cw_src : -1;
 }
 
+// Where the copy ended: this engine's recurrent state goes back to the start of the window and its GDP mixers run again over the T rows that stay. On its own thread.
+static void cw_rewind(Engine& e, int T, int new_pos) {
+    Engine::CopyWin& c = e.cw;
+    CK(cudaStreamSynchronize(c.st));  // the kept inputs have arrived
+    cw_state(e, false);
+    for (auto& l : e.L) {
+        if (l.mixer != 1 || !l.gdp.cw_in || T == 0) continue;
+        Gdp& g = l.gdp;
+        CK(cudaMemcpyAsync(c.stage, g.cw_in, (size_t)T * GDP_FUSED * 2, cudaMemcpyHostToDevice, e.st));
+        ncx::launch_gdp_prefill_fused(c.stage, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm, g.o_norm, e.d_gdp_o, e.d_gdp_onorm,
+                                      e.d_gdp_wy, e.gdp_wy_bytes, T, GDP_HEADS, -1e30f, EPS, e.st);
+    }
+    e.pos = new_pos;
+    if (e.stage_lb > 0) CK(cudaStreamSynchronize(e.st));
+}
+
 // one long window: y_cur + S.cw_draft; the counterpart of spec2_cycle
-static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler) {
+static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler,
+                    const std::function<void(int)>& prepare_sampler = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     Engine::CopyWin& c = e.cw;
@@ -130,15 +157,22 @@ static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, boo
         m.anchor_ready = false;
     }
     cw_state(e, true);
+    if (e.nxt) {
+        e.split_drain();
+        e.nxt_w->run([&] { cw_state(*e.nxt, true); CK(cudaStreamSynchronize(e.nxt->st)); });
+        e.nxt->cw.keep = true;
+    }
     c.keep = true;
     e.forward(vt.data(), K + 1);
     c.keep = false;
+    if (e.nxt) e.nxt->cw.keep = false;
     int acc = 0, next = -1;
     bool step = false;  // the token behind the accepted drafts needs an ordinary step
     for (int r0 = 0; r0 <= K && next < 0 && !step; r0 += 8) {
         const int n = std::min(8, K + 1 - r0);
         const CwTop2* top = (const CwTop2*)c.h_top;
         e.logits(r0, n);
+        if (sampler && prepare_sampler) prepare_sampler(n);
         if (!sampler) {
             k_cw_top2<<<dim3(CW_SEG, n), 256, 0, e.st>>>(e.d_logits, VOCAB, (CwTop2*)c.d_top);
             CK(cudaMemcpyAsync(c.h_top, c.d_top, sizeof(CwTop2) * CW_SEG * n, cudaMemcpyDeviceToHost, e.st));
@@ -161,16 +195,8 @@ static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, boo
     if (acc == K && !step) follow(vt.data(), K + 1);
     else {
         const int T = step ? acc : acc + 1;  // rows that stay
-        CK(cudaStreamSynchronize(c.st));     // the kept inputs have arrived
-        cw_state(e, false);
-        for (auto& l : e.L) {
-            if (l.mixer != 1 || T == 0) continue;
-            Gdp& g = l.gdp;
-            CK(cudaMemcpyAsync(c.stage, g.cw_in, (size_t)T * GDP_FUSED * 2, cudaMemcpyHostToDevice, e.st));
-            ncx::launch_gdp_prefill_fused(c.stage, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm, g.o_norm, e.d_gdp_o, e.d_gdp_onorm,
-                                          e.d_gdp_wy, e.gdp_wy_bytes, T, GDP_HEADS, -1e30f, EPS, e.st);
-        }
-        e.pos = pos0 + T;
+        if (e.nxt) { e.split_drain(); e.nxt_w->run([&] { cw_rewind(*e.nxt, T, pos0 + T); }); }
+        cw_rewind(e, T, pos0 + T);
         if (T > 0) follow(vt.data(), T);
         if (step) {
             const int* y = &vt[(size_t)acc];

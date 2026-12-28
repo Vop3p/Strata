@@ -6409,9 +6409,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-reserve") g_vram_reserve_mib = std::atof(nx().c_str()) * 1024.0;
         else if (a == "--predict") predict_arg = nx();
         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
-#if !defined(STRATA_USE_HIP)
         else if (a == "--copy-window") g_copy_window = std::atoi(nx().c_str());
-#endif
         else if (a == "--no-mtp") no_mtp_arg = true;
         else if (a == "--no-look") no_look_arg = true;
         else if (a == "--no-pred") no_pred_arg = true;
@@ -6650,9 +6648,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[ncx] serve: auto conversation cache = %d MiB (free RAM %.1f GiB%s)\n",
                              conv_cache_mib_arg, avail_b / 1073741824.0, e.arch.integrated ? ", UMA" : "");
         }
-#if !defined(STRATA_USE_HIP)
         if (g_serve_spec) cw_setup(e);
-#endif
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
                              conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, !no_look_arg);

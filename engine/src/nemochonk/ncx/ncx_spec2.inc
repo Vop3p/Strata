@@ -565,9 +565,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
     }
 }
 
-#if !defined(STRATA_USE_HIP)
 #include "ncx_copy_window.inc"
-#endif
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
@@ -581,13 +579,11 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const int EOS = 2;
     emitted.clear();
     stop = false;
-#if !defined(STRATA_USE_HIP)
     if (g_copy_window > 0) {
         const int cs = cw_pick(S, budget);
-        if (cs >= 0) return cw_cycle(S, y_cur, cs, emitted, stop, sampler);
+        if (cs >= 0) return cw_cycle(S, y_cur, cs, emitted, stop, sampler, prepare_sampler);
         if (S.cw_src >= 0 && S.cw_run < cw_start(S)) budget = std::min(budget, cw_start(S) - S.cw_run);  // a long window begins at the same token in every run
     }
-#endif
     const bool have_mtp = m.loaded && S.cfg.use_mtp;
     const double c1 = S.cn[1] ? S.cw[1] : 7.5;
     const double plain_rate = 1.0 / c1;
@@ -838,9 +834,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         S.H.push_back(t);
         S.note_token(t, false);
         S.look.note_committed(S.H, t);
-#if !defined(STRATA_USE_HIP)
         if (g_copy_window > 0) cw_follow(S);
-#endif
     }
     if (have_mtp && !emitted.empty()) e.mtp_note_tokens(emitted.data(), (int)emitted.size());
     if (S.pcur < 0) S.realign();

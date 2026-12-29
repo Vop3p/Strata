@@ -163,8 +163,8 @@ static void ncx_ckpt_save_stage(Engine& e, uint8_t* b) {
 }
 
 // the drafter's part of a checkpoint, if the drafter is at the checkpoint's position
-static void ncx_ckpt_save_mtp(Engine& e, NcxCkpt& c) {
-    c.mtp_ok = e.mtp.loaded && e.mtp.mpos == (int)c.toks.size() - 1 && e.mtp.mpos >= 0;
+static void ncx_ckpt_save_mtp(Engine& e, NcxCkpt& c, bool mtp_has_prev = true) {
+    c.mtp_ok = mtp_has_prev && e.mtp.loaded && e.mtp.mpos == (int)c.toks.size() - 1 && e.mtp.mpos >= 0;
     if (c.mtp_ok) {
         c.hprev.resize((size_t)H);
         CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
@@ -172,7 +172,7 @@ static void ncx_ckpt_save_mtp(Engine& e, NcxCkpt& c) {
     CK(cudaStreamSynchronize(e.st));
 }
 
-static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+static void ncx_ckpt_save(Engine& e, NcxCkpt& c, bool mtp_has_prev = true) {
     const size_t front = ncx_ckpt_stage_bytes(e);
     c.blob.resize(front + (e.nxt ? ncx_ckpt_stage_bytes(*e.nxt) : 0));
     ncx_ckpt_save_stage(e, c.blob.data());
@@ -182,7 +182,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
         e.nxt_job = e.nxt_w->submit([n, b] { ncx_ckpt_save_stage(*n, b); });
         if (!e.pipe_next) e.split_drain();  // in a pipelined prefill the next hand-off waits for it, long before this checkpoint can be read or dropped
     }
-    ncx_ckpt_save_mtp(e, c);
+    ncx_ckpt_save_mtp(e, c, mtp_has_prev);
 }
 
 static void ncx_ckpt_restore_stage(Engine& e, const NcxCkpt& c, size_t& off) {
@@ -700,7 +700,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                      (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked.size(), conv_cache_slots,
                      parked_bytes / 1048576.0, conv_cache_mib, (unsigned long long)park_evictions);
     };
-    auto add_ckpt = [&]() {
+    auto add_ckpt = [&](bool mtp_has_prev = true) {
         if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
         std::vector<NcxImgSig> c_imgs;
         if (!imgs_at_pos((size_t)e.pos, c_imgs)) return;
@@ -719,7 +719,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         NcxCkpt c;
         c.toks.assign(live.begin(), live.begin() + e.pos);
         c.imgs = std::move(c_imgs);
-        ncx_ckpt_save(e, c);
+        ncx_ckpt_save(e, c, mtp_has_prev);
         c.used = ++clock;
         cks.push_back(std::move(c));
     };
@@ -941,8 +941,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (use_parked) {
             best_parked->used = ++park_clock;
             park_live(best_parked);
-            if (!best_parked_ckpt->mtp_ok) mtp_live = false;
-            have_prev = true;
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
             if (!ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes)) {
@@ -957,6 +955,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 continue;
             }
             reused = (int)best_parked_ckpt->toks.size();
+            if (best_parked_ckpt->mtp_ok) {
+                have_prev = true;
+            } else if (mtp_live) {
+                // Re-seed the rolling MTP ring at `reused` so text turns resuming from a post-photo checkpoint recover DMTP-5 (#12045).
+                e.mtp.reset_ring(reused);
+                have_prev = false;
+            }
             live = best_parked_ckpt->toks;
             live_imgs = new_live_imgs;
             cks.clear();
@@ -978,10 +983,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
-            if (!best->mtp_ok) mtp_live = false;
-            have_prev = true;
             ncx_ckpt_restore(e, *best);
             reused = (int)best->toks.size();
+            if (best->mtp_ok) {
+                have_prev = true;
+            } else if (mtp_live) {
+                // Re-seed the rolling MTP ring at `reused` so text turns resuming from a post-photo checkpoint recover DMTP-5 (#12045).
+                e.mtp.reset_ring(reused);
+                have_prev = false;
+            }
             const_cast<NcxCkpt*>(best)->used = ++clock;
             live.resize((size_t)reused);  // KV beyond the resume point is about to be overwritten
             live_imgs = new_live_imgs;
@@ -1208,12 +1218,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (mtp_live && e.fin_rows) {  // pipelined layer split: the drafter reads the previous chunk now, its final rows came back with this hand-off
                 mtp_prefill_chunk(e, ids.data(), o - e.fin_rows, e.fin_rows, n, have_prev, e.d_fin);
                 CK(cudaStreamSynchronize(e.st));  // the next embed_rows refills the pinned rows this one uploads
-                if (!cks.empty() && cks.back().toks.size() == (size_t)o && !cks.back().mtp_ok) ncx_ckpt_save_mtp(e, cks.back());
+                if (!cks.empty() && cks.back().toks.size() == (size_t)o && !cks.back().mtp_ok) ncx_ckpt_save_mtp(e, cks.back(), have_prev);
             }
             if (mtp_live && !e.pipe_next) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev, e.d_final_h);
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+            if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(mtp_live && have_prev); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -1249,7 +1259,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fflush(stdout);
             continue;
         }
-        add_ckpt();  // end of prompt
+        add_ckpt(mtp_live && have_prev);  // end of prompt
         if (max_new == 0) {
             if (e.pp_on) e.pp_end();
             std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
@@ -1411,7 +1421,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
-        add_ckpt();  // end of generation (covers the prompt and every token fed back)
+        add_ckpt(mtp_live && have_prev);  // end of generation (covers the prompt and every token fed back)
         if (e.pp_on) e.pp_end();
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)

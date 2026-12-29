@@ -235,6 +235,7 @@ struct Spec2 {
     int last_mtp_len = 0;
     std::vector<int> cw_draft;            // copy windows (ncx_copy_window.inc): the drafts of the next one,
     double cw_toks = 200, cw_ends = 0.5;  // copied tokens and ends of copied passages in this answer, decayed
+    bool cw_pair_ok = false;              // NCX_CW_PIPE: the last long window ended with all its drafts accepted
     int cw_src = -1, cw_at = 0;           // the text that is being copied (0 = prediction, 1 = history) and its next token
     int cw_run = 0;                       // tokens copied from it so far, see cw_follow
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
@@ -279,6 +280,7 @@ struct Spec2 {
         st = Stats();
         cw_toks = 200;
         cw_ends = 0.5;
+        cw_pair_ok = false;
         cw_src = -1;
         cw_run = 0;
     }
@@ -581,7 +583,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     stop = false;
     if (g_copy_window > 0) {
         const int cs = cw_pick(S, budget);
-        if (cs >= 0) return cw_cycle(S, y_cur, cs, emitted, stop, sampler, prepare_sampler);
+        if (cs >= 0) return cw_cycle(S, y_cur, cs, budget, emitted, stop, sampler, prepare_sampler);
         if (S.cw_src >= 0 && S.cw_run < cw_start(S)) budget = std::min(budget, cw_start(S) - S.cw_run);  // a long window begins at the same token in every run
     }
     const bool have_mtp = m.loaded && S.cfg.use_mtp;

@@ -7,6 +7,7 @@
 // the KV rows and the hidden rows of those tokens are already right. A greedy token that is not the draft, or that leads the second best by less than CW_LEAD, is
 // decided by an ordinary one-row step. The accepted rows themselves carry prefill arithmetic, as if that passage had been part of the prompt.
 static int g_copy_window = 0;            // --copy-window: most drafts per window, 0 = off
+static bool g_cw_pipe = false;           // NCX_CW_PIPE=1 (layer split): after a window that ended full, the next two go through the stages as a pipeline
 static constexpr int CW_START = 32;      // copied tokens before the first long window
 static constexpr int CW_MIN = 64;        // a window that ends early costs about as much as three verify windows of 8 rows: no shorter ones
 static constexpr float CW_LEAD = 3.0f;   // logits
@@ -40,16 +41,21 @@ static bool cw_setup_one(Engine& e, bool front) {  // on the engine's own thread
     const size_t in = (size_t)(g_copy_window + 1) * GDP_FUSED * 2, snap = n * ((size_t)(DQ + DK + DV) * 6 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4);
     const size_t top = front ? sizeof(CwTop2) * 8 * CW_SEG : 0;
     uint8_t *d = nullptr, *h = nullptr;
-    if (cudaMalloc(&d, snap + in + top) != cudaSuccess || cudaMallocHost(&h, in * n + top) != cudaSuccess) {
+    const size_t two = g_cw_pipe ? 2 : 1;
+    if (cudaMalloc(&d, snap * two + in + top) != cudaSuccess || cudaMallocHost(&h, in * n * two + top) != cudaSuccess) {
         (void)cudaGetLastError();
         if (d) cudaFree(d);
         std::fprintf(stderr, "[ncx] --copy-window: no memory for %d rows on GPU %d, off\n", g_copy_window + 1, e.dev);
         return false;
     }
     c.snap = d;
-    c.stage = (bf16*)(d + snap);
-    c.d_top = front ? d + snap + in : nullptr;
-    for (auto& l : e.L) if (l.mixer == 1 && l.gdp.ssm != nullptr) { l.gdp.cw_in = (bf16*)h; h += in; }
+    c.snap2 = g_cw_pipe ? d + snap : nullptr;
+    c.stage = (bf16*)(d + snap * two);
+    c.d_top = front ? d + snap * two + in : nullptr;
+    for (auto& l : e.L) if (l.mixer == 1 && l.gdp.ssm != nullptr) {
+        l.gdp.cw_in = (bf16*)h; h += in;
+        if (g_cw_pipe) { l.gdp.cw_in2 = (bf16*)h; h += in; }
+    }
     c.h_top = front ? h : nullptr;
     CK(cudaStreamCreate(&c.st));
     CK(cudaEventCreate(&c.staged));
@@ -57,21 +63,23 @@ static bool cw_setup_one(Engine& e, bool front) {  // on the engine's own thread
     size_t fr = 0, tot = 0;
     (void)cudaMemGetInfo(&fr, &tot);
     std::fprintf(stderr, "[ncx] copy windows: up to %d drafts on GPU %d (%zu GDP layers, %.0f MiB VRAM, %.0f MiB pinned RAM; %.0f MiB of VRAM left free)\n", g_copy_window, e.dev, n,
-                 (snap + in) / 1048576.0, in * n / 1048576.0, fr / 1048576.0);
+                 (snap * two + in) / 1048576.0, in * n * two / 1048576.0, fr / 1048576.0);
+    if (g_cw_pipe && front) std::fprintf(stderr, "[ncx] NCX_CW_PIPE: after a full long window the next two run as a pipeline over the two stages\n");
     return true;
 }
 static void cw_setup(Engine& e) {
     if (g_copy_window < CW_MIN) { g_copy_window = 0; return; }
     if (e.peer || e.peer_pool) { std::fprintf(stderr, "[ncx] --copy-window: not with --peer-device, off\n"); g_copy_window = 0; return; }
     g_copy_window = std::min(g_copy_window, e.Tmax - 1);
+    g_cw_pipe = e.nxt && std::getenv("NCX_CW_PIPE") && std::atoi(std::getenv("NCX_CW_PIPE")) != 0;
     bool ok = cw_setup_one(e, true);
     if (ok && e.nxt) e.nxt_w->run([&] { ok = cw_setup_one(*e.nxt, false); });
     if (!ok) g_copy_window = 0;
 }
 
 // the recurrent state of every GDP layer <-> its copy in VRAM
-static void cw_state(Engine& e, bool save) {
-    uint8_t* b = e.cw.snap;
+static void cw_state(Engine& e, bool save, int slot = 0) {
+    uint8_t* b = slot ? e.cw.snap2 : e.cw.snap;
     auto cp = [&](void* live, size_t n) { CK(cudaMemcpyAsync(save ? (void*)b : live, save ? live : (void*)b, n, cudaMemcpyDeviceToDevice, e.st)); b += n; };
     for (auto& l : e.L) {
         if (l.mixer != 1 || !l.gdp.cw_in) continue;
@@ -119,14 +127,14 @@ static int cw_pick(Spec2& S, int budget) {
 }
 
 // Where the copy ended: this engine's recurrent state goes back to the start of the window and its GDP mixers run again over the T rows that stay. On its own thread.
-static void cw_rewind(Engine& e, int T, int new_pos) {
+static void cw_rewind(Engine& e, int T, int new_pos, int slot = 0) {
     Engine::CopyWin& c = e.cw;
     CK(cudaStreamSynchronize(c.st));  // the kept inputs have arrived
-    cw_state(e, false);
+    cw_state(e, false, slot);
     for (auto& l : e.L) {
         if (l.mixer != 1 || !l.gdp.cw_in || T == 0) continue;
         Gdp& g = l.gdp;
-        CK(cudaMemcpyAsync(c.stage, g.cw_in, (size_t)T * GDP_FUSED * 2, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(c.stage, slot ? g.cw_in2 : g.cw_in, (size_t)T * GDP_FUSED * 2, cudaMemcpyHostToDevice, e.st));
         ncx::launch_gdp_prefill_fused(c.stage, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm, g.o_norm, e.d_gdp_o, e.d_gdp_onorm,
                                       e.d_gdp_wy, e.gdp_wy_bytes, T, GDP_HEADS, -1e30f, EPS, e.st);
     }
@@ -135,11 +143,22 @@ static void cw_rewind(Engine& e, int T, int new_pos) {
 }
 
 // one long window: y_cur + S.cw_draft; the counterpart of spec2_cycle
-static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler,
+static int cw_cycle(Spec2& S, int y_cur, int src, int budget, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler,
                     const std::function<void(int)>& prepare_sampler = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     Engine::CopyWin& c = e.cw;
+    // NCX_CW_PIPE: the last long window ended full and this one has its full size -> take the drafts of one more. The rows are split exactly as two windows
+    // in a row would be (the second one starts with the token the first one is expected to end with), so the arithmetic of every row is unchanged.
+    int K1 = (int)S.cw_draft.size();
+    bool pair = false;
+    if (g_cw_pipe && e.nxt && S.cw_pair_ok && K1 == g_copy_window) {
+        const std::vector<int>& from = S.cw_src == 0 ? S.P : S.H;
+        const int room = std::min({g_copy_window + 1, budget - 1 - K1, e.max_ctx - e.pos - 2 - K1});
+        std::vector<int> more;
+        for (int i = S.cw_at + K1; i < (int)from.size() && (int)more.size() < room && from[(size_t)i] != 2; ++i) more.push_back(from[(size_t)i]);
+        if ((int)more.size() >= CW_MIN + 1) { S.cw_draft.insert(S.cw_draft.end(), more.begin(), more.end()); pair = true; }
+    }
     const std::vector<int>& dr = S.cw_draft;
     const bool have_mtp = m.loaded && S.cfg.use_mtp;
     const int K = (int)dr.size(), pos0 = e.pos;
@@ -147,75 +166,135 @@ static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, boo
     std::vector<int> vt(1, y_cur);
     vt.insert(vt.end(), dr.begin(), dr.end());
     // the MTP cells follow the rows ids[0..T) that the trunk has just read (the cell of ids[0] is already there)
-    auto follow = [&](const int* ids, int T) {
+    auto follow_h = [&](const int* ids, int T, const bf16* hid) {
         if (!have_mtp) return;
-        if (T > 1) mtp_kv_only(e, ids + 1, e.d_final_h, T - 1);
-        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        if (T > 1) mtp_kv_only(e, ids + 1, hid, T - 1);
+        CK(cudaMemcpyAsync(m.h_prev, hid + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
     };
+    auto follow = [&](const int* ids, int T) { follow_h(ids, T, e.d_final_h); };
     if (have_mtp) {
         if (!m.anchor_ready) mtp_kv_only(e, &y_cur, m.h_prev, 1);
         m.anchor_ready = false;
     }
-    cw_state(e, true);
-    if (e.nxt) {
-        e.split_drain();
-        e.nxt_w->run([&] { cw_state(*e.nxt, true); CK(cudaStreamSynchronize(e.nxt->st)); });
-        e.nxt->cw.keep = true;
-    }
-    c.keep = true;
-    const double cw_tf0 = now_s();
-    e.forward(vt.data(), K + 1);
-    const double cw_tf1 = now_s();
-    c.keep = false;
-    if (e.nxt) e.nxt->cw.keep = false;
-    int acc = 0, next = -1;
-    bool step = false;  // the token behind the accepted drafts needs an ordinary step
-    const double cw_tl0 = now_s();
-    for (int r0 = 0; r0 <= K && next < 0 && !step; r0 += 8) {
-        const int n = std::min(8, K + 1 - r0);
-        const CwTop2* top = (const CwTop2*)c.h_top;
-        e.logits(r0, n);
-        if (sampler && prepare_sampler) prepare_sampler(n);
-        if (!sampler) {
-            k_cw_top2<<<dim3(CW_SEG, n), 256, 0, e.st>>>(e.d_logits, VOCAB, (CwTop2*)c.d_top);
-            CK(cudaMemcpyAsync(c.h_top, c.d_top, sizeof(CwTop2) * CW_SEG * n, cudaMemcpyDeviceToHost, e.st));
-            CK(cudaStreamSynchronize(e.st));
-        }
-        for (int j = 0; j < n && next < 0 && !step; ++j) {
-            int t;
-            if (sampler) t = sampler(j);
-            else {
-                CwTop2 b = top[j * CW_SEG];
-                for (int i = 1; i < CW_SEG; ++i) cw_join(b, top[j * CW_SEG + i]);
-                t = b.id;
-                step = b.v1 - b.v2 < CW_LEAD;
+    // rows [0, R) of final-hidden rows `hid` against the drafts dq[0, Kd): accepted drafts, the token behind them (-1: none), or "an ordinary step decides"
+    auto verify = [&](const bf16* hid, const int* dq, int R, int Kd, int& acc_w, int& next_w, bool& step_w) {
+        acc_w = 0; next_w = -1; step_w = false;
+        for (int r0 = 0; r0 < R && next_w < 0 && !step_w; r0 += 8) {
+            const int n = std::min(8, R - r0);
+            const CwTop2* top = (const CwTop2*)c.h_top;
+            e.logits_from(hid, r0, n);
+            if (sampler && prepare_sampler) prepare_sampler(n);
+            if (!sampler) {
+                k_cw_top2<<<dim3(CW_SEG, n), 256, 0, e.st>>>(e.d_logits, VOCAB, (CwTop2*)c.d_top);
+                CK(cudaMemcpyAsync(c.h_top, c.d_top, sizeof(CwTop2) * CW_SEG * n, cudaMemcpyDeviceToHost, e.st));
+                CK(cudaStreamSynchronize(e.st));
             }
-            if (r0 + j < K && t == dr[(size_t)(r0 + j)] && !step) ++acc;
-            else if (r0 + j < K && !sampler) step = true;
-            else if (!step) next = t;
+            for (int j = 0; j < n && next_w < 0 && !step_w; ++j) {
+                int t;
+                if (sampler) t = sampler(j);
+                else {
+                    CwTop2 b = top[j * CW_SEG];
+                    for (int i = 1; i < CW_SEG; ++i) cw_join(b, top[j * CW_SEG + i]);
+                    t = b.id;
+                    step_w = b.v1 - b.v2 < CW_LEAD;
+                }
+                if (r0 + j < Kd && t == dq[r0 + j] && !step_w) ++acc_w;
+                else if (r0 + j < Kd && !sampler) step_w = true;
+                else if (!step_w) next_w = t;
+            }
         }
-    }
-    const double cw_tl1 = now_s();
-    if (acc == K && !step) follow(vt.data(), K + 1);
-    else {
-        const int T = step ? acc : acc + 1;  // rows that stay
-        if (e.nxt) { e.split_drain(); e.nxt_w->run([&] { cw_rewind(*e.nxt, T, pos0 + T); }); }
-        cw_rewind(e, T, pos0 + T);
-        if (T > 0) follow(vt.data(), T);
-        if (step) {
-            const int* y = &vt[(size_t)acc];
-            if (have_mtp && acc > 0) mtp_kv_only(e, y, m.h_prev, 1);
+    };
+    // the rows that stay after a window that ended early: both stages go back to `slot`'s start and keep Tk rows; then the ordinary step, if one decides
+    auto settle = [&](const int* ids, int Tk, int base_pos, int slot, const bf16* hid, bool step_w, int acc_w, int& next_w) {
+        if (e.nxt) { e.split_drain(); e.nxt_w->run([&] { cw_rewind(*e.nxt, Tk, base_pos + Tk, slot); }); }
+        cw_rewind(e, Tk, base_pos + Tk, slot);
+        if (Tk > 0) follow_h(ids, Tk, hid);
+        if (step_w) {
+            const int* y = ids + acc_w;
+            if (have_mtp && acc_w > 0) mtp_kv_only(e, y, m.h_prev, 1);
             e.forward(y, 1);
             e.logits(0, 1);
-            next = e.argmax_row0();
+            next_w = e.argmax_row0();
             follow(y, 1);
         }
+    };
+    cw_state(e, true, 0);
+    if (e.nxt) {
+        e.split_drain();
+        e.nxt_w->run([&] { cw_state(*e.nxt, true, 0); CK(cudaStreamSynchronize(e.nxt->st)); });
+        e.nxt->cw.slot = 0;
+        e.nxt->cw.keep = true;
     }
+    c.slot = 0;
+    c.keep = true;
+    int acc = 0, next = -1, pair_hit = -1;
+    bool step = false;  // the token behind the accepted drafts needs an ordinary step
+    const double cw_tf0 = now_s();
+    double cw_tf1 = 0, cw_tl0 = 0, cw_tl1 = 0;
+    if (!pair) {
+        e.forward(vt.data(), K + 1);
+        cw_tf1 = now_s();
+        c.keep = false;
+        if (e.nxt) e.nxt->cw.keep = false;
+        cw_tl0 = now_s();
+        verify(e.d_final_h, dr.data(), K + 1, K, acc, next, step);
+        cw_tl1 = now_s();
+        if (acc == K && !step) follow(vt.data(), K + 1);
+        else settle(vt.data(), step ? acc : acc + 1, pos0, 0, e.d_final_h, step, acc, next);
+    } else {
+        // window 1 = y_cur + dr[0, K1) and is expected to end with dr[K1]; window 2 = dr[K1] + dr[K1 + 1, K)
+        const int T1 = K1 + 1, T2 = K - K1;
+        Engine* nx = e.nxt;
+        e.pipe_next = true;
+        e.forward(vt.data(), T1);  // returns at the hand-off: the next stage reads window 1 while this one reads window 2
+        e.pipe_next = false;
+        c.slot = 1;
+        cw_state(e, true, 1);
+        e.nxt_pre = [nx] { nx->cw.slot = 1; cw_state(*nx, true, 1); };
+        int acc1 = 0, next1 = -1;
+        bool step1 = false;
+        double tv1 = 0;
+        e.mid_hand = [&] {  // window 1's rows are back (d_fin); the next stage is busy with window 2
+            const double t = now_s();
+            verify(e.d_fin, dr.data(), T1, T1, acc1, next1, step1);
+            if (acc1 == T1) {
+                follow_h(vt.data(), T1, e.d_fin);
+                if (have_mtp) mtp_kv_only(e, vt.data() + T1, m.h_prev, 1);  // window 2's first token: what the next cycle would do for its y_cur
+            }
+            tv1 = now_s() - t;
+        };
+        e.forward(vt.data() + T1, T2);
+        cw_tf1 = now_s() - tv1;
+        c.keep = false;
+        nx->cw.keep = false;
+        e.fin_rows = 0;
+        cw_tl0 = now_s() - tv1;
+        if (acc1 == T1) {
+            int acc2 = 0;
+            pair_hit = 1;
+            verify(e.d_final_h, dr.data() + T1, T2, T2 - 1, acc2, next, step);
+            if (acc2 == T2 - 1 && !step) follow(vt.data() + T1, T2);
+            else settle(vt.data() + T1, step ? acc2 : acc2 + 1, pos0 + T1, 1, e.d_final_h, step, acc2, next);
+            acc = T1 + acc2;
+        } else {  // window 1 ended early: window 2 is dropped. All of window 1's rows stay only when just the token behind them differs: that is slot 1's start.
+            pair_hit = 0;
+            acc = acc1; next = next1; step = step1;
+            const int Tk = step ? acc : acc + 1;
+            if (Tk == T1) settle(vt.data() + T1, 0, pos0 + T1, 1, e.d_fin, false, 0, next);
+            else settle(vt.data(), Tk, pos0, 0, e.d_fin, step, acc, next);
+            if (Tk == T1) follow_h(vt.data(), T1, e.d_fin);
+        }
+        cw_tl1 = now_s();
+        nx->cw.slot = 0;
+        c.slot = 0;
+    }
+    S.cw_pair_ok = acc == K && !step;
     static const bool cw_dbg = std::getenv("NCX_CW_STAT") != nullptr;  // one line per long window: drafts, accepted, how it ended, forward ms, whole cycle ms
     if (cw_dbg) {
         CK(cudaStreamSynchronize(e.st));  // the stat line only: what follows the verification (rewind, drafter rows) is queued, not waited for
-        std::fprintf(stderr, "[ncx] cw: K %d acc %d end %s forward %.1f ms cycle %.1f ms pos %d | before forward %.1f, logits+verify %.1f, after verify %.1f ms\n", K, acc, acc == K && !step ? "full" : (step ? "step" : "other-token"),
-                     1e3 * (cw_tf1 - cw_tf0), 1e3 * (now_s() - t0), pos0, 1e3 * (cw_tf0 - t0), 1e3 * (cw_tl1 - cw_tl0), 1e3 * (now_s() - cw_tl1));
+        std::fprintf(stderr, "[ncx] cw: K %d acc %d end %s forward %.1f ms cycle %.1f ms pos %d | before forward %.1f, logits+verify %.1f, after verify %.1f ms%s\n", K, acc, acc == K && !step ? "full" : (step ? "step" : "other-token"),
+                     1e3 * (cw_tf1 - cw_tf0), 1e3 * (now_s() - t0), pos0, 1e3 * (cw_tf0 - t0), 1e3 * (cw_tl1 - cw_tl0), 1e3 * (now_s() - cw_tl1),
+                     pair_hit < 0 ? "" : (pair_hit ? " | pair: both windows" : " | pair: first window ended, second dropped"));
     }
     S.cw_toks = 0.9 * S.cw_toks + acc;
     S.cw_ends = 0.9 * S.cw_ends + (acc < K);

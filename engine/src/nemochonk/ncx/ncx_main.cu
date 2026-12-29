@@ -321,6 +321,7 @@ struct Gdp {
     // speculative verify: compact raw verify inputs [HIST_SLOTS, GDP_FUSED] BF16 (~6 MiB total across all GDP layers, replaces ~142-217 MiB ssm_hist)
     bf16* ver_fused = nullptr;
     bf16* cw_in = nullptr;  // --copy-window: the inputs of the last long window, pinned RAM [rows, GDP_FUSED]
+    bf16* cw_in2 = nullptr; // NCX_CW_PIPE: those of the second window of a pair
     bf16 *q_hist = nullptr, *k_hist = nullptr, *v_hist = nullptr;
     float* ssm_hist = nullptr;
 };
@@ -926,6 +927,8 @@ struct Engine {
     float* h_hand[2] = {};            // pinned: the wide streams of one chunk on their way between the stages, used in turn
     int hand_b = 0;
     bool pipe_next = false;           // prefill: more of the prompt follows, so go on with it while the next stage reads this chunk
+    std::function<void()> nxt_pre;    // NCX_CW_PIPE: runs on the next stage's thread right before the next chunk handed to it
+    std::function<void()> mid_hand;   // NCX_CW_PIPE: runs on this thread while the next stage works on the chunk just handed over
     std::future<void> nxt_job;        // the last job given to the next stage without waiting for it
     void split_drain() { if (nxt_job.valid()) nxt_job.get(); }
     // DMTP-5: the drafter reads the final hidden rows of the prompt. In a pipelined prefill they come from the next stage, one chunk later.
@@ -1916,6 +1919,8 @@ struct Engine {
     bool record_hist = false;
     struct CopyWin {  // --copy-window (ncx_copy_window.inc)
         uint8_t* snap = nullptr;        // recurrent state at the start of the window
+        uint8_t* snap2 = nullptr;       // NCX_CW_PIPE: at the start of the second window of a pair
+        int slot = 0;                   // which of the two the running forward belongs to
         bf16* stage = nullptr;          // one layer's mixer inputs on their way to or from pinned RAM
         void *d_top = nullptr, *h_top = nullptr;
         cudaStream_t st = nullptr;
@@ -2019,6 +2024,7 @@ struct Engine {
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
     void logits(int row0, int n);
+    void logits_from(const bf16* h, int row0, int n);  // the same from other final-hidden rows (d_fin)
     void reset();
 };
 
@@ -5383,7 +5389,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         CK(cudaMemcpyAsync(cw.stage, d_gdp_fused, nb, cudaMemcpyDeviceToDevice, st));
         CK(cudaEventRecord(cw.staged, st));
         CK(cudaStreamWaitEvent(cw.st, cw.staged, 0));
-        CK(cudaMemcpyAsync(g.cw_in, cw.stage, nb, cudaMemcpyDeviceToHost, cw.st));
+        CK(cudaMemcpyAsync(cw.slot ? g.cw_in2 : g.cw_in, cw.stage, nb, cudaMemcpyDeviceToHost, cw.st));
         CK(cudaEventRecord(cw.sent, cw.st));
     }
     const bool rec = record_hist && T <= HIST_SLOTS && g.ssm_hist != nullptr;
@@ -6093,7 +6099,10 @@ bool Engine::split_handoff(int T) {
     fin_rows = fin_under_way;
     if (fin_rows) CK(cudaMemcpyAsync(d_fin, h_fin[hand_b], (size_t)fin_rows * H * 2, cudaMemcpyHostToDevice, st));
     fin_under_way = fin ? T : 0;
-    nxt_job = nxt_w->submit([this, T, h, back, fin, hist] {
+    std::function<void()> pre = std::move(nxt_pre);
+    nxt_pre = nullptr;
+    nxt_job = nxt_w->submit([this, T, h, back, fin, hist, pre] {
+        if (pre) pre();
         nxt->record_hist = hist;  // a verify window: every stage keeps what gdp_commit needs
         nxt->split_run_stage(T, h, back, fin);
         nxt->record_hist = false;
@@ -6101,6 +6110,7 @@ bool Engine::split_handoff(int T) {
     if (spt) { spt_wait += now_s() - spt_t1; ++spt_n; spt_last = now_s(); }
     if (!back) { pos += T; return true; }
     const double spd_t = (spt_on && T <= 8) ? now_s() : 0.0;
+    if (mid_hand) { std::function<void()> f = std::move(mid_hand); mid_hand = nullptr; f(); }
     split_drain();
     if (spt_on && T <= 8 && T >= 1) { spd_front[T] += spt_t1 > 0.0 ? 0.0 : spd_t - spd_f0; spd_back[T] += now_s() - spd_t; ++spd_n[T]; }
     if (spt) {
@@ -6140,6 +6150,7 @@ void Engine::split_commit(int rows, int new_pos) {
 }
 
 // logits of final-hidden rows [row0, row0+n) -> d_logits [n, VOCAB]
+void Engine::logits_from(const bf16* h, int row0, int n) { qlin_f32(lm_head, h + (size_t)row0 * H, n, d_logits); }
 void Engine::logits(int row0, int n) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;

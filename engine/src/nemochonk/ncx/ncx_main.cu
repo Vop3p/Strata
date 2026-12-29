@@ -6193,6 +6193,17 @@ void Engine::split_run_stage(int T, float* h, bool back, uint16_t* fin) {
     const size_t nb = (size_t)T * R * H * 4;
     const double spt_t0 = T > 8 ? now_s() : 0.0;
     const double spd_s0 = now_s();
+    // NCX_PP_CHECK (debug): per prefill chunk, the streams this stage receives and the final rows it produces: non-finite count, largest
+    // magnitude, rms. One line per chunk, so the chunk where a read goes wrong shows up (and on which side of the handoff).
+    static const bool ppc = std::getenv("NCX_PP_CHECK") && std::atoi(std::getenv("NCX_PP_CHECK")) != 0;
+    const bool chk = ppc && T > 8;
+    size_t in_nf = 0; double in_mx = 0, in_ss = 0;
+    const int pos0 = pos;
+    if (chk) {
+        const size_t n = (size_t)T * R * H;
+        for (size_t i = 0; i < n; ++i) { const float v = h[i]; if (!std::isfinite(v)) { ++in_nf; continue; } const double a = std::fabs((double)v); if (a > in_mx) in_mx = a; in_ss += a * a; }
+        in_ss = std::sqrt(in_ss / (double)std::max<size_t>(1, n - in_nf));
+    }
     CK(cudaMemcpyAsync(d_streams, h, nb, cudaMemcpyHostToDevice, st));
     forward(nullptr, T);
     if (back) CK(cudaMemcpyAsync(h, d_streams, nb, cudaMemcpyDeviceToHost, st));
@@ -6201,6 +6212,15 @@ void Engine::split_run_stage(int T, float* h, bool back, uint16_t* fin) {
         CK(cudaMemcpyAsync(fin, d_final_h, (size_t)T * H * 2, cudaMemcpyDeviceToHost, st));
     }
     CK(cudaStreamSynchronize(st));
+    if (chk) {
+        size_t o_nf = 0; double o_mx = 0, o_ss = 0;
+        std::vector<float> ob((size_t)T * R * H);
+        CK(cudaMemcpy(ob.data(), d_streams, nb, cudaMemcpyDeviceToHost));
+        for (float v : ob) { if (!std::isfinite(v)) { ++o_nf; continue; } const double a = std::fabs((double)v); if (a > o_mx) o_mx = a; o_ss += a * a; }
+        o_ss = std::sqrt(o_ss / (double)std::max<size_t>(1, ob.size() - o_nf));
+        std::fprintf(stderr, "[ncx] pp check: stage GPU %d chunk at pos %d (%d tokens): in nonfinite %zu max %.3g rms %.4g | out nonfinite %zu max %.3g rms %.4g\n",
+                     dev, pos0, T, in_nf, in_mx, in_ss, o_nf, o_mx, o_ss);
+    }
     if (T > 8) spt_back += now_s() - spt_t0;
     else if (T >= 1) spd_stage[T] += now_s() - spd_s0;
 }

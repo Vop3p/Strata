@@ -170,6 +170,7 @@ static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, boo
     if (e.nxt) e.nxt->cw.keep = false;
     int acc = 0, next = -1;
     bool step = false;  // the token behind the accepted drafts needs an ordinary step
+    const double cw_tl0 = now_s();
     for (int r0 = 0; r0 <= K && next < 0 && !step; r0 += 8) {
         const int n = std::min(8, K + 1 - r0);
         const CwTop2* top = (const CwTop2*)c.h_top;
@@ -194,6 +195,7 @@ static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, boo
             else if (!step) next = t;
         }
     }
+    const double cw_tl1 = now_s();
     if (acc == K && !step) follow(vt.data(), K + 1);
     else {
         const int T = step ? acc : acc + 1;  // rows that stay
@@ -210,7 +212,11 @@ static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, boo
         }
     }
     static const bool cw_dbg = std::getenv("NCX_CW_STAT") != nullptr;  // one line per long window: drafts, accepted, how it ended, forward ms, whole cycle ms
-    if (cw_dbg) std::fprintf(stderr, "[ncx] cw: K %d acc %d end %s forward %.1f ms cycle %.1f ms pos %d\n", K, acc, acc == K && !step ? "full" : (step ? "step" : "other-token"), 1e3 * (cw_tf1 - cw_tf0), 1e3 * (now_s() - t0), pos0);
+    if (cw_dbg) {
+        CK(cudaStreamSynchronize(e.st));  // the stat line only: what follows the verification (rewind, drafter rows) is queued, not waited for
+        std::fprintf(stderr, "[ncx] cw: K %d acc %d end %s forward %.1f ms cycle %.1f ms pos %d | before forward %.1f, logits+verify %.1f, after verify %.1f ms\n", K, acc, acc == K && !step ? "full" : (step ? "step" : "other-token"),
+                     1e3 * (cw_tf1 - cw_tf0), 1e3 * (now_s() - t0), pos0, 1e3 * (cw_tf0 - t0), 1e3 * (cw_tl1 - cw_tl0), 1e3 * (now_s() - cw_tl1));
+    }
     S.cw_toks = 0.9 * S.cw_toks + acc;
     S.cw_ends = 0.9 * S.cw_ends + (acc < K);
     emitted.assign(dr.begin(), dr.begin() + acc);

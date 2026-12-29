@@ -244,6 +244,8 @@ struct Spec2 {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
         uint64_t copy_windows = 0, plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
+        uint64_t bin_dr[2][8] = {}, bin_acc[2][8] = {};       // NCX_SPEC_BINS: verified MTP drafts / accepted, per confidence bin (first draft, chained)
+        uint64_t win_n[8] = {}, win_full[8] = {}, win_rows[8] = {};  // MTP windows by the lowest bin among their drafts: count, all drafts accepted, drafts
         double t_draft = 0, t_verify = 0;
     } st;
 
@@ -571,6 +573,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
+static char g_spec_bins_line[1024] = {0};  // NCX_SPEC_BINS: filled at the end of a request's drafting, printed with its statistics
 static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
                        const std::function<int(int)>& sampler = nullptr,
                        const std::function<void(int)>& prepare_sampler = nullptr,
@@ -824,6 +827,18 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 Spec2::Bin& b = S.mp[k == 0 ? 0 : 1][S.last_b[k]];
                 b.acc = 0.98 * b.acc + (k < n_acc ? 1 : 0);
                 b.dr = 0.98 * b.dr + 1;
+            }
+            if (S.last_mtp_len > 0) {
+                int lo = 7;
+                for (int k = 0; k < S.last_mtp_len; ++k) {
+                    lo = std::min(lo, S.last_b[k]);
+                    if (k > n_acc) continue;
+                    ++S.st.bin_dr[k == 0 ? 0 : 1][S.last_b[k]];
+                    S.st.bin_acc[k == 0 ? 0 : 1][S.last_b[k]] += k < n_acc ? 1 : 0;
+                }
+                ++S.st.win_n[lo];
+                S.st.win_full[lo] += n_acc >= S.last_mtp_len ? 1 : 0;
+                S.st.win_rows[lo] += (uint64_t)S.last_mtp_len;
             }
             // MTP cycle rate against plain (draft time included)
             const double cyc_ms = ms + S.mtp_draft_ms;

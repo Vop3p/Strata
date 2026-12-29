@@ -1375,6 +1375,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (e.nxt) e.nxt->cpu_experts_on = cpu_prev;
             if (e.mtp.anchor_ready) { --e.mtp.mpos; e.mtp.anchor_ready = false; }
             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
+            if (std::getenv("NCX_SPEC_BINS")) {  // drafter confidence bins of this request (bin edges p < .25 .45 .65 .78 .88 .94 .975 1)
+                int n = std::snprintf(g_spec_bins_line, sizeof g_spec_bins_line, "[ncx] spec bins acc/verified:");
+                for (int d = 0; d < 2; ++d) {
+                    n += std::snprintf(g_spec_bins_line + n, sizeof g_spec_bins_line - (size_t)n, d ? " | chained" : " first");
+                    for (int b = 0; b < 8; ++b) n += std::snprintf(g_spec_bins_line + n, sizeof g_spec_bins_line - (size_t)n, " %llu/%llu", (unsigned long long)S.st.bin_acc[d][b], (unsigned long long)S.st.bin_dr[d][b]);
+                }
+                n += std::snprintf(g_spec_bins_line + n, sizeof g_spec_bins_line - (size_t)n, " | windows by lowest bin full/n(drafts)");
+                for (int b = 0; b < 8; ++b) n += std::snprintf(g_spec_bins_line + n, sizeof g_spec_bins_line - (size_t)n, " %llu/%llu(%llu)", (unsigned long long)S.st.win_full[b], (unsigned long long)S.st.win_n[b], (unsigned long long)S.st.win_rows[b]);
+                std::snprintf(g_spec_bins_line + n, sizeof g_spec_bins_line - (size_t)n, " | cycles %llu plain %llu\n", (unsigned long long)S.st.cycles, (unsigned long long)S.st.plain);
+            }
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
             mtp_drafted = S.st.drafted[2]; mtp_accepted = S.st.accepted[2];
@@ -1410,6 +1420,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (mtp_drafted || mtp_used)
             std::fprintf(stderr, "[ncx] MTP_STATS used=%llu accepted=%llu drafted=%llu cycles=%llu emitted=%llu\n",
                          mtp_used, mtp_accepted, mtp_drafted, mtp_cycles, mtp_emitted);
+        if (g_spec_bins_line[0]) { std::fprintf(stderr, "%s", g_spec_bins_line); g_spec_bins_line[0] = 0; }
         if (look_drafted || pred_drafted)
             if (e.nxt && std::getenv("NCX_SPLIT_TIME")) {
                 double tf = 0, tb = 0;

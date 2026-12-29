@@ -953,6 +953,7 @@ struct Engine {
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
     void shrink_hot_pool_for_kv(size_t want_free);
+    int verify_pool(const char* tag);  // NCX_POOL_VERIFY: compare every resident expert slot with its host source
     void restore_hot_pool_after_kv();
     int cpu_threads = -1, cpu_admit = 3;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
@@ -3719,6 +3720,51 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
         std::fprintf(stderr, "[kv] elastic pool shrink: hot slots %d -> %d (freed %.3f GiB VRAM for KV growth)\n",
                      old_nhot, nh, freed / 1073741824.0);
     }
+}
+
+// NCX_POOL_VERIFY (debug): read every resident expert back from its slot and compare it with the host source it was uploaded from.
+// Reports the slots that differ, so a corrupted pool shows which path wrote it (lent tail / remapped tail / ordinary slot).
+int Engine::verify_pool(const char* tag) {
+    if (!tier.d_pool || tier.full || pp_on || !lend_ev.empty()) return -1;
+    const double t0 = now_s();
+    CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
+    if (stc) CK(cudaStreamSynchronize(stc));
+    std::vector<uint8_t> dev_b, host_b;
+    int checked = 0, bad = 0, first_bad = -1, last_bad = -1;
+    size_t bad_bytes = 0;
+    for (int s = 0; s < tier.nhot_active; ++s) {
+        const int g = tier.slot_g[(size_t)s];
+        if (g < 0) continue;
+        const ncx::Expert& x = pack.experts[(size_t)g];
+        if (x.bytes > tier.slot_cap[(size_t)s]) continue;
+        dev_b.resize(x.bytes);
+        CK(cudaMemcpy(dev_b.data(), tier.d_pool + tier.slot_off[(size_t)s], x.bytes, cudaMemcpyDeviceToHost));
+        const TierHome home = source_home(g);
+        const uint8_t* src = nullptr;
+        if (home == HOME_PINNED) src = tier.h_pin + tier.pin_off[(size_t)g];
+        else if (home == HOME_PAGEABLE) src = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
+        else if (pack.is_gguf) {
+            host_b.resize(x.bytes);
+            if (!pack.pread_expert(x, host_b.data())) continue;
+            src = host_b.data();
+        } else src = pack.map + x.off;
+        ++checked;
+        if (std::memcmp(dev_b.data(), src, x.bytes) == 0) continue;
+        size_t nd = 0, fo = x.bytes;
+        for (size_t i = 0; i < x.bytes; ++i) if (dev_b[i] != src[i]) { ++nd; if (fo == x.bytes) fo = i; }
+        bad_bytes += nd;
+        if (first_bad < 0) first_bad = s;
+        last_bad = s;
+        if (bad < 12)
+            std::fprintf(stderr, "[ncx] pool verify (%s, GPU %d): slot %d (expert %d, home %d, pool offset %zu) differs in %zu of %u bytes, first at +%zu\n",
+                         tag, dev, s, g, (int)home, tier.slot_off[(size_t)s], nd, (unsigned)x.bytes, fo);
+        ++bad;
+    }
+    std::fprintf(stderr, "[ncx] pool verify (%s, GPU %d): %d resident experts checked, %d differ (%zu bytes; slots %d..%d of %d active, %d total, pool mapped %.2f GiB) in %.1f s\n",
+                 tag, dev, checked, bad, bad_bytes, first_bad, last_bad, tier.nhot_active, tier.nhot, pool_elastic ? pool_arena.mapped_bytes() / 1073741824.0 : 0.0, now_s() - t0);
+    return bad;
 }
 
 void Engine::restore_hot_pool_after_kv() {

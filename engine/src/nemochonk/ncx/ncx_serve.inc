@@ -1415,6 +1415,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (e.pp_on) e.pp_end();
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
+        {
+            static const int pv_min = std::getenv("NCX_POOL_VERIFY") ? std::atoi(std::getenv("NCX_POOL_VERIFY")) : 0;
+            if (pv_min > 0 && n >= pv_min) {  // debug: after a request with at least this many prompt tokens
+                if (e.pp_on) e.pp_end();
+                e.verify_pool("after request");
+                if (e.nxt) e.nxt_w->run([&] { if (e.nxt->pp_on) e.nxt->pp_end(); e.nxt->verify_pool("after request"); });
+            }
+        }
         std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused,
                     (unsigned long long)(e.tier.hits - h0), (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
         if (mtp_drafted || mtp_used)

@@ -402,7 +402,10 @@ inline IdxScratch& idx_scratch(int dev) { static IdxScratch s[16]; return s[dev 
 
 static bool launch_idx_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache, float* scores, int pos_start, int T,
                             int idx_heads, int idx_dim, cudaStream_t st) {
-    if (T <= 8 || idx_heads != IH || idx_dim != IDIM) return false;
+    // NCX_IDX_R2_MIN_T (default 9 = prompt chunks only): 1 lets decode and verify windows (T <= 8) use this kernel too. The portable
+    // kernel reads the whole key cache once per query, so a verify window of T rows reads it T times; here the T rows share one read.
+    static const int min_t = std::getenv("NCX_IDX_R2_MIN_T") ? std::max(1, std::atoi(std::getenv("NCX_IDX_R2_MIN_T"))) : 9;
+    if (T < min_t || idx_heads != IH || idx_dim != IDIM) return false;
     hipPointerAttribute_t at{};
     if (hipPointerGetAttributes(&at, idx_k_cache) != hipSuccess) { (void) hipGetLastError(); return false; }
     const int dev = at.device;
@@ -429,6 +432,10 @@ static bool launch_idx_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_i
         }
         s.qx = static_cast<uint32_t*>(a); s.qw = static_cast<float*>(b); s.cap = cap;
         std::fprintf(stderr, "[ncx] NCX_IDX_R2: the prompt indexer scores run the RDNA2 one-wave kernel on GPU %d (up to %d rows a launch)\n", dev, cap);
+    }
+    if (T <= 8) {
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "[ncx] NCX_IDX_R2_MIN_T=%d: decode / verify windows (first seen T=%d) score with the RDNA2 one-wave kernel\n", min_t, T); }
     }
     const int stride = pos_start + T;
     k_idx_r2_q<<<T, 128, 0, st>>>(q_idx, w_idx, s.qx, s.qw, 1.0f / sqrtf((float) (idx_dim * idx_heads)));

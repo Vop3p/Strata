@@ -179,7 +179,7 @@ static int ncx_idxtest(int argc, char** argv) {
         else if (a == "--reps" && i + 1 < argc) reps = std::atoi(argv[++i]);
     }
     const int IHm = 4, IDm = 128, TOPK = 2048;
-    if (T < 9 || N < T + TOPK) { std::printf("idxtest: need --rows >= 9 and --ctx >= rows + 2048\n"); return 2; }
+    if (T < 1 || N < T + TOPK) { std::printf("idxtest: need --rows >= 1 (below 9 also needs NCX_IDX_R2_MIN_T) and --ctx >= rows + 2048\n"); return 2; }
     const int pos_start = N - T;
     cudaStream_t st = nullptr;
     uint32_t rng = 20261227u;

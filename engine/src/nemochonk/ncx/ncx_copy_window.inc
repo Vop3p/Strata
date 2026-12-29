@@ -163,7 +163,9 @@ static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, boo
         e.nxt->cw.keep = true;
     }
     c.keep = true;
+    const double cw_tf0 = now_s();
     e.forward(vt.data(), K + 1);
+    const double cw_tf1 = now_s();
     c.keep = false;
     if (e.nxt) e.nxt->cw.keep = false;
     int acc = 0, next = -1;
@@ -207,6 +209,8 @@ static int cw_cycle(Spec2& S, int y_cur, int src, std::vector<int>& emitted, boo
             follow(y, 1);
         }
     }
+    static const bool cw_dbg = std::getenv("NCX_CW_STAT") != nullptr;  // one line per long window: drafts, accepted, how it ended, forward ms, whole cycle ms
+    if (cw_dbg) std::fprintf(stderr, "[ncx] cw: K %d acc %d end %s forward %.1f ms cycle %.1f ms pos %d\n", K, acc, acc == K && !step ? "full" : (step ? "step" : "other-token"), 1e3 * (cw_tf1 - cw_tf0), 1e3 * (now_s() - t0), pos0);
     S.cw_toks = 0.9 * S.cw_toks + acc;
     S.cw_ends = 0.9 * S.cw_ends + (acc < K);
     emitted.assign(dr.begin(), dr.begin() + acc);

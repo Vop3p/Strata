@@ -1923,6 +1923,10 @@ struct Engine {
         int slot = 0;                   // which of the two the running forward belongs to
         bf16* stage = nullptr;          // one layer's mixer inputs on their way to or from pinned RAM
         void *d_top = nullptr, *h_top = nullptr;
+        // NCX_CW_GEMM: the output head of a whole window as FP16 products over pieces of the vocabulary
+        __half *g_w16 = nullptr, *g_a16 = nullptr, *g_c16 = nullptr;
+        void *g_dtop = nullptr, *g_htop = nullptr;
+        int g_state = 0;                // 0 not tried, 1 ready, -1 no memory
         cudaStream_t st = nullptr;
         cudaEvent_t staged = nullptr, sent = nullptr;
         bool keep = false;              // the running forward is a long window
@@ -5542,6 +5546,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     qlin(d.wo, d_dsa_o, T, d_mixer);
 }
 
+// NCX_DUMMY_AT=<point>,<n>: n empty kernels at one point of every overlapped MoE layer of a decode step (0 = before the fork, 1 = end of the mixer chain on the
+// second stream, 2 = end of the routed chain, 3 = after the join). A probe: what a launch costs at that point, i.e. whether the point is on the critical path.
+__global__ void k_ncx_noop() {}
+
 void Engine::forward(const int* ids, int T) {
     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
     ++promo_gen;
@@ -5630,7 +5638,18 @@ void Engine::forward(const int* ids, int T) {
     static long ht_cnt = 0;
     double ht_t[8] = {};
     auto hts = [&](int i) { if (ht_on && T == 1) ht_t[i] = now_s(); };
+    // NCX_DUMMY_AT probe: point 1 is queued before the join event of the second stream (so it lengthens the mixer chain), the others where the timeline marks are
+    auto dum = [&](int i) {
+        static const int dum_at = std::getenv("NCX_DUMMY_AT") ? std::atoi(std::getenv("NCX_DUMMY_AT")) : -1;
+        static const int dum_n = (std::getenv("NCX_DUMMY_AT") && std::strchr(std::getenv("NCX_DUMMY_AT"), ',')) ? std::atoi(std::strchr(std::getenv("NCX_DUMMY_AT"), ',') + 1) : 0;
+        if (dum_n > 0 && i == dum_at && T <= 8) {
+            static bool said = false;
+            if (!said) { said = true; std::fprintf(stderr, "[ncx] NCX_DUMMY_AT: %d empty kernels at point %d of every overlapped MoE layer (point 1 before the join event)\n", dum_n, dum_at); }
+            for (int k = 0; k < dum_n; ++k) k_ncx_noop<<<1, 32, 0, st>>>();
+        }
+    };
     auto tl = [&](const Layer& l, int i) {
+        if (i != 1) dum(i);
         if (!tl_on || T != 1) return;
         const size_t li = (size_t)(&l - L.data());
         if (tl_ev.empty()) { tl_ev.resize(L.size() * 4); for (auto& e : tl_ev) CK(cudaEventCreate(&e)); tl_rec.assign(L.size(), 0); }
@@ -5726,7 +5745,7 @@ void Engine::forward(const int* ids, int T) {
                         rd_wait = true;
                         mixer_body(l, false); shared_early(l);
                         rd_wait = false;
-                        CK(cudaEventRecord(ev_join, st));
+                        dum(1); CK(cudaEventRecord(ev_join, st));
                         tl(l, 1);
                         std::swap(st, st2);
                     }
@@ -5759,7 +5778,7 @@ void Engine::forward(const int* ids, int T) {
                     std::swap(st, st2);
                     CK(cudaStreamWaitEvent(st, ev_fork, 0));
                     mixer_body(l, fuse_mix_ffn); shared_early(l);
-                    CK(cudaEventRecord(ev_join, st));
+                    dum(1); CK(cudaEventRecord(ev_join, st));
                     tl(l, 1);
                     std::swap(st, st2);
                 }
@@ -5812,7 +5831,7 @@ void Engine::forward(const int* ids, int T) {
                     if (fr) rd_wait = true;
                     mixer_body(l, false); shared_early(l);
                     rd_wait = false;
-                    CK(cudaEventRecord(ev_join, st));
+                    dum(1); CK(cudaEventRecord(ev_join, st));
                     tl(l, 1);
                     std::swap(st, st2);
                 }

@@ -7,6 +7,7 @@
 // the KV rows and the hidden rows of those tokens are already right. A greedy token that is not the draft, or that leads the second best by less than CW_LEAD, is
 // decided by an ordinary one-row step. The accepted rows themselves carry prefill arithmetic, as if that passage had been part of the prompt.
 static int g_copy_window = 0;            // --copy-window: most drafts per window, 0 = off
+static bool g_cw_gemm = false;           // NCX_CW_GEMM=1: a long window's rows meet the output head as FP16 products (one decode of the head per window, not one per 8 rows)
 static bool g_cw_pipe = false;           // NCX_CW_PIPE=1 (layer split): after a window that ended full, the next two go through the stages as a pipeline
 static constexpr int CW_START = 32;      // copied tokens before the first long window
 static constexpr int CW_MIN = 64;        // a window that ends early costs about as much as three verify windows of 8 rows: no shorter ones
@@ -31,6 +32,53 @@ __global__ void k_cw_top2(const float* __restrict__ lg, int vocab, CwTop2* __res
     }
     __syncthreads();
     if (t == 0) out[blockIdx.y * CW_SEG + blockIdx.x] = s[0];
+}
+// the same over FP16 scores of one piece: c[row * seg + v] (GEMM output, column = row of the window), block = row, token ids start at `first`
+__global__ void k_cw_top2_h(const __half* __restrict__ c, int seg, int first, int piece, CwTop2* __restrict__ out) {
+    __shared__ CwTop2 s[256];
+    const int t = threadIdx.x;
+    const __half* p = c + (size_t)blockIdx.x * seg;
+    CwTop2 b{-1e30f, -1e30f, 0x7fffffff, 0};
+    for (int i = t; i < seg; i += 256) cw_join(b, {__half2float(p[i]), -1e30f, first + i, 0});
+    s[t] = b;
+    for (int w = 128; w > 0; w >>= 1) {
+        __syncthreads();
+        if (t < w) { CwTop2 x = s[t]; cw_join(x, s[t + w]); s[t] = x; }
+    }
+    __syncthreads();
+    if (t == 0) out[blockIdx.x * CW_SEG + piece] = s[0];
+}
+// best and second-best score of rows [0, R) of `hid` over the whole vocabulary -> c.g_htop [R, CW_SEG] (false: not available, the caller takes the 8-row path)
+static bool cw_gemm_top2(Engine& e, const bf16* hid, int R) {
+    Engine::CopyWin& c = e.cw;
+    const int seg = VOCAB / CW_SEG, rows = g_copy_window + 1;
+    if (c.g_state == 0) {
+        c.g_state = -1;
+        const size_t top = sizeof(CwTop2) * (size_t)rows * CW_SEG;
+        if (cudaMalloc(&c.g_w16, (size_t)seg * H * 2) == cudaSuccess && cudaMalloc(&c.g_a16, (size_t)rows * H * 2) == cudaSuccess &&
+            cudaMalloc(&c.g_c16, (size_t)rows * seg * 2) == cudaSuccess && cudaMalloc(&c.g_dtop, top) == cudaSuccess && cudaMallocHost(&c.g_htop, top) == cudaSuccess) c.g_state = 1;
+        else { (void)cudaGetLastError(); std::fprintf(stderr, "[ncx] NCX_CW_GEMM: no memory on GPU %d, the 8-row path stays\n", e.dev); }
+    }
+    if (c.g_state != 1 || R > rows) return false;
+    const QLin& w = e.lm_head;
+    const size_t rb = (size_t)ncx::matrix_bytes(w.code, 1, (uint64_t)w.K);
+    ncx::launch_bf16_to_h(hid, c.g_a16, (size_t)R * H, e.st);
+    cublasSetStream(e.cb, e.st);
+    const float one = 1.0f, zero = 0.0f;
+    for (int piece = 0; piece < CW_SEG; ++piece) {
+        bf16* wb = reinterpret_cast<bf16*>(c.g_w16);
+        ncx::launch_decode_bf16(w.code, w.raw + (size_t)piece * seg * rb, seg, w.K, false, nullptr, wb, e.st);
+        ncx::launch_bf16_to_h(wb, c.g_w16, (size_t)seg * H, e.st);  // in place, element by element
+        if (!e.rtab_gemm(seg, R, w.K, c.g_w16, c.g_a16, c.g_c16)) {
+            const cublasStatus_t s = cublasGemmEx(e.cb, CUBLAS_OP_T, CUBLAS_OP_N, seg, R, w.K, &one, c.g_w16, CUDA_R_16F, w.K, c.g_a16, CUDA_R_16F, w.K, &zero,
+                                                  c.g_c16, CUDA_R_16F, seg, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] NCX_CW_GEMM: GEMM failed (%d)\n", (int)s); std::exit(2); }
+        }
+        k_cw_top2_h<<<R, 256, 0, e.st>>>(c.g_c16, seg, piece * seg, piece, (CwTop2*)c.g_dtop);
+    }
+    CK(cudaMemcpyAsync(c.g_htop, c.g_dtop, sizeof(CwTop2) * (size_t)R * CW_SEG, cudaMemcpyDeviceToHost, e.st));
+    CK(cudaStreamSynchronize(e.st));
+    return true;
 }
 static_assert(VOCAB % (CW_SEG * 256) == 0, "k_cw_top2 covers whole pieces");
 
@@ -71,6 +119,8 @@ static void cw_setup(Engine& e) {
     if (g_copy_window < CW_MIN) { g_copy_window = 0; return; }
     if (e.peer || e.peer_pool) { std::fprintf(stderr, "[ncx] --copy-window: not with --peer-device, off\n"); g_copy_window = 0; return; }
     g_copy_window = std::min(g_copy_window, e.Tmax - 1);
+    g_cw_gemm = std::getenv("NCX_CW_GEMM") && std::atoi(std::getenv("NCX_CW_GEMM")) != 0 && e.lm_head.is_iq() && !e.lm_head.bf;
+    if (g_cw_gemm) std::fprintf(stderr, "[ncx] NCX_CW_GEMM: long windows are verified with FP16 products of the output head (greedy requests)\n");
     g_cw_pipe = e.nxt && std::getenv("NCX_CW_PIPE") && std::atoi(std::getenv("NCX_CW_PIPE")) != 0;
     bool ok = cw_setup_one(e, true);
     if (ok && e.nxt) e.nxt_w->run([&] { ok = cw_setup_one(*e.nxt, false); });
@@ -179,12 +229,13 @@ static int cw_cycle(Spec2& S, int y_cur, int src, int budget, std::vector<int>& 
     // rows [0, R) of final-hidden rows `hid` against the drafts dq[0, Kd): accepted drafts, the token behind them (-1: none), or "an ordinary step decides"
     auto verify = [&](const bf16* hid, const int* dq, int R, int Kd, int& acc_w, int& next_w, bool& step_w) {
         acc_w = 0; next_w = -1; step_w = false;
+        const bool all = !sampler && g_cw_gemm && R > 16 && cw_gemm_top2(e, hid, R);
         for (int r0 = 0; r0 < R && next_w < 0 && !step_w; r0 += 8) {
             const int n = std::min(8, R - r0);
-            const CwTop2* top = (const CwTop2*)c.h_top;
-            e.logits_from(hid, r0, n);
+            const CwTop2* top = all ? (const CwTop2*)c.g_htop + (size_t)r0 * CW_SEG : (const CwTop2*)c.h_top;
+            if (!all) e.logits_from(hid, r0, n);
             if (sampler && prepare_sampler) prepare_sampler(n);
-            if (!sampler) {
+            if (!sampler && !all) {
                 k_cw_top2<<<dim3(CW_SEG, n), 256, 0, e.st>>>(e.d_logits, VOCAB, (CwTop2*)c.d_top);
                 CK(cudaMemcpyAsync(c.h_top, c.d_top, sizeof(CwTop2) * CW_SEG * n, cudaMemcpyDeviceToHost, e.st));
                 CK(cudaStreamSynchronize(e.st));

@@ -3833,16 +3833,29 @@ size_t Engine::free_vram_now() {
 }
 
 void Engine::gtt_watch(const char* where) {
-    if (!ncx_ekv_drm()) return;
+    // NCX_EKV_REMAP=1: when the driver has moved buffers of this card to system memory, map every chunk of the elastic K/V and of the expert pool
+    // again with its own handle (after a move the GPU page table still points at the old place; see hipvmm::remap_chunks)
+    static const bool remap = std::getenv("NCX_EKV_REMAP") && std::atoi(std::getenv("NCX_EKV_REMAP")) != 0;
+    if (!ncx_ekv_drm() && !remap) return;
     size_t df = 0, g = 0;
     if (!ncx_drm_mem(dev, &df, &g)) return;
     if (gtt_base == (size_t)-1) {
         gtt_base = gtt_last = g;
+        if (remap) std::fprintf(stderr, "[kv] NCX_EKV_REMAP: GPU %d maps its elastic chunks again when the driver moves buffers to system memory (GTT %.0f MiB now)\n", dev, g / 1048576.0);
+        if (!ncx_ekv_drm()) return;
         std::fprintf(stderr, "[kv] NCX_EKV_DRM: GPU %d free memory and the elastic margin follow the driver's counters (free %.0f MiB, GTT %.0f MiB, margin %.0f MiB)\n",
                      dev, df / 1048576.0, g / 1048576.0, ncx_ekv_margin() / 1048576.0);
         return;
     }
-    if (g >= gtt_last + (4ull << 20)) {
+    if (remap && g >= gtt_last + (1ull << 20)) {
+        const double t0 = now_s();
+        (void)cudaDeviceSynchronize();
+        const long nk = kv_elastic ? kv_arena.remap_all() : 0, np = pool_elastic ? pool_arena.remap_all() : 0;
+        (void)cudaDeviceSynchronize();
+        std::fprintf(stderr, "[kv] NCX_EKV_REMAP (%s): GPU %d GTT %.0f -> %.0f MiB, remapped %ld K/V chunks and %ld pool chunks in %.0f ms%s\n",
+                     where, dev, gtt_last / 1048576.0, g / 1048576.0, nk, np, (now_s() - t0) * 1e3, nk < 0 || np < 0 ? " - FAILED, results may be wrong" : "");
+    }
+    if (ncx_ekv_drm() && g >= gtt_last + (4ull << 20)) {
         std::fprintf(stderr, "[kv] WARNING (%s): the driver moved buffers of GPU %d to system memory: GTT %.0f -> %.0f MiB, %.0f MiB of dedicated memory free. Results may be wrong from here; raise NCX_EKV_MARGIN_MIB\n",
                      where, dev, gtt_last / 1048576.0, g / 1048576.0, df / 1048576.0);
     }

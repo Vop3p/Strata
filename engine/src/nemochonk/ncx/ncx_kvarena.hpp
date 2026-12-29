@@ -55,6 +55,23 @@ inline hipMemAllocationProp device_prop(int dev) {
     prop.location.id = dev;
     return prop;
 }
+// amdgpu can move a mapped chunk to system memory when the card is full and leave the GPU page table pointing at the old place (the chunk then reads
+// another buffer's data, and a write to it lands in that buffer). Unmapping and mapping the chunk again with its own handle brings it back; the
+// contents stay with the handle. Returns false when a chunk could not be mapped again.
+inline bool remap_chunks(uint8_t* va, size_t chunk, const std::vector<hipMemGenericAllocationHandle_t>& h, const hipMemAllocationProp& prop) {
+    if (h.empty()) return true;
+    for (size_t i = 0; i < h.size(); ++i) hipMemUnmap(va + i * chunk, chunk);
+    flush_tlb();
+    hipMemAccessDesc acc = {};
+    acc.location = prop.location;
+    acc.flags = hipMemAccessFlagsProtReadWrite;
+    bool ok = true;
+    for (size_t i = 0; i < h.size(); ++i) {
+        if (hipMemMap(va + i * chunk, chunk, 0, h[i], 0) != hipSuccess) { (void)hipGetLastError(); ok = false; continue; }
+        if (hipMemSetAccess(va + i * chunk, chunk, &acc, 1) != hipSuccess) { (void)hipGetLastError(); ok = false; }
+    }
+    return flush_tlb() && ok;
+}
 }  // namespace hipvmm
 
 class KvArena {
@@ -119,6 +136,14 @@ public:
         }
         // amdgpu keeps the old translation of an unmapped range until the next flush: flush before those pages are handed out again
         if (any && hipvmm::flush_mode() >= 2 && !hipvmm::flush_tlb()) std::fprintf(stderr, "[ncx] elastic KV: the TLB flush after an unmap failed\n");
+    }
+
+    // see hipvmm::remap_chunks; returns the number of chunks, -1 on failure
+    long remap_all() {
+        long n = 0;
+        bool ok = true;
+        for (auto& r : regions_) { ok = hipvmm::remap_chunks(r.va, chunk_, r.h, prop_) && ok; n += (long)r.h.size(); }
+        return ok ? n : -1;
     }
 
     size_t mapped_bytes() const {
@@ -226,6 +251,8 @@ public:
         return mapped_bytes();
     }
 
+    long remap_all() { return !va_ ? 0 : hipvmm::remap_chunks(va_, chunk_, h_, prop_) ? (long)h_.size() : -1; }
+
     void release_all() {
         if (!va_) return;
         trim_to(0);
@@ -330,6 +357,7 @@ public:
         }
     }
 
+    long remap_all() { return 0; }  // HIP only (amdgpu)
     size_t mapped_bytes() const {
         size_t t = 0;
         for (const auto& r : regions_) t += r.mapped;
@@ -387,6 +415,7 @@ public:
         return true;
     }
     uint8_t* base() const { return reinterpret_cast<uint8_t*>(va_); }
+    long remap_all() { return 0; }  // HIP only (amdgpu)
     size_t mapped_bytes() const { return mapped_; }
     size_t reserved_bytes() const { return reserved_; }
     size_t granule() const { return gran_; }

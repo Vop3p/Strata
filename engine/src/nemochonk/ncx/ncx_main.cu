@@ -185,6 +185,49 @@ static double ncx_host_avail_bytes() {
 }
 #endif
 
+// The amdgpu driver's own counters for a card (Linux sysfs): free dedicated memory and how much of the card's buffers sit in system memory
+// (GTT). hipMemGetInfo reports more free memory than the driver has, and once the dedicated memory is full the driver moves buffers to
+// GTT: a mapped chunk then reads back wrong while it moves (2x RX 6900 XT: garbled replies after a long prefill, NCX_EKV_DRM=1).
+static bool ncx_drm_mem(int dev, size_t* vram_free, size_t* gtt_used) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    static std::mutex mu;
+    static std::map<int, std::string> dirs;
+    std::string d;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = dirs.find(dev);
+        if (it == dirs.end()) {
+            char id[64] = {};
+            if (hipDeviceGetPCIBusId(id, (int)sizeof id - 1, dev) == hipSuccess) {
+                for (char& c : id) c = (char)std::tolower((unsigned char)c);
+                d = std::string("/sys/bus/pci/devices/") + id;
+                FILE* f = std::fopen((d + "/mem_info_vram_used").c_str(), "r");
+                if (f) std::fclose(f); else d.clear();
+            } else (void)hipGetLastError();
+            dirs[dev] = d;
+        } else d = it->second;
+    }
+    if (d.empty()) return false;
+    auto rd = [&](const char* n, size_t* v) {
+        FILE* f = std::fopen((d + "/" + n).c_str(), "r");
+        if (!f) return false;
+        unsigned long long x = 0;
+        const bool ok = std::fscanf(f, "%llu", &x) == 1;
+        std::fclose(f);
+        *v = (size_t)x;
+        return ok;
+    };
+    size_t tot = 0, used = 0, g = 0;
+    if (!rd("mem_info_vram_total", &tot) || !rd("mem_info_vram_used", &used) || !rd("mem_info_gtt_used", &g)) return false;
+    *vram_free = tot > used ? tot - used : 0;
+    *gtt_used = g;
+    return true;
+#else
+    (void)dev; (void)vram_free; (void)gtt_used;
+    return false;
+#endif
+}
+
 // cudaMemGetInfo, made right for unified memory (nc-spark lane). On the GB10 (DGX Spark) the GPU's "free" memory is the system's
 // MemFree: the page cache of the pack just read (47 GiB) counts as used, so the planner saw 54 of 122 GiB, picked a 20 GiB expert
 // POOL and then read experts from SSD. The cache is reclaimable, so on an integrated GPU free = max(cudaMemGetInfo, MemAvailable).
@@ -953,6 +996,9 @@ struct Engine {
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
     void shrink_hot_pool_for_kv(size_t want_free);
+    size_t free_vram_now();           // free device memory; with NCX_EKV_DRM=1 the smaller of the runtime's and the driver's figure
+    void gtt_watch(const char* where);  // NCX_EKV_DRM=1: says so when the driver has moved buffers of this card to system memory
+    size_t gtt_base = (size_t)-1, gtt_last = 0;
     int verify_pool(const char* tag);  // NCX_POOL_VERIFY: compare every resident expert slot with its host source
     void restore_hot_pool_after_kv();
     int cpu_threads = -1, cpu_admit = 3;
@@ -3767,9 +3813,54 @@ int Engine::verify_pool(const char* tag) {
     return bad;
 }
 
+static bool ncx_ekv_drm() {
+    static const bool on = std::getenv("NCX_EKV_DRM") && std::atoi(std::getenv("NCX_EKV_DRM")) != 0;
+    return on;
+}
+static size_t ncx_ekv_margin() {
+    static const size_t m = (std::getenv("NCX_EKV_MARGIN_MIB") ? (size_t)std::atoll(std::getenv("NCX_EKV_MARGIN_MIB")) : 384ull) << 20;
+    return m;
+}
+
+size_t Engine::free_vram_now() {
+    size_t fb = 0, tb = 0;
+    ncx_mem_info(&fb, &tb);
+    if (ncx_ekv_drm()) {
+        size_t df = 0, g = 0;
+        if (ncx_drm_mem(dev, &df, &g)) fb = std::min(fb, df);
+    }
+    return fb;
+}
+
+void Engine::gtt_watch(const char* where) {
+    if (!ncx_ekv_drm()) return;
+    size_t df = 0, g = 0;
+    if (!ncx_drm_mem(dev, &df, &g)) return;
+    if (gtt_base == (size_t)-1) {
+        gtt_base = gtt_last = g;
+        std::fprintf(stderr, "[kv] NCX_EKV_DRM: GPU %d free memory and the elastic margin follow the driver's counters (free %.0f MiB, GTT %.0f MiB, margin %.0f MiB)\n",
+                     dev, df / 1048576.0, g / 1048576.0, ncx_ekv_margin() / 1048576.0);
+        return;
+    }
+    if (g >= gtt_last + (4ull << 20)) {
+        std::fprintf(stderr, "[kv] WARNING (%s): the driver moved buffers of GPU %d to system memory: GTT %.0f -> %.0f MiB, %.0f MiB of dedicated memory free. Results may be wrong from here; raise NCX_EKV_MARGIN_MIB\n",
+                     where, dev, gtt_last / 1048576.0, g / 1048576.0, df / 1048576.0);
+    }
+    gtt_last = g;
+}
+
 void Engine::restore_hot_pool_after_kv() {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
-    const size_t mapped = pool_arena.grow_to(pool_arena.reserved_bytes());
+    size_t want = pool_arena.reserved_bytes();
+    if (ncx_ekv_drm()) {
+        // give the pool back only as far as the margin allows: a full card is where the driver starts moving buffers to system memory
+        const size_t fb = free_vram_now(), margin = ncx_ekv_margin();
+        const size_t ck = std::max<size_t>(pool_arena.granule(), (size_t)16 << 20);
+        const size_t room = fb > margin ? (fb - margin) / ck * ck : 0;
+        want = std::min(want, pool_arena.mapped_bytes() + room);
+    }
+    const size_t mapped = want > pool_arena.mapped_bytes() ? pool_arena.grow_to(want) : pool_arena.mapped_bytes();
+    gtt_watch("pool restore");
     int nh = tier.nhot_active;
     while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
     if (nh > tier.nhot_active) {
@@ -3787,12 +3878,11 @@ bool Engine::ensure_kv_for(int tokens) {
         // Free device memory kept after the K/V grows. hipMemGetInfo reports about 100 MiB more than the driver really has on this card, and
         // once the VRAM is full amdgpu places new chunks in system memory (GTT): the mapped K/V then reads back wrong (2x RX 6900 XT, 128 MiB
         // fails, 256 MiB and more pass). NCX_EKV_MARGIN_MIB overrides.
-        static const size_t margin = (std::getenv("NCX_EKV_MARGIN_MIB") ? (size_t)std::atoll(std::getenv("NCX_EKV_MARGIN_MIB")) : 384ull) << 20;
-        size_t fb = 0, tb = 0;
-        ncx_mem_info(&fb, &tb);
+        const size_t margin = ncx_ekv_margin();
+        size_t fb = free_vram_now();
         if (fb < need_kv + margin && r4_extra_active) {
             evict_r4_extra();
-            ncx_mem_info(&fb, &tb);
+            fb = free_vram_now();
         }
         if (fb < need_kv + margin && pool_elastic && !pp_on) {
             shrink_hot_pool_for_kv(need_kv + margin - fb);
@@ -3810,6 +3900,7 @@ bool Engine::ensure_kv_for(int tokens) {
             }
         }
     kv_ok_done:;
+        gtt_watch("K/V growth");
     }
     const size_t m = kv_arena.mapped_bytes();
     if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {

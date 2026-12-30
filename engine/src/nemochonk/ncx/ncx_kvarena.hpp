@@ -217,6 +217,7 @@ public:
     size_t mapped_bytes() const { return h_.size() * chunk_; }
     size_t reserved_bytes() const { return reserved_; }
     size_t granule() const { return gran_; }
+    size_t chunk() const { return chunk_; }
 
     size_t trim_to(size_t keep_bytes) {
         if (!va_) return 0;
@@ -419,6 +420,7 @@ public:
     size_t mapped_bytes() const { return mapped_; }
     size_t reserved_bytes() const { return reserved_; }
     size_t granule() const { return gran_; }
+    size_t chunk() const { return chunk_; }
 
     size_t trim_to(size_t keep_bytes) {
         if (!va_) return 0;

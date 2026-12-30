@@ -936,6 +936,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.img_active = has_new_img_tokens;
         }
         const double t0 = now_s();
+        if (e.prof) { e.pflush(); e.pacc.clear(); e.ppair.clear(); e.ppn.clear(); e.ht_sync = e.ht_host = 0; e.ht_n = 0; e.pf_sync = e.pf_host = e.pf_logic = 0; e.pf_n = 0; if (e.nxt) e.nxt_w->run([&] { e.nxt->pflush(); e.nxt->pacc.clear(); e.nxt->ppair.clear(); e.nxt->ppn.clear(); e.nxt->ht_sync = e.nxt->ht_host = 0; e.nxt->ht_n = 0; e.nxt->pf_sync = e.nxt->pf_host = e.nxt->pf_logic = 0; e.nxt->pf_n = 0; }); }  // E1456: the table of a prompt read starts here (decode marks and idle time before it are dropped)
         bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
         bool have_prev = false;
         if (use_parked) {
@@ -1021,6 +1022,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("ERR context_memory\n");
             std::fflush(stdout);
             continue;
+        }
+        if (e.kv_elastic && std::getenv("NCX_EKV_V2") && std::atoi(std::getenv("NCX_EKV_V2"))) {
+            // NCX_EKV_V2: the second card learns the prompt length here too (bit 2: one pool shrink for the request instead of one per chunk),
+            // then both cards take back the experts an earlier, longer conversation pushed out of slots that stay mapped (bit 0).
+            const int v2 = std::atoi(std::getenv("NCX_EKV_V2"));
+            if (e.nxt && (v2 & 4)) e.nxt_w->run([&] { if (e.nxt->kv_elastic) (void)e.nxt->ensure_kv_for(n); });
+            if (v2 & 1) { e.kv_refill(); if (e.nxt) e.nxt_w->run([&] { e.nxt->kv_refill(); }); }
         }
         live_prompt_len = n;
         int o = reused;
@@ -1218,7 +1226,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     continue;
                 }
             }
-            const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
+            int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
+            {   // NCX_PP_TAIL=K (E1458, layer split only, off by default): the last main chunk of a prompt read is cut into (rest, K). The front stage waits for the
+                // next stage to finish the last chunk, so a short last chunk shortens that wait; one more chunk costs its fixed part, hence only when rest >= 640.
+                static const int pp_tail = [] { const char* v = std::getenv("NCX_PP_TAIL"); const int k = v ? std::atoi(v) : 0;
+                                                if (k > 0) std::fprintf(stderr, "[ncx] NCX_PP_TAIL=%d: the last chunk of a prompt read is at most %d tokens (layer split)\n", k, k); return k; }();
+                if (pp_tail > 0 && e.nxt && o + T == pp_main_end && T >= pp_tail + 640) T -= pp_tail;
+            }
             e.pipe_next = e.nxt && o + T < n;
             e.forward(ids.data() + o, T);
             if (mtp_live && e.fin_rows) {  // pipelined layer split: the drafter reads the previous chunk now, its final rows came back with this hand-off
@@ -1249,6 +1263,23 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                                  si, n, n - reused, (unsigned long long)(x->tier.misses - last_m[si]), (unsigned long long)(x->tier.scratch_fetch - last_s[si]),
                                  (double)(x->tier.fetch_bytes - last_b[si]) / 1073741824.0, x->tier.nhot_active, x->pack.experts.size());
                     last_m[si] = x->tier.misses; last_b[si] = x->tier.fetch_bytes; last_s[si] = x->tier.scratch_fetch;
+                    if (x->pf_cpu_calls) {
+                        const double c = (double)x->pf_cpu_calls;
+                        std::fprintf(stderr, "[ncx] pp stats: stage %d NCX_PF_CPU per layer-chunk: CPU took %.1f experts (%.1f pairs) in %.2f ms (host blocked %.2f ms, %.0f us per pair); "
+                                             "%.1f experts (%.1f MiB) left to upload (%ld calls)\n", si, x->pf_cpu_exp / c, x->pf_cpu_pairs / c, 1e3 * x->pf_cpu_span / c, 1e3 * x->pf_cpu_block / c,
+                                     x->pf_cpu_pairs ? 1e6 * x->pf_cpu_span / (double)x->pf_cpu_pairs : 0.0, x->pf_cpu_left / c, x->pf_cpu_left_mib / c, x->pf_cpu_calls);
+                        x->pf_cpu_calls = x->pf_cpu_exp = x->pf_cpu_pairs = x->pf_cpu_left = 0; x->pf_cpu_span = x->pf_cpu_block = x->pf_cpu_left_mib = 0;
+                    }
+                    if (x->pp_calls) {
+                        long me = 0, mp = 0; for (int b = 0; b < 8; ++b) { me += x->pph[b]; mp += x->pphp[b]; }
+                        std::fprintf(stderr, "[ncx] pp stats: stage %d uploads by pairs served (1 | 2 | 3-4 | 5-8 | 9-16 | 17-32 | 33-64 | 65+): experts %ld %ld %ld %ld %ld %ld %ld %ld; pairs %ld %ld %ld %ld %ld %ld %ld %ld; "
+                                             "per layer-chunk: %.1f uploaded experts serving %.1f pairs, %.1f resident experts serving %.1f pairs, of %.0f pairs (%ld calls)\n",
+                                     si, x->pph[0], x->pph[1], x->pph[2], x->pph[3], x->pph[4], x->pph[5], x->pph[6], x->pph[7],
+                                     x->pphp[0], x->pphp[1], x->pphp[2], x->pphp[3], x->pphp[4], x->pphp[5], x->pphp[6], x->pphp[7],
+                                     (double)me / x->pp_calls, (double)mp / x->pp_calls, (double)x->pp_res_n / x->pp_calls, (double)x->pp_res_pairs / x->pp_calls, (double)x->pp_pairs / x->pp_calls, x->pp_calls);
+                        for (int b = 0; b < 8; ++b) x->pph[b] = x->pphp[b] = 0;
+                        x->pp_pairs = x->pp_res_pairs = x->pp_calls = x->pp_res_n = 0;
+                    }
                 }
             }
         }
@@ -1257,6 +1288,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         e.img_active = false;
         e.img_next = 0;
         const double pp_ms = (now_s() - t0) * 1000.0;
+        if (e.prof && n - reused > 8) {  // E1456: NCX_PROF on the serve path, one table per stage for the prompt read just finished
+            e.pflush();
+            std::fprintf(stderr, "[prof] stage 0, prompt %d tokens (%d new), wall %.1f ms = %.4f ms/token:\n", n, n - reused, pp_ms, pp_ms / (n - reused));
+            e.pprint(n - reused); e.pacc.clear(); e.ppair.clear(); e.ppn.clear();
+            std::fprintf(stderr, "[prof] stage 0 prefill pool steps: %ld, host waited for the router ids %.1f us/token, host work after them %.1f us/token (pair sorting %.1f)\n", e.pf_n, 1e6 * e.pf_sync / (n - reused), 1e6 * e.pf_host / (n - reused), 1e6 * e.pf_logic / (n - reused));
+            if (e.nxt) e.nxt_w->run([&] { e.nxt->pflush(); std::fprintf(stderr, "[prof] stage 1, prompt %d tokens (%d new):\n", n, n - reused); e.nxt->pprint(n - reused); e.nxt->pacc.clear(); e.nxt->ppair.clear(); e.nxt->ppn.clear(); std::fprintf(stderr, "[prof] stage 1 prefill pool steps: %ld, host waited for the router ids %.1f us/token, host work after them %.1f us/token (pair sorting %.1f)\n", e.nxt->pf_n, 1e6 * e.nxt->pf_sync / (n - reused), 1e6 * e.nxt->pf_host / (n - reused), 1e6 * e.nxt->pf_logic / (n - reused)); });
+        }
         if (stopped) {
             if (e.pp_on) e.pp_end();
             live.resize((size_t)o);

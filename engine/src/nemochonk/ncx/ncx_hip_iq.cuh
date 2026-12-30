@@ -2374,6 +2374,15 @@ constexpr bool iq_has_half_scale_32() {
 
 // NCX_HIP_IQ_2D_COLWAVE=1 (off by default): in the 2D kernels a wave owns 8 token columns and skips the dot products
 // when all of them are padding; the per-output arithmetic is unchanged.
+// NCX_HIP_IQ_SMALL_PROBE=1 (E1456b, timing only, the output is wrong): the kernels of the small expert groups are not launched
+inline bool iq_small_probe() {
+    static const bool on = [] {
+        const bool v = std::getenv("NCX_HIP_IQ_SMALL_PROBE") && std::atoi(std::getenv("NCX_HIP_IQ_SMALL_PROBE")) != 0;
+        if (v) std::fprintf(stderr, "[ncx] NCX_HIP_IQ_SMALL_PROBE=1: TIMING PROBE, the small-group expert kernels are not launched, the output is wrong\n");
+        return v;
+    }();
+    return on;
+}
 inline int iq_2d_colwave() {
     static const int v = []() {
         const int on = std::getenv("NCX_HIP_IQ_2D_COLWAVE") ? std::atoi(std::getenv("NCX_HIP_IQ_2D_COLWAVE")) : 0;
@@ -2806,6 +2815,7 @@ inline void launch_w1_r2_bkt_small(const ExpDesc* tab, const int* order, const i
                                    const int* ng, int np, const int8_t* zq, const float* zsc, int K10, float clamp_scale,
                                    int8_t* aq, float* asc, cudaStream_t st) {
     const int g0 = std::min(512, np);
+    if (iq_small_probe()) return;   // E1456b timing probe: the small-group kernel is not launched (wrong output)
     k_expert_iq_w1_r2_hip<CODE><<<dim3(4096 / 128, g0), 256, 0, st>>>(tab, order, b_e, b_s, b_c, ng + 0, zq, zsc, K10, clamp_scale, aq, asc);
 }
 
@@ -2822,7 +2832,7 @@ inline void launch_w2_r2_bkt(const ExpDesc* tab, const int* order, const int* b_
                              int stride, const int* ng, int np, const int8_t* aq, const float* as, float* y, cudaStream_t st) {
     const int g0 = std::min(512, np);
     const int g1 = np / 9 + 1;
-    k_expert_iq_w2_r2_hip<CODE><<<dim3(768 / 16, g0), 256, 0, st>>>(tab, order, b_e, b_s, b_c, ng + 0, aq, as, y);
+    if (!iq_small_probe()) k_expert_iq_w2_r2_hip<CODE><<<dim3(768 / 16, g0), 256, 0, st>>>(tab, order, b_e, b_s, b_c, ng + 0, aq, as, y);
     if (np > 8) k_expert_iq_w2_2d_sdot4_r2<CODE, false><<<dim3(768 / 64, g1), 256, 0, st>>>(tab, order, b_e + stride, b_s + stride, b_c + stride, ng + 1, aq, as, y, iq_2d_colwave());
 }
 
@@ -2953,7 +2963,9 @@ inline bool try_launch_expert_pairs_iq_hip(
                     int* b_e = gs.wl;
                     int* b_s = gs.wl + 3 * stride;
                     int* b_c = gs.wl + 6 * stride;
+                    if (g_probe) g_probe("x_pre");    // E1456d: what precedes this expert call (waits for uploads land here)
                     k_quant_zb_hip<<<cur_T, 96, 0, st>>>(sc.z, cur_T, gs.zq, gs.zsc);
+                    if (g_probe) g_probe("x_quant");
                     // NCX_HIP_IQ_2D_ORDER=0 restores the first-come order inside an expert's run (not reproducible run to run).
                     static const bool det_order = !std::getenv("NCX_HIP_IQ_2D_ORDER") || std::atoi(std::getenv("NCX_HIP_IQ_2D_ORDER")) != 0;
                     const int bm_w = (cur_T + 31) / 32;
@@ -2964,6 +2976,7 @@ inline bool try_launch_expert_pairs_iq_hip(
                     }
                     k_group_pairs_r2_bkt2<false><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, nullptr, b_e, b_s, b_c, stride, gs.ng, small_2d,
                                                                     det_order ? gs.bm : nullptr, bm_w, K10);
+                    if (g_probe) g_probe("x_group");
                     static const bool grp_stats = std::getenv("NCX_PP_STATS") != nullptr && std::getenv("NCX_PP_GROUPS") != nullptr;
                     if (grp_stats) iq_grp_stats(b_e, b_c, stride, gs.ng, st, np, cur_T);
                     NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_r2_bkt_small, tab, gs.order, b_e, b_s, b_c, gs.ng, np, gs.zq, gs.zsc, K10, clamp_scale, sc.aq, sc.as, st);

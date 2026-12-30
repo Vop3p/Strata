@@ -16,7 +16,7 @@ struct StrataDenseI8Buf {
     int64_t acc_bytes = 0;
     void* chk = nullptr;      // STRATA_DENSE_I8_SPLITK_CHECK: the unsplit product's output, for the comparison
     int64_t chk_bytes = 0;
-    int8_t* wq = nullptr;     // STRATA_DENSE_I8_WPAD: the weight's int8 rows (row stride an odd multiple of 128 bytes)
+    int8_t* wq = nullptr;     // STRATA_DENSE_I8_WPAD: the weight's int8 rows (side buffer)
     int64_t wq_bytes = 0;
     int dev = -1;
 };

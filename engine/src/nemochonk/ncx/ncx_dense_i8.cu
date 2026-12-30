@@ -1,5 +1,5 @@
 // ncx/ncx_dense_i8.cu - the Qwen4 engine's src/prefill/dense_i8.cu (fork prod/v0242, 633d3b46) brought over for the Nano trunk products (E1484).
-// One change: the weight's int8 rows may go to a side buffer whose row stride is an odd multiple of 128 bytes (STRATA_DENSE_I8_WPAD, E1474 / E1477).
+// One change: the weight's int8 rows may go to a side buffer (STRATA_DENSE_I8_WPAD).
 // src/prefill/dense_i8.cu - E947 (opt-in STRATA_DENSE_I8=1): the dense prompt GEMM as W8A8 int8 on RDNA2.
 //
 // The product kernel is rdna2_sdot4_128x128_prod from unixyo/rdna2-diffusion-sage-hip (MIT, Copyright (c) unixyo;
@@ -854,10 +854,10 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
     if (tim.on && tim.dev < 0) tim.on = false;
     hipEvent_t t_wq0 = tim.mark();
     const bool w_side = side_run((const __half*) W, N);   // before v1 overwrites W in place
-    // E1474 / E1477: many waves reading many rows at the same column are slow when the row stride / 128 B holds factors of 2 (2K = the in-place
-    // stride is the worst case for every K here). STRATA_DENSE_I8_WPAD=1: the int8 rows go to a side buffer with the next odd multiple of 128 B.
+    // STRATA_DENSE_I8_WPAD=1 (opt-in): the int8 weight rows go to a side buffer instead of over the FP16 weight. The int8 values and the scales are
+    // the same bytes, so the product is bit-identical.
     static const bool wpad = [] { const char* e = std::getenv("STRATA_DENSE_I8_WPAD"); const bool v = e != nullptr && std::atoi(e) != 0;
-                                  if (v) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer, row stride an odd multiple of 128 bytes\n");
+                                  if (v) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer\n");
                                   return v; }();
     int64_t ldw = 2 * K;                      // bytes between int8 weight rows
     int8_t* Wq = (int8_t*) W;

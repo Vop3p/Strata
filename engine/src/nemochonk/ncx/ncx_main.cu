@@ -1518,10 +1518,25 @@ struct Engine {
             static const int fq_blk = std::getenv("NCX_FQ_BLOCK") ? std::atoi(std::getenv("NCX_FQ_BLOCK")) : 32;
             static const float fq_thr = std::getenv("NCX_FQ_THR") ? (float)std::atof(std::getenv("NCX_FQ_THR")) : 6.0f;
             const int site = yf ? 2 : fq_site;
-            if (fq_mode > 0 && !a16_ready && ((fq_sites >> site) & 1) && fq_blk > 0 && (w.K % fq_blk) == 0) {
+            // E1473: NCX_FQ_BLOCK=0 = one scale for the whole row of K values (the row-scaled W8A8 form of the Qwen4 dense_i8 kernel);
+            // NCX_FQ_W=1 requantizes the decoded weight rows the same way (one int8 code per weight, one scale per weight row).
+            static const int fq_w = std::getenv("NCX_FQ_W") ? std::atoi(std::getenv("NCX_FQ_W")) : 0;
+            const int fq_b = fq_blk > 0 ? fq_blk : w.K;
+            // NCX_FQ_ROT=128 / 256 / 512: rotate both operands of the product by blocks first (Walsh-Hadamard); the product is unchanged, the rows
+            // quantize better. Both sides or neither: with the rotation on, a site's weights and activations are always rotated together.
+            static const int fq_rot = [] { const int r = std::getenv("NCX_FQ_ROT") ? std::atoi(std::getenv("NCX_FQ_ROT")) : 0;
+                                           if (r) std::fprintf(stderr, "[ncx] NCX_FQ_ROT=%d: both operands of the probed trunk products are rotated by blocks of %d before the int8 step\n", r, r); return r; }();
+            const bool rot = (fq_rot == 128 || fq_rot == 256 || fq_rot == 512) && ((fq_sites >> site) & 1) && (w.K % fq_rot) == 0;
+            if (rot) { ncx::launch_fwht_h(w16, (size_t)w.N * w.K, fq_rot, st); if (!a16_ready) ncx::launch_fwht_h(a16, (size_t)M * w.K, fq_rot, st); }
+            if (fq_w > 0 && ((fq_sites >> site) & 1)) {
+                static unsigned said_w = 0;
+                if (!((said_w >> site) & 1)) { said_w |= 1u << site; std::fprintf(stderr, "[ncx] NCX_FQ_W=%d: site %d weight rows requantized to one int8 code per weight, one scale per row (first shape N=%d K=%d)\n", fq_w, site, w.N, w.K); }
+                ncx::launch_fakequant_h(w16, (size_t)w.N * w.K, w.K, 1, fq_thr, st);
+            }
+            if (fq_mode > 0 && !a16_ready && ((fq_sites >> site) & 1) && (w.K % fq_b) == 0) {
                 static unsigned said = 0;
-                if (!((said >> site) & 1)) { said |= 1u << site; std::fprintf(stderr, "[ncx] NCX_FQ_MODE=%d: site %d activations requantized (block %d, thr %.1f), first shape N=%d K=%d M=%d\n", fq_mode, site, fq_blk, fq_thr, w.N, w.K, M); }
-                ncx::launch_fakequant_h(a16, (size_t)M * w.K, fq_blk, fq_mode, fq_thr, st);
+                if (!((said >> site) & 1)) { said |= 1u << site; std::fprintf(stderr, "[ncx] NCX_FQ_MODE=%d: site %d activations requantized (block %d, thr %.1f), first shape N=%d K=%d M=%d\n", fq_mode, site, fq_b, fq_thr, w.N, w.K, M); }
+                ncx::launch_fakequant_h(a16, (size_t)M * w.K, fq_b, fq_mode, fq_thr, st);
             }
         }
         cublasSetStream(cb, st);
@@ -1585,7 +1600,10 @@ struct Engine {
         fq_site = 1;
         for (int i = 1; i < 4; ++i)
             if (!trunk_f16(p[i], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[i], true)) return false;
-        bf16_linear(d_normed, p[4].bf, dst, T, DD, H, GDP_FUSED, DQ + DK + DV + DG, true);
+        // the two plain-BF16 projections share a16 with the four above; with the NCX_FQ_ROT probe a16 holds ROTATED activations, which only a
+        // product with rotated weights may read, so they convert their input again (E1473b: reusing it gave NLL +0.61 with the rotation alone)
+        static const bool fq_rot_on = std::getenv("NCX_FQ_ROT") && std::atoi(std::getenv("NCX_FQ_ROT")) > 0;
+        bf16_linear(d_normed, p[4].bf, dst, T, DD, H, GDP_FUSED, DQ + DK + DV + DG, !fq_rot_on);
         bf16_linear(d_normed, p[5].bf, dst, T, DB, H, GDP_FUSED, DQ + DK + DV + DG + DD, true);
         return true;
 #else
@@ -2529,7 +2547,8 @@ void Engine::alloc_row_scratch(size_t T) {
     const bool skip_xs_ha = false;
 #endif
     const bool aq_two_plane = pack.is_gguf || (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
-    const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
+    const size_t aq_stride = std::max<size_t>(aq_two_plane ? 8192u : 4096u, NCX_AQ_STRIDE);  // E1479: never less than the kernels' row stride
+    if (NCX_AQ_STRIDE != 4096u || NCX_ZQ_STRIDE != 768u) std::fprintf(stderr, "[ncx] expert activation row strides (build option): intermediate %u B, input %u B\n", (unsigned)NCX_AQ_STRIDE, (unsigned)NCX_ZQ_STRIDE);
     const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
     size_t mix_ffn_base = 0, mix_ffn_end = 0;
     if (dmode) {

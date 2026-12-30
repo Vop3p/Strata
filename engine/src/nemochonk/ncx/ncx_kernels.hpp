@@ -135,6 +135,18 @@ void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, cons
 #endif
 void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st);
 #if defined(STRATA_USE_HIP)
+// E1479: row strides of the two int8 activation buffers the grouped R2 expert kernels read many rows of at once. Measured on gfx1030
+// (E1478d): concurrent vector loads from many rows at one column offset slow down with every factor of 2 in (stride / 128 bytes) - a stride
+// of 4096 B reads 3.6x slower than 4224 B. Defaults keep the old layout; an odd multiple of 128 is the fast choice (4224, 896).
+#ifndef NCX_AQ_STRIDE
+#define NCX_AQ_STRIDE 4096u   // intermediate activations, one row of 4096 int8 per (token, expert) pair
+#endif
+#ifndef NCX_ZQ_STRIDE
+#define NCX_ZQ_STRIDE 768u    // expert input, one row of 768 int8 per token
+#endif
+static_assert(NCX_AQ_STRIDE >= 4096u && NCX_AQ_STRIDE % 16u == 0 && NCX_AQ_STRIDE <= 8192u, "NCX_AQ_STRIDE");
+static_assert(NCX_ZQ_STRIDE >= 768u && NCX_ZQ_STRIDE % 16u == 0, "NCX_ZQ_STRIDE");
+void launch_fwht_h(__half* a, size_t n, int hb, cudaStream_t st);  // accuracy probe, see NCX_FQ_ROT
 void launch_fakequant_h(__half* a, size_t n, int blk, int mode, float thr, cudaStream_t st);  // accuracy probe, see NCX_FQ_MODE
 #endif
 void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st);

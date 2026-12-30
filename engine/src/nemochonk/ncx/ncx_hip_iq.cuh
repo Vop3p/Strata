@@ -1312,7 +1312,7 @@ __global__ void __launch_bounds__(96) k_quant_zb_hip(
     int2 q2;
     float sc;
     quant8_sub32(v, q2, sc);
-    *reinterpret_cast<int2*>(zq + static_cast<size_t>(tok) * 768u + warp * 256 + lane * 8) = q2;
+    *reinterpret_cast<int2*>(zq + static_cast<size_t>(tok) * NCX_ZQ_STRIDE + warp * 256 + lane * 8) = q2;
     if ((lane & 3) == 0) zsc[static_cast<size_t>(tok) * 24u + warp * 8 + (lane >> 2)] = sc;
 }
 
@@ -1341,7 +1341,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_hip_preq(
     s_lut.load(tid);
     if (tid < 48) {
         *reinterpret_cast<uint4*>(&s_xq[tid * 16]) =
-            *reinterpret_cast<const uint4*>(zq + static_cast<size_t>(tok) * COLS + tid * 16);
+            *reinterpret_cast<const uint4*>(zq + static_cast<size_t>(tok) * NCX_ZQ_STRIDE + tid * 16);
     }
     if (tid < 24) s_xsc[tid] = zsc[static_cast<size_t>(tok) * 24u + tid];
     __syncthreads();
@@ -1944,7 +1944,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_wmma_hip(
         for (int idx = tid; idx < GM * (KT / 16); idx += 256) {
             const int q = idx >> 5, c16 = idx & 31;
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (q < cnt) v = *reinterpret_cast<const uint4*>(aq + static_cast<size_t>(order[s0 + q]) * COLS + kt * KT + c16 * 16);
+            if (q < cnt) v = *reinterpret_cast<const uint4*>(aq + static_cast<size_t>(order[s0 + q]) * NCX_AQ_STRIDE + kt * KT + c16 * 16);
 #if defined(__GFX12__)
             const int c8_0 = c16 * 2, c8_1 = c16 * 2 + 1;
             *reinterpret_cast<uint2*>(xs + q * KT + ((c8_0 ^ (q & 15)) << 3)) = make_uint2(v.x, v.y);
@@ -2068,7 +2068,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_r2_hip(
 
     for (int q = warp; q < cnt; q += 8) {
         const int tok = s_ord[q] / K10;
-        const int8_t* zp = zq + static_cast<size_t>(tok) * 768u;
+        const int8_t* zp = zq + static_cast<size_t>(tok) * NCX_ZQ_STRIDE;
         const float* sp = zsc + static_cast<size_t>(tok) * 24u;
         *reinterpret_cast<uint4*>(&xs[q][lane * 16]) = *reinterpret_cast<const uint4*>(zp + lane * 16);
         if (lane < 16) {
@@ -2132,7 +2132,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_r2_hip(
         float sc;
         uint32_t wh, wl;
         sm86q::quant128<false>(v, sc, wh, wl);
-        *reinterpret_cast<uint32_t*>(aq + static_cast<size_t>(p) * 4096u + static_cast<size_t>(chunk) * 128u + lane * 4) = wh;
+        *reinterpret_cast<uint32_t*>(aq + static_cast<size_t>(p) * NCX_AQ_STRIDE + static_cast<size_t>(chunk) * 128u + lane * 4) = wh;
         if (lane == 0) asc[static_cast<size_t>(p) * 32u + static_cast<size_t>(chunk)] = sc;
     }
 #endif
@@ -2171,7 +2171,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
         for (int idx = tid; idx < cnt * 64; idx += 256) {
             const int q = idx >> 6, c16 = idx & 63;
             *reinterpret_cast<uint4*>(&xs[q][c16 * 16]) =
-                *reinterpret_cast<const uint4*>(aq + static_cast<size_t>(order[s0 + q]) * COLS + kt * KT + c16 * 16);
+                *reinterpret_cast<const uint4*>(aq + static_cast<size_t>(order[s0 + q]) * NCX_AQ_STRIDE + kt * KT + c16 * 16);
         }
         if (tid < cnt * 8) {
             const int q = tid >> 3, c8 = tid & 7;
@@ -2437,7 +2437,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_2d_sdot4_r2(
             const int ib = k32 & 7;
             if (rm < cnt) {
                 const int tok = s_tok[rm];
-                xq_out = *reinterpret_cast<const int2*>(zq + static_cast<size_t>(tok) * 768u + k32 * 32 + rl * 8);
+                xq_out = *reinterpret_cast<const int2*>(zq + static_cast<size_t>(tok) * NCX_ZQ_STRIDE + k32 * 32 + rl * 8);
                 if (rl == 0) asc_out = zsc[static_cast<size_t>(tok) * 24u + k32];
             } else {
                 xq_out = make_int2(0, 0);
@@ -2562,7 +2562,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_2d_sdot4_r2(
         float sc;
         uint32_t wh, wl;
         sm86q::quant128<false>(v, sc, wh, wl);
-        *reinterpret_cast<uint32_t*>(aq + static_cast<size_t>(p) * 4096u + static_cast<size_t>(chunk) * 128u + lane * 4) = wh;
+        *reinterpret_cast<uint32_t*>(aq + static_cast<size_t>(p) * NCX_AQ_STRIDE + static_cast<size_t>(chunk) * 128u + lane * 4) = wh;
         if (lane == 0) asc[static_cast<size_t>(p) * 32u + static_cast<size_t>(chunk)] = sc;
     }
 #endif
@@ -2612,7 +2612,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_2d_sdot4_r2(
         const int ib = k32 & 7;
         if (rm < cnt) {
             const int p_src = s_p[rm];
-            xq_out = *reinterpret_cast<const int2*>(aq + static_cast<size_t>(p_src) * 4096u + k32 * 32 + rl * 8);
+            xq_out = *reinterpret_cast<const int2*>(aq + static_cast<size_t>(p_src) * NCX_AQ_STRIDE + k32 * 32 + rl * 8);
             if (rl == 0) asc_out = asc[static_cast<size_t>(p_src) * 32u + (k32 >> 2)];
         } else {
             xq_out = make_int2(0, 0);
@@ -2934,7 +2934,7 @@ inline bool try_launch_expert_pairs_iq_hip(
             if (cur_T > gs.zcap) {
                 if (gs.zq) { cudaFree(gs.zq); cudaFree(gs.zsc); }
                 gs.zcap = std::max(cur_T, 1024);
-                if (cudaMalloc(&gs.zq, static_cast<size_t>(gs.zcap) * 768u) != cudaSuccess ||
+                if (cudaMalloc(&gs.zq, static_cast<size_t>(gs.zcap) * NCX_ZQ_STRIDE) != cudaSuccess ||
                     cudaMalloc(&gs.zsc, static_cast<size_t>(gs.zcap) * 24u * sizeof(float)) != cudaSuccess) {
                     (void)cudaGetLastError(); gs.zq = nullptr; gs.zsc = nullptr; gs.zcap = 0;
                 }
@@ -2977,7 +2977,7 @@ inline bool try_launch_expert_pairs_iq_hip(
                 int* wl_s = gs.wl + gs.cap2;
                 int* wl_c = gs.wl + 2 * gs.cap2;
                 int8_t* zq = reinterpret_cast<int8_t*>(sc.h);
-                float* zsc = sc.h + (((static_cast<size_t>(cur_T) * 768u) + 15u) >> 2);
+                float* zsc = sc.h + (((static_cast<size_t>(cur_T) * NCX_ZQ_STRIDE) + 15u) >> 2);
                 k_quant_zb_hip<<<cur_T, 96, 0, st>>>(sc.z, cur_T, zq, zsc);
                 const int need2_16 = 512 + (np + 15) / 16;
                 k_group_pairs_t<16><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, wl_e, wl_s, wl_c, gs.ng);

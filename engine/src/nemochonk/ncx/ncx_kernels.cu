@@ -1270,6 +1270,30 @@ __global__ void k_fakequant_h_hip(__half* __restrict__ a, size_t nblk, int blk, 
         p[i] = __float2half_rn(r);
     }
 }
+// Probe only (NCX_FQ_ROT, E1473b): an in-place Walsh-Hadamard rotation of every block of HB values (HB = 128 / 256 / 512, scaled by 1 / sqrt(HB)).
+// Applied to the activation rows and to the weight rows of one product it leaves the product unchanged (the block transform is orthogonal)
+// and spreads outliers over the block, so one int8 scale per row wastes fewer codes. One thread owns one block.
+template <int HB>
+__global__ void k_fwht_h_hip(__half* __restrict__ a, size_t nblk) {
+    const size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= nblk) return;
+    __half* p = a + b * (size_t)HB;
+    float v[HB];
+    for (int i = 0; i < HB; ++i) v[i] = __half2float(p[i]);
+    for (int h = 1; h < HB; h <<= 1)
+        for (int i = 0; i < HB; i += h << 1)
+            for (int j = i; j < i + h; ++j) { const float x = v[j], y = v[j + h]; v[j] = x + y; v[j + h] = x - y; }
+    const float sc = rsqrtf((float)HB);
+    for (int i = 0; i < HB; ++i) p[i] = __float2half_rn(v[i] * sc);
+}
+void launch_fwht_h(__half* a, size_t n, int hb, cudaStream_t st) {
+    const size_t nblk = n / (size_t)hb;
+    if (!nblk) return;
+    const unsigned g = (unsigned)((nblk + 63) / 64);
+    if (hb == 128) k_fwht_h_hip<128><<<g, 64, 0, st>>>(a, nblk);
+    else if (hb == 256) k_fwht_h_hip<256><<<g, 64, 0, st>>>(a, nblk);
+    else if (hb == 512) k_fwht_h_hip<512><<<g, 64, 0, st>>>(a, nblk);
+}
 void launch_fakequant_h(__half* a, size_t n, int blk, int mode, float thr, cudaStream_t st) {
     const size_t nblk = n / (size_t)blk;
     if (nblk) k_fakequant_h_hip<<<(unsigned)((nblk + 255) / 256), 256, 0, st>>>(a, nblk, blk, mode, thr);

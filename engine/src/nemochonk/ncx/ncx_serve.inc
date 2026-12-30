@@ -1052,6 +1052,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             static bool said = false;
             if (pp_short > 0 && !said) { said = true; std::fprintf(stderr, "[ncx] NCX_PP_SHORT=%d: prompts under %d new tokens read in chunks of at most %d rows (engine Tmax %d)\n", pp_short, pp_long_min, pp_short, e.Tmax); }
             if (pp_short > 0 && !e.pp_on && pp_main_end - o < pp_long_min) ppc = std::min(ppc, pp_short);
+            // NCX_PP_AUTO=1 (E1468, layer split only, off by default): the chunk follows the number of new tokens. A two-stage pipeline costs
+            // (chunks + 1) x (fixed + per-token x chunk); measured on 2x RX 6900 XT (E1466): ~1K new tokens read fastest in 512-row chunks,
+            // 2K..8K in 1024, 16K and more in the engine's Tmax.
+            static const bool pp_auto = [] { const bool v = std::getenv("NCX_PP_AUTO") && std::atoi(std::getenv("NCX_PP_AUTO")) != 0;
+                                             if (v) std::fprintf(stderr, "[ncx] NCX_PP_AUTO=1: layer-split prompt chunks follow the new tokens (under 1536: 512 rows, under 12288: 1024 rows)\n"); return v; }();
+            if (pp_auto && e.nxt && !e.pp_on) { const int nn = pp_main_end - o; if (nn < 1536) ppc = std::min(ppc, 512); else if (nn < 12288) ppc = std::min(ppc, 1024); }
         }
         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
             if (!prefix_cache || pos_len < 16 || live.size() < (size_t)pos_len) return;

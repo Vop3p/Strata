@@ -852,11 +852,10 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
     if (tim.on && tim.dev < 0) tim.on = false;
     hipEvent_t t_wq0 = tim.mark();
     const bool w_side = side_run((const __half*) W, N);   // before v1 overwrites W in place
-    // E1475 (E1474 / E1477): many waves reading many rows at the same column are slow when the row stride / 128 B holds factors of 2, and the in-place
-    // stride 2K is the worst case for every K here. STRATA_DENSE_I8_WPAD=1 (opt-in): the int8 rows go to a side buffer whose row stride is the next odd
-    // multiple of 128 B. The int8 values and the scales are the same bytes, so the product is bit-identical.
+    // STRATA_DENSE_I8_WPAD=1 (opt-in): the int8 weight rows go to a side buffer instead of over the FP16 weight. The int8 values and the scales are
+    // the same bytes, so the product is bit-identical.
     static const bool wpad = [] { const char* e = std::getenv("STRATA_DENSE_I8_WPAD"); const bool v = e != nullptr && std::atoi(e) != 0;
-                                  if (v) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer, row stride an odd multiple of 128 bytes\n");
+                                  if (v) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer\n");
                                   return v; }();
     int64_t ldw = 2 * K;                      // bytes between int8 weight rows
     int8_t* Wq = (int8_t*) W;

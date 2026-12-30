@@ -1157,7 +1157,8 @@ struct Engine {
     // E1483 NCX_PF_CPU=N (off by default): while a prompt is read, a missed expert that at most N (token, expert) pairs of the chunk route to is computed by the CPU pool from its
     // pinned RAM copy instead of being uploaded. Coldest first; it stops at NCX_PF_CPU_ROWS pairs per layer, or once the uploads left fit NCX_PF_CPU_KEEP_MIB (0 = no such stop).
     StrataDenseI8Buf trunk_i8buf;          // E1484 NCX_TRUNK_I8: the int8 path's buffers (activations, scales, padded weight rows)
-    long trunk_i8_n = 0, trunk_i8_skip = 0;
+    long trunk_i8_n = 0, trunk_i8_skip = 0, trunk_i8_reuse = 0;
+    int trunk_i8_act_m = 0, trunk_i8_act_k = 0;   // NCX_TRUNK_I8_REUSE: trunk_i8buf.xq / .sx hold the int8 form of a16's [m][k] rows (0: nothing valid)
     int pf_cpu_n = 0, pf_cpu_rows = 0;
     size_t pf_cpu_keep = 0;
     std::vector<char> pf_take, pf_rowdone;
@@ -1671,7 +1672,7 @@ struct Engine {
                                  std::lock_guard<std::mutex> lk(mu); if (std::find(seen.begin(), seen.end(), b) == seen.end()) { seen.emplace_back(b); std::fprintf(stderr, "[prof] trunk product shape: %s M=%d\n", b, M); } }
         ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
         if (prof) pmark((tfs + "_dec").c_str());
-        if (!a16_ready) ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        if (!a16_ready) { ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st); trunk_i8_act_m = trunk_i8_act_k = 0; }
         if (prof) pmark((tfs + "_cvt").c_str());
         {  // NCX_FQ_MODE (probe, off by default): feed this GEMM the activations an int8 path would see. NCX_FQ_SITES bit 0 = GDP input
            // projections, bit 1 = other bf16-out trunk linears, bit 2 = f32-out linears; NCX_FQ_BLOCK values share one scale (default 32).
@@ -1757,8 +1758,19 @@ struct Engine {
                     dump_f16("w", w16 + (size_t)n0 * w.K, (size_t)nn * w.K);
                     dump_f16("ref", chk_ref, (size_t)M * nn);
                 }
+                // NCX_TRUNK_I8_REUSE=1 (opt-in, same bytes): a product whose activations are the rows the previous int8 product of this GPU quantized (the GDP input
+                // projections after the first, and the later output slices of one product) hands the kernel those int8 rows and scales instead of quantizing a16 again.
+                // Only when the caller says a16 still holds them (a16_ready, or a later slice of this call) and they fit one activation slice of the kernel (16 MiB).
+                static const bool t_reuse = [] { const bool v = std::getenv("NCX_TRUNK_I8_REUSE") && std::atoi(std::getenv("NCX_TRUNK_I8_REUSE")) != 0;
+                                                 if (v) std::fprintf(stderr, "[ncx] NCX_TRUNK_I8_REUSE=1: int8 trunk products that share their activations quantize them once\n"); return v; }();
+                const bool one_slice = (int64_t)M <= ((16ll << 20) / w.K) / 128 * 128;
+                const bool reuse = t_reuse && !do_dump && (a16_ready || n0 > 0) && one_slice && trunk_i8_act_m == M && trunk_i8_act_k == w.K && trunk_i8buf.xq && trunk_i8buf.sx;
+                const StrataDenseI8Act act_pre{trunk_i8buf.xq, trunk_i8buf.sx};
                 i8_done = strata_dense_i8_f16o(reinterpret_cast<const uint16_t*>(a16), reinterpret_cast<uint16_t*>(w16 + (size_t)n0 * w.K), reinterpret_cast<float*>(c16),
-                                               M, nn, w.K, nn / 2, trunk_i8buf, st);
+                                               M, nn, w.K, nn / 2, trunk_i8buf, st, false, nullptr, reuse ? &act_pre : nullptr);
+                if (i8_done && reuse) ++trunk_i8_reuse;
+                else if (i8_done && one_slice) { trunk_i8_act_m = M; trunk_i8_act_k = w.K; }
+                else trunk_i8_act_m = trunk_i8_act_k = 0;
                 if (i8_done && do_dump) { dump_f16("i8", c16, (size_t)M * nn); std::fprintf(stderr, "[ncx] NCX_TRUNK_I8_DUMP: %s (a, w, ref, i8)\n", dump_tag); }
                 if (i8_done && chk_ref) strata_dense_i8_check_report(chk_idx, chk_ref, reinterpret_cast<const float*>(c16), M, M, nn, w.K, nn / 2, st);
                 if (i8_done) { ++trunk_i8_n; if (prof) pmark((tfs + "_gemmI").c_str()); }

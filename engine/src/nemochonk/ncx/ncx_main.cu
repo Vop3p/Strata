@@ -17,6 +17,7 @@
 #include "ncx_prefill_clamp.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
+#include "ncx_dense_i8.h"
 #include "ncx_spec_sample.hpp"
 #include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
@@ -1155,6 +1156,8 @@ struct Engine {
     long pph[8] = {0}, pphp[8] = {0}, pp_pairs = 0, pp_res_pairs = 0, pp_calls = 0, pp_res_n = 0;
     // E1483 NCX_PF_CPU=N (off by default): while a prompt is read, a missed expert that at most N (token, expert) pairs of the chunk route to is computed by the CPU pool from its
     // pinned RAM copy instead of being uploaded. Coldest first; it stops at NCX_PF_CPU_ROWS pairs per layer, or once the uploads left fit NCX_PF_CPU_KEEP_MIB (0 = no such stop).
+    StrataDenseI8Buf trunk_i8buf;          // E1484 NCX_TRUNK_I8: the int8 path's buffers (activations, scales, padded weight rows)
+    long trunk_i8_n = 0, trunk_i8_skip = 0;
     int pf_cpu_n = 0, pf_cpu_rows = 0;
     size_t pf_cpu_keep = 0;
     std::vector<char> pf_take, pf_rowdone;
@@ -1711,6 +1714,57 @@ struct Engine {
                                            if (k > 1) std::fprintf(stderr, "[ncx] TIMING PROBE NCX_TRUNK_PROBE=%d: one FP16 trunk product in %d is skipped, the output is wrong\n", k, k); return k; }();
                 if (tp > 1 && (++trunk_probe_n % tp) == 0) { if (prof) pmark((tfs + "_skip").c_str()); goto trunk_probe_out; }
             }
+            {   // (own scope: the timing probe's goto above must not jump over these initializations)
+            // E1484 NCX_TRUNK_I8=1 (opt-in, RDNA2, lossy): the product as row-scaled W8A8 int8 through the Qwen4 engine's dense kernel (ncx_dense_i8.cu). It takes the FP16
+            // weight rows just decoded and the FP16 activations as they are, quantizes both (STRATA_DENSE_I8_ROT / _ROT_BLOCK / _QV2 / _WPAD choose how) and writes
+            // the same FP16 [M][nn] rows; a shape it does not take falls through to the FP16 product. a16 is not modified.
+            static const bool t_i8 = [] { const bool v = std::getenv("NCX_TRUNK_I8") && std::atoi(std::getenv("NCX_TRUNK_I8")) != 0;
+                                          if (v) std::fprintf(stderr, "[ncx] NCX_TRUNK_I8=1: FP16 trunk products of prompt chunks run as row-scaled W8A8 int8 (lossy)\n"); return v; }();
+            static const int t_i8_minm = std::getenv("NCX_TRUNK_I8_MIN_M") ? std::atoi(std::getenv("NCX_TRUNK_I8_MIN_M")) : 256;
+            bool i8_done = false;
+            if (t_i8 && M >= t_i8_minm && !(nn & 1)) {
+                // STRATA_DENSE_I8_CHECK=N: the first N products also as FP16 (rocBLAS) into a side buffer, compared after the int8 product (rel_l2, max_rel per product)
+                int64_t chk_idx = -1;
+                uint16_t* chk_ref = nullptr;
+                if (strata_dense_i8_check_take(chk_idx) && (chk_ref = strata_dense_i8_ref(trunk_i8buf, (int64_t)4 * M * nn, st)) != nullptr) {
+                    const cublasStatus_t sr = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
+                                                           reinterpret_cast<__half*>(chk_ref), CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (sr != CUBLAS_STATUS_SUCCESS) chk_ref = nullptr;
+                }
+                // NCX_TRUNK_I8_DUMP=dir (with STRATA_DENSE_I8_CHECK): the first checked product of each (N, K) leaves its operands and both results as raw FP16 files,
+                // for a double-precision reference computed off line (which path is how far from the exact product)
+                static const char* dump_dir = std::getenv("NCX_TRUNK_I8_DUMP");
+                bool do_dump = false;
+                char dump_tag[160] = {0};
+                auto dump_f16 = [&](const char* what, const void* dptr, size_t halves) {
+                    std::vector<uint16_t> h(halves);
+                    CK(cudaStreamSynchronize(st));
+                    CK(cudaMemcpy(h.data(), dptr, halves * 2, cudaMemcpyDeviceToHost));
+                    const std::string fn = std::string(dump_dir) + "/" + dump_tag + "_" + what + ".f16";
+                    if (FILE* f = std::fopen(fn.c_str(), "wb")) { std::fwrite(h.data(), 2, halves, f); std::fclose(f); }
+                };
+                if (dump_dir && chk_ref) {
+                    static std::mutex dmu; static std::vector<std::pair<int, int>> seen;
+                    std::lock_guard<std::mutex> lk(dmu);
+                    if (seen.size() < 12 && std::find(seen.begin(), seen.end(), std::make_pair(nn, (int)w.K)) == seen.end()) {
+                        seen.emplace_back(nn, (int)w.K);
+                        do_dump = true;
+                        std::snprintf(dump_tag, sizeof dump_tag, "g%d_M%d_N%d_K%d", dev, M, nn, (int)w.K);
+                    }
+                }
+                if (do_dump) {
+                    dump_f16("a", a16, (size_t)M * w.K);
+                    dump_f16("w", w16 + (size_t)n0 * w.K, (size_t)nn * w.K);
+                    dump_f16("ref", chk_ref, (size_t)M * nn);
+                }
+                i8_done = strata_dense_i8_f16o(reinterpret_cast<const uint16_t*>(a16), reinterpret_cast<uint16_t*>(w16 + (size_t)n0 * w.K), reinterpret_cast<float*>(c16),
+                                               M, nn, w.K, nn / 2, trunk_i8buf, st);
+                if (i8_done && do_dump) { dump_f16("i8", c16, (size_t)M * nn); std::fprintf(stderr, "[ncx] NCX_TRUNK_I8_DUMP: %s (a, w, ref, i8)\n", dump_tag); }
+                if (i8_done && chk_ref) strata_dense_i8_check_report(chk_idx, chk_ref, reinterpret_cast<const float*>(c16), M, M, nn, w.K, nn / 2, st);
+                if (i8_done) { ++trunk_i8_n; if (prof) pmark((tfs + "_gemmI").c_str()); }
+                else ++trunk_i8_skip;
+            }
+            if (!i8_done) {
             if (!rtab_gemm(nn, M, w.K, w16 + (size_t)n0 * w.K, a16, c16)) {
             tab_hit = false;
             const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
@@ -1718,6 +1772,8 @@ struct Engine {
             if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
             }
             if (prof) pmark((tfs + (tab_hit ? "_gemmT" : "_gemmB")).c_str());
+            }
+            }
             {
                 static const bool i8sh = std::getenv("NCX_TRUNK_I8SHADOW") && std::atoi(std::getenv("NCX_TRUNK_I8SHADOW")) > 0;
                 if (i8sh && M >= 256 && i8_shadow(nn, M, w.K) && prof) pmark((tfs + "_i8").c_str());

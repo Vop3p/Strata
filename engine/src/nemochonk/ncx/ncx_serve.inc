@@ -1263,6 +1263,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                                  si, n, n - reused, (unsigned long long)(x->tier.misses - last_m[si]), (unsigned long long)(x->tier.scratch_fetch - last_s[si]),
                                  (double)(x->tier.fetch_bytes - last_b[si]) / 1073741824.0, x->tier.nhot_active, x->pack.experts.size());
                     last_m[si] = x->tier.misses; last_b[si] = x->tier.fetch_bytes; last_s[si] = x->tier.scratch_fetch;
+                    if (x->trunk_i8_n || x->trunk_i8_skip) {
+                        std::fprintf(stderr, "[ncx] pp stats: stage %d NCX_TRUNK_I8: %ld trunk products as int8, %ld left on FP16\n", si, x->trunk_i8_n, x->trunk_i8_skip);
+                        x->trunk_i8_n = x->trunk_i8_skip = 0;
+                    }
                     if (x->pf_cpu_calls) {
                         const double c = (double)x->pf_cpu_calls;
                         std::fprintf(stderr, "[ncx] pp stats: stage %d NCX_PF_CPU per layer-chunk: CPU took %.1f experts (%.1f pairs) in %.2f ms (host blocked %.2f ms, %.0f us per pair); "
